@@ -1,4 +1,5 @@
 import { Invoice, InvoicePaperFormat, InvoiceTemplateStyle, PaymentRegion } from '../types';
+import { getSafeExternalHref } from './security';
 
 export const TEMPLATE_LABELS: Record<
   InvoiceTemplateStyle,
@@ -67,6 +68,14 @@ function esc(raw: unknown): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function getSafeQrDataUrl(raw?: string): string {
+  const trimmed = String(raw || '').trim();
+  if (/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  return '';
 }
 
 export function buildPrintableInvoiceHtml(
@@ -221,33 +230,35 @@ export function buildPrintableInvoiceHtml(
       <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap;padding-top:14px;border-top:1px solid #E5E5E5;">
         <div>
           ${
-            region === 'INTL'
-              ? (() => {
-                  const ppId = String(invoice.paypalId || '').trim();
-                  const ppLink = String(paypalCheckoutUrl || '').trim();
-                  const hasPayee = Boolean(invoice.payeeName || invoice.senderName);
-                  return `<div style="display:inline-flex;align-items:center;gap:12px;padding:10px 14px;border:1px solid #E5E7EB;border-radius:10px;background:#FAFAFA;-webkit-print-color-adjust:exact;print-color-adjust:exact;">
-                    ${qrDataUrl ? `<img src="${qrDataUrl}" alt="PayPal QR" style="width:${isThermal ? '64px' : '82px'};height:${isThermal ? '64px' : '82px'};border:1px solid #E5E7EB;border-radius:8px;background:#FFFFFF;padding:3px;flex-shrink:0;" />` : ''}
-                    <div style="font-size:11px;line-height:1.45;color:#27272A;">
-                      <div style="display:inline-flex;align-items:center;gap:6px;margin-bottom:3px;">
-                        <span style="display:inline-block;padding:2px 7px;border-radius:5px;background:#003087;color:#FFFFFF;font-weight:800;font-size:10px;letter-spacing:0.02em;">Pay<span style="color:#60A5FA;">Pal</span></span>
-                        <span style="font-size:10px;font-weight:700;color:#3F3F46;text-transform:uppercase;letter-spacing:0.06em;">Scan or Pay</span>
-                      </div>
-                      ${ppId ? `<div style="font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:#18181B;">${esc(ppId)}</div>` : ''}
-                      ${hasPayee ? `<div style="font-size:10.5px;color:#52525B;">Payee: ${esc(invoice.payeeName || invoice.senderName)}</div>` : ''}
-                      ${ppLink ? `<div style="margin-top:3px;"><a href="${esc(ppLink)}" style="font-size:10.5px;font-weight:700;color:#0070BA;text-decoration:underline;">Open PayPal Checkout &rarr;</a></div>` : ''}
+            (() => {
+              const safeQr = getSafeQrDataUrl(qrDataUrl);
+              if (region === 'INTL') {
+                const ppId = String(invoice.paypalId || '').trim();
+                const ppLink = getSafeExternalHref(paypalCheckoutUrl) || '';
+                const hasPayee = Boolean(invoice.payeeName || invoice.senderName);
+                return `<div style="display:inline-flex;align-items:center;gap:12px;padding:10px 14px;border:1px solid #E5E7EB;border-radius:10px;background:#FAFAFA;-webkit-print-color-adjust:exact;print-color-adjust:exact;">
+                  ${safeQr ? `<img src="${esc(safeQr)}" alt="PayPal QR" style="width:${isThermal ? '64px' : '82px'};height:${isThermal ? '64px' : '82px'};border:1px solid #E5E7EB;border-radius:8px;background:#FFFFFF;padding:3px;flex-shrink:0;" />` : ''}
+                  <div style="font-size:11px;line-height:1.45;color:#27272A;">
+                    <div style="display:inline-flex;align-items:center;gap:6px;margin-bottom:3px;">
+                      <span style="display:inline-block;padding:2px 7px;border-radius:5px;background:#003087;color:#FFFFFF;font-weight:800;font-size:10px;letter-spacing:0.02em;">Pay<span style="color:#60A5FA;">Pal</span></span>
+                      <span style="font-size:10px;font-weight:700;color:#3F3F46;text-transform:uppercase;letter-spacing:0.06em;">Scan or Pay</span>
                     </div>
-                  </div>`;
-                })()
-              : qrDataUrl
-              ? `<div style="display:flex;align-items:center;gap:10px;">
-                  <img src="${qrDataUrl}" alt="UPI QR" style="width:${isThermal ? '64px' : '82px'};height:${isThermal ? '64px' : '82px'};border:1px solid #E5E5E5;border-radius:6px;padding:3px;" />
-                  <div style="font-size:10px;font-family:ui-monospace,Menlo,monospace;color:#52525B;">
-                    <div><strong>UPI Pay</strong></div>
-                    <div>${esc(invoice.upiId || '')}</div>
+                    ${ppId ? `<div style="font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:#18181B;">${esc(ppId)}</div>` : ''}
+                    ${hasPayee ? `<div style="font-size:10.5px;color:#52525B;">Payee: ${esc(invoice.payeeName || invoice.senderName)}</div>` : ''}
+                    ${ppLink ? `<div style="margin-top:3px;"><a href="${esc(ppLink)}" target="_blank" rel="noopener noreferrer" style="font-size:10.5px;font-weight:700;color:#0070BA;text-decoration:underline;">Open PayPal Checkout &rarr;</a></div>` : ''}
                   </div>
-                </div>`
-              : ''
+                </div>`;
+              }
+              return safeQr
+                ? `<div style="display:flex;align-items:center;gap:10px;">
+                    <img src="${esc(safeQr)}" alt="UPI QR" style="width:${isThermal ? '64px' : '82px'};height:${isThermal ? '64px' : '82px'};border:1px solid #E5E5E5;border-radius:6px;padding:3px;" />
+                    <div style="font-size:10px;font-family:ui-monospace,Menlo,monospace;color:#52525B;">
+                      <div><strong>UPI Pay</strong></div>
+                      <div>${esc(invoice.upiId || '')}</div>
+                    </div>
+                  </div>`
+                : '';
+            })()
           }
         </div>
         <div style="min-width:${isThermal ? '100%' : '240px'};font-size:${isThermal ? '11px' : '13px'};font-family:ui-monospace,Menlo,monospace;">
@@ -281,18 +292,11 @@ export function printFormattedInvoiceViaIframe(htmlContent: string) {
   iframe.style.width = '0';
   iframe.style.height = '0';
   iframe.style.border = '0';
-  document.body.appendChild(iframe);
 
-  const doc = iframe.contentWindow?.document;
-  if (!doc) {
-    document.body.removeChild(iframe);
-    return;
-  }
-  doc.open();
-  doc.write(htmlContent);
-  doc.close();
-
+  let printed = false;
   const triggerPrint = () => {
+    if (printed) return;
+    printed = true;
     try {
       iframe.contentWindow?.focus();
       iframe.contentWindow?.print();
@@ -302,5 +306,10 @@ export function printFormattedInvoiceViaIframe(htmlContent: string) {
     }, 1500);
   };
 
-  setTimeout(triggerPrint, 300);
+  iframe.onload = () => {
+    setTimeout(triggerPrint, 100);
+  };
+  iframe.srcdoc = htmlContent;
+  document.body.appendChild(iframe);
+  setTimeout(triggerPrint, 450);
 }

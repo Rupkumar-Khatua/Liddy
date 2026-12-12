@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Logo } from './Logo';
 import { STUDIO_MEDIA } from '../src/assets/studioMedia';
 import { TEMPLATE_LABELS, PAPER_FORMAT_SPECS } from '../utils/invoicePrint';
+import { getSafeExternalHref } from '../utils/security';
 import readmeContent from '../README.md?raw';
 
 type ShowcaseSection = 'all' | 'docs' | 'architecture' | 'typography' | 'tokens' | 'gallery' | 'studio';
@@ -130,7 +131,16 @@ function renderInlineMarkdown(text: string): React.ReactNode[] {
     } else if (token.startsWith('[')) {
       const linkMatch = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
       if (linkMatch) {
-        if (linkMatch[2].startsWith('https://img.shields.io/')) {
+        const safeHref = getSafeExternalHref(linkMatch[2]);
+        const isShieldsBadge = (() => {
+          if (!safeHref) return false;
+          try {
+            return new URL(safeHref).hostname === 'img.shields.io';
+          } catch {
+            return false;
+          }
+        })();
+        if (isShieldsBadge) {
           parts.push(
             <span
               key={`badge-${keyIdx++}`}
@@ -139,16 +149,20 @@ function renderInlineMarkdown(text: string): React.ReactNode[] {
               {linkMatch[1]}
             </span>
           );
-        } else {
+        } else if (safeHref) {
           parts.push(
             <a
               key={`a-${keyIdx++}`}
-              href={linkMatch[2]}
+              href={safeHref}
+              target="_blank"
+              rel="noopener noreferrer"
               className="text-sky-400 hover:underline font-medium"
             >
               {linkMatch[1]}
             </a>
           );
+        } else {
+          parts.push(linkMatch[1]);
         }
       }
     }

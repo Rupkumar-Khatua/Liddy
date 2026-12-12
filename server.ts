@@ -380,6 +380,7 @@ function createIpRateLimiter(bucketName: string, maxRequests: number, windowMs: 
 }
 
 const apiRateLimiter = createIpRateLimiter('api_general', 180, 60_000);
+const spaRateLimiter = createIpRateLimiter('spa_pages', 300, 60_000);
 const strictAuthPaymentLimiter = createIpRateLimiter('api_strict', 30, 60_000);
 const adminRateLimiter = createIpRateLimiter('api_admin', 40, 60_000);
 const analyticsRateLimiter = createIpRateLimiter('api_analytics', 60, 60_000);
@@ -1223,25 +1224,44 @@ function computeRelativeTimeAgo(dateInput?: string | number): string {
   return `${diffDay}d ago`;
 }
 
+function stripCdataBlocks(input: string): string {
+  let out = input;
+  let searchFrom = 0;
+  while (searchFrom < out.length) {
+    const start = out.indexOf('<![CDATA[', searchFrom);
+    if (start === -1) break;
+    const end = out.indexOf(']]>', start + 9);
+    if (end === -1) break;
+    const inner = out.slice(start + 9, end);
+    out = `${out.slice(0, start)}${inner}${out.slice(end + 3)}`;
+    searchFrom = start + inner.length;
+  }
+  return out;
+}
+
+const HTML_ENTITY_DECODE_MAP: Record<string, string> = {
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  '#39': "'",
+  apos: "'",
+  nbsp: ' ',
+  amp: '&',
+};
+
 function decodeHtmlEntities(str: string): string {
   let out = String(str || '').slice(0, 8000);
-  // Multi-pass CDATA & HTML tag removal so nested/malformed fragments cannot survive
+  // Multi-pass CDATA & HTML tag removal using bounded/linear scans so nested fragments cannot survive
   for (let pass = 0; pass < 4; pass++) {
-    const next = out
-      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-      .replace(/<[^>]{0,2000}>/g, '');
+    const next = stripCdataBlocks(out).replace(/<[^>]{0,2000}>/g, '');
     if (next === out) break;
     out = next;
   }
   return out
     .replace(/[<>]/g, '')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&apos;/g, "'")
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
+    .replace(/&(lt|gt|quot|#39|apos|nbsp|amp);/gi, (full, ent: string) => {
+      return HTML_ENTITY_DECODE_MAP[ent.toLowerCase()] ?? full;
+    })
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -1892,6 +1912,30 @@ let lastQuotesFetchAt = 0;
 let lastNewsFetchAt = 0;
 let inFlightRefreshPromise: Promise<typeof liveMarketState> | null = null;
 
+function extractXmlTagBlocks(xml: string, tagName: string, limit = 16): string[] {
+  const blocks: string[] = [];
+  const lower = xml.toLowerCase();
+  const openToken = `<${tagName.toLowerCase()}`;
+  const closeToken = `</${tagName.toLowerCase()}>`;
+  let cursor = 0;
+  while (cursor < xml.length && blocks.length < limit) {
+    const openIdx = lower.indexOf(openToken, cursor);
+    if (openIdx === -1) break;
+    const afterOpenChar = lower.charAt(openIdx + openToken.length);
+    if (afterOpenChar && afterOpenChar !== '>' && !/\s/.test(afterOpenChar)) {
+      cursor = openIdx + openToken.length;
+      continue;
+    }
+    const gtIdx = xml.indexOf('>', openIdx + openToken.length);
+    if (gtIdx === -1) break;
+    const closeIdx = lower.indexOf(closeToken, gtIdx + 1);
+    if (closeIdx === -1) break;
+    blocks.push(xml.slice(gtIdx + 1, closeIdx));
+    cursor = closeIdx + closeToken.length;
+  }
+  return blocks;
+}
+
 async function fetchLiveRssNews(): Promise<LiveNewsItem[]> {
   const feeds = [
     { url: 'https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664', defaultSource: 'CNBC Markets' },
@@ -1909,14 +1953,14 @@ async function fetchLiveRssNews(): Promise<LiveNewsItem[]> {
         signal: AbortSignal.timeout(7000),
       });
       if (!resp.ok) return;
-      const xml = await resp.text();
-      const items = xml.match(/<item>[\s\S]*?<\/item>/gi) || [];
-      for (const itemXml of items.slice(0, 8)) {
-        const titleRaw = itemXml.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || '';
-        const linkRaw = itemXml.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || '';
-        const pubDateRaw = itemXml.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1] || '';
-        const descRaw = itemXml.match(/<description>([\s\S]*?)<\/description>/i)?.[1] || '';
-        const sourceRaw = itemXml.match(/<source[^>]*>([\s\S]*?)<\/source>/i)?.[1] || '';
+      const xml = (await resp.text()).slice(0, 500_000);
+      const items = extractXmlTagBlocks(xml, 'item', 8);
+      for (const itemXml of items) {
+        const titleRaw = extractXmlTagBlocks(itemXml, 'title', 1)[0] || '';
+        const linkRaw = extractXmlTagBlocks(itemXml, 'link', 1)[0] || '';
+        const pubDateRaw = extractXmlTagBlocks(itemXml, 'pubDate', 1)[0] || '';
+        const descRaw = extractXmlTagBlocks(itemXml, 'description', 1)[0] || '';
+        const sourceRaw = extractXmlTagBlocks(itemXml, 'source', 1)[0] || '';
 
         const title = decodeHtmlEntities(titleRaw);
         const url = decodeHtmlEntities(linkRaw);
@@ -4177,8 +4221,9 @@ function formatServerPlanTitle(planTier?: string, billingCycle?: string): string
 }
 
 function resolvePayPalSafeOrigin(req: express.Request): string {
+  const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : undefined;
   const rawOrigin = String(req.headers.origin || '').trim();
-  if (/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(rawOrigin)) {
+  if (/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(rawOrigin) && isAllowedCorsOrigin(rawOrigin, hostHeader)) {
     return rawOrigin;
   }
   const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
@@ -4190,7 +4235,7 @@ function resolvePayPalSafeOrigin(req: express.Request): string {
     .toLowerCase();
   if (forwardedHost && (forwardedProto === 'https' || /\.run\.app$/i.test(forwardedHost))) {
     const candidate = `https://${forwardedHost}`;
-    if (/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(candidate)) {
+    if (/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(candidate) && isAllowedCorsOrigin(candidate, undefined)) {
       return candidate;
     }
   }
@@ -6830,7 +6875,6 @@ app.post('/api/gemini/agent', async (req, res) => {
 
     let responseText = '';
     let collectedGroundingChunks: any[] = [];
-    let sseStarted = false;
 
     const writeAgentSse = (payload: any) => {
       if (!res.writableEnded) {
@@ -6844,7 +6888,6 @@ app.post('/api/gemini/agent', async (req, res) => {
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
-      sseStarted = true;
 
       const runStreamingTurn = async (
         allowWeb: boolean,
@@ -7553,10 +7596,17 @@ function extractConceptSearchQueries(prompt: string): string[] {
 
 async function fetchImageUrlAsDataUrl(targetUrl: string, timeoutMs = 9000): Promise<string | null> {
   try {
-    const resp = await fetch(targetUrl, {
+    const parsed = new URL(String(targetUrl || '').trim());
+    if (parsed.protocol !== 'https:') return null;
+    const isSafeHost = await resolveAndValidatePublicHost(parsed.hostname);
+    if (!isSafeHost) return null;
+
+    const resp = await fetch(parsed.toString(), {
       headers: { 'User-Agent': 'LiddyVisionStudio/1.0' },
+      redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
     });
+    if (resp.status >= 300 && resp.status < 400) return null;
     const ct = (resp.headers.get('content-type') || '').toLowerCase();
     if (!resp.ok || !ct.startsWith('image/')) return null;
     if (ct.includes('svg')) return null;
@@ -8492,9 +8542,25 @@ app.post('/api/gemini/edit-image', async (req, res) => {
 
   const normRatio = normalizeAspectRatio(aspectRatio);
   let resolvedDataUrl = imageDataUrl.trim();
-  if (resolvedDataUrl.startsWith('http://') || resolvedDataUrl.startsWith('https://')) {
-    const converted = await fetchImageUrlAsDataUrl(resolvedDataUrl, 10000);
-    if (converted) resolvedDataUrl = converted;
+  if (/^https?:\/\//i.test(resolvedDataUrl)) {
+    let parsedImageUrl: URL;
+    try {
+      parsedImageUrl = new URL(resolvedDataUrl);
+    } catch {
+      return res.status(400).json({ error: 'Invalid source image URL.' });
+    }
+    if (parsedImageUrl.protocol !== 'https:') {
+      return res.status(400).json({ error: 'External image URLs must use HTTPS.' });
+    }
+    const isSafeHost = await resolveAndValidatePublicHost(parsedImageUrl.hostname);
+    if (!isSafeHost) {
+      return res.status(400).json({ error: 'Localhost, private IP, and internal metadata image URLs are blocked.' });
+    }
+    const converted = await fetchImageUrlAsDataUrl(parsedImageUrl.toString(), 10000);
+    if (!converted) {
+      return res.status(400).json({ error: 'Unable to fetch the provided HTTPS image cleanly.' });
+    }
+    resolvedDataUrl = converted;
   }
 
   const dataMatch = resolvedDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
@@ -9339,7 +9405,6 @@ function detectVoiceKeywordIntent(text: string): { intent: string; target?: stri
 wss.on('connection', async (clientWs: WebSocket, req?: http.IncomingMessage) => {
   let liveSession: any = null;
   let isClosed = false;
-  let isExtendedThinkingSession = false;
   let workspaceSnapshot: any = {};
   let toolCallSeq = 0;
   let exitEmitted = false;
@@ -9884,14 +9949,12 @@ STEP-BY-STEP GUIDED CREATION RULE:
     };
 
     try {
-      isExtendedThinkingSession = false;
       liveSession = await connectLiveModel(false);
     } catch (primaryErr: any) {
       console.warn(
         '[Live Voice] Primary gemini-4-live connect failed, retrying with LOW thinking:',
         primaryErr?.message || primaryErr
       );
-      isExtendedThinkingSession = true;
       liveSession = await connectLiveModel(true);
     }
 
@@ -10965,11 +11028,12 @@ async function startServer() {
     // Guarantee shared invite links and deep routes always resolve to SPA HTML cleanly
     app.get(
       ['/', '/in', '/in/{*splat}', '/intl', '/intl/{*splat}', '/pricing', '/workspace', '/workspace/{*splat}', '/join', '/join/{*splat}', '/admin', '/admin/{*splat}'],
+      spaRateLimiter,
       async (req, res, next) => {
         try {
           const templatePath = path.resolve(__dirname, 'index.html');
           const rawHtml = fs.readFileSync(templatePath, 'utf-8');
-          const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+          const transformed = await vite.transformIndexHtml(req.path, rawHtml);
           res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
         } catch (e) {
           next(e);
@@ -10977,21 +11041,22 @@ async function startServer() {
       }
     );
 
-    app.use(vite.middlewares);
+    app.use(spaRateLimiter, vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     const fallbackIndex = fs.existsSync(path.join(distDir, 'index.html'))
       ? path.join(distDir, 'index.html')
       : path.resolve(__dirname, 'index.html');
 
-    app.use(express.static(distDir));
+    app.use(spaRateLimiter, express.static(distDir));
     app.get(
       ['/', '/in', '/in/{*splat}', '/intl', '/intl/{*splat}', '/pricing', '/workspace', '/workspace/{*splat}', '/join', '/join/{*splat}', '/admin', '/admin/{*splat}'],
+      spaRateLimiter,
       (_req, res) => {
         res.sendFile(fallbackIndex);
       }
     );
-    app.use((req, res, next) => {
+    app.use(spaRateLimiter, (req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
       res.sendFile(fallbackIndex);
     });

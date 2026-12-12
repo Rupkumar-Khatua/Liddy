@@ -1,5 +1,4 @@
 import {
-  Transaction,
   MarketData,
   Invoice,
   IndustryTheme,

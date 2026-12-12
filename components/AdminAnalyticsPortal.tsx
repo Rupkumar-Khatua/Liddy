@@ -226,7 +226,6 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
   const [razorpayKeyId, setRazorpayKeyId] = useState(payoutConfig.razorpayKeyId || '');
   const [razorpayKeySecret, setRazorpayKeySecret] = useState(payoutConfig.razorpayKeySecret || '');
   const [razorpayWebhookSecret, setRazorpayWebhookSecret] = useState(payoutConfig.razorpayWebhookSecret || '');
-  const [showRazorpaySecret, setShowRazorpaySecret] = useState(false);
 
   const [paypalEnabled, setPaypalEnabled] = useState(Boolean(payoutConfig.paypalEnabled));
   const [paypalEnvironment, setPaypalEnvironment] = useState<'sandbox' | 'live'>(

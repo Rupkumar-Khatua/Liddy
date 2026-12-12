@@ -45,7 +45,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
   const [languageRegionFilter, setLanguageRegionFilter] = useState<'ALL' | 'INDIA' | 'INTERNATIONAL'>('ALL');
   const [languageSearchQuery, setLanguageSearchQuery] = useState('');
   const [complianceRegion, setComplianceRegion] = useState<ComplianceRegion>('OVERVIEW');
-  const [purgeConfirmText, setPurgeConfirmText] = useState('');
   const [isPurging, setIsPurging] = useState(false);
   const [showPurgeSuccess, setShowPurgeSuccess] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -90,7 +89,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
       clearAllTransactions();
       setIsPurging(false);
       setShowPurgeSuccess(true);
-      setPurgeConfirmText('');
       setTimeout(() => setShowPurgeSuccess(false), 3000);
     }, 600);
   };

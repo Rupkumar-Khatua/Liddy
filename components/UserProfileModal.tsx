@@ -35,7 +35,6 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   const [isEditingName, setIsEditingName] = useState(false);
   const [editedName, setEditedName] = useState(currentUser?.displayName || 'User');
   const [nameSavedSuccess, setNameSavedSuccess] = useState(false);
-  const [showPurgeConfirm, setShowPurgeConfirm] = useState(false);
   const [showDeactivateConfirm, setShowDeactivateConfirm] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [actionSuccessNotice, setActionSuccessNotice] = useState<string | null>(null);
@@ -123,12 +122,6 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
       } catch {}
       window.location.reload();
     }
-  };
-
-  const handlePurge = () => {
-    clearAllData();
-    setShowPurgeConfirm(false);
-    onClose();
   };
 
   const isGuest = !currentUser || currentUser.isGuest;

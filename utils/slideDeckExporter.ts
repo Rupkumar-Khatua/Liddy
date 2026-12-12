@@ -18,7 +18,7 @@ function sanitizeSafeFileName(raw: string): string {
 }
 
 function stripHash(hex: string): string {
-  return String(hex || '#FFFFFF').replace('#', '').toUpperCase();
+  return String(hex || '#FFFFFF').replace(/#/g, '').toUpperCase();
 }
 
 function hexToPdfRgb(hex: string): string {

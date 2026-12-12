@@ -269,18 +269,6 @@ function toIsoString(val: unknown): string {
   return new Date().toISOString();
 }
 
-function formatRelativeTime(iso: string): string {
-  const date = new Date(iso);
-  const diffMs = Date.now() - date.getTime();
-  if (!Number.isFinite(diffMs) || diffMs < 0) return 'Just now';
-  const mins = Math.floor(diffMs / 60000);
-  if (mins < 1) return 'Just now';
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-}
-
 const AgentChartCard: React.FC<{ spec: AgentChartSpec; fallbackCurrency: string }> = ({
   spec,
   fallbackCurrency,
