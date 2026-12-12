@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { Transaction } from '../types';
 import { useFinMind } from '../context/FinMindContext';
+import { acquireBodyScrollLock } from '../utils/scrollLock';
+import { GLOBAL_CURRENCY_OPTIONS } from '../utils/financeMath';
 
 interface TransactionModalProps {
   transaction: Transaction;
@@ -10,16 +12,12 @@ interface TransactionModalProps {
 }
 
 const TransactionModal: React.FC<TransactionModalProps> = ({ transaction, onClose, onUpdate }) => {
-  const { deleteTransaction, currencySymbol, paymentRegion } = useFinMind();
+  const { deleteTransaction, currencySymbol, setCurrencySymbol, paymentRegion } = useFinMind();
   const [formData, setFormData] = useState(transaction);
 
   // Lock body scroll when modal is active
   useEffect(() => {
-    const original = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = original;
-    };
+    return acquireBodyScrollLock();
   }, []);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
@@ -69,26 +67,40 @@ const TransactionModal: React.FC<TransactionModalProps> = ({ transaction, onClos
             />
           </div>
 
-          <div className="flex gap-4">
+          <div className="flex gap-3">
             <div className="flex-1">
               <label className="block text-xs font-bold text-neutral-400 uppercase tracking-wider mb-1.5 font-mono">Amount ({currencySymbol})</label>
-              <input 
-                type="number" 
-                name="amount"
-                step="0.01"
-                value={formData.amount}
-                onChange={handleChange}
-                className="w-full bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-xl px-4 py-3 font-mono font-bold text-neutral-900 dark:text-white focus:ring-2 focus:ring-indigo-500 text-sm outline-none"
-              />
+              <div className="flex gap-1.5">
+                <select
+                  aria-label="Currency"
+                  value={currencySymbol}
+                  onChange={(e) => setCurrencySymbol(e.target.value)}
+                  className="bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-xl px-2 py-3 font-bold text-neutral-900 dark:text-white text-xs outline-none cursor-pointer shrink-0"
+                >
+                  {GLOBAL_CURRENCY_OPTIONS.map((c) => (
+                    <option key={c.code} value={c.symbol}>
+                      {c.code} ({c.symbol})
+                    </option>
+                  ))}
+                </select>
+                <input 
+                  type="number" 
+                  name="amount"
+                  step="0.01"
+                  value={formData.amount}
+                  onChange={handleChange}
+                  className="w-full min-w-0 bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-xl px-4 py-3 font-mono font-bold text-neutral-900 dark:text-white focus:ring-2 focus:ring-indigo-500 text-sm outline-none"
+                />
+              </div>
             </div>
-            <div className="flex-1">
+            <div className="w-36 shrink-0">
               <label className="block text-xs font-bold text-neutral-400 uppercase tracking-wider mb-1.5 font-mono">Date</label>
               <input 
                 type="date" 
                 name="date"
                 value={formData.date}
                 onChange={handleChange}
-                className="w-full bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-xl px-4 py-3 font-mono font-medium text-neutral-900 dark:text-white focus:ring-2 focus:ring-indigo-500 text-xs outline-none"
+                className="w-full bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-xl px-3 py-3 font-mono font-medium text-neutral-900 dark:text-white focus:ring-2 focus:ring-indigo-500 text-xs outline-none"
               />
             </div>
           </div>

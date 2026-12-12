@@ -6,6 +6,7 @@ import { auth } from '../firebase';
 import { Invoice, StockHolding, StockPortfolioState, WindowId } from '../types';
 import { InvoiceDetailModal } from './InvoiceDetailModal';
 import { UPIPaymentModal } from './UPIPaymentModal';
+import { GLOBAL_CURRENCY_OPTIONS } from '../utils/financeMath';
 
 // Non-purple high-clarity financial palette
 const COLORS = ['#0F766E', '#0284C7', '#10B981', '#D97706', '#E11D48', '#475569'];
@@ -90,9 +91,14 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
     return () => window.clearInterval(timer);
   }, []);
 
+  const selectedBrokerName =
+    stockPortfolio.brokerName && stockPortfolio.brokerName !== 'Unselected'
+      ? stockPortfolio.brokerName.trim()
+      : '';
+
   // Stock Portfolio Drawer / Modal State
   const [isPortfolioModalOpen, setIsPortfolioModalOpen] = useState(false);
-  const [draftBroker, setDraftBroker] = useState(stockPortfolio.brokerName || 'Zerodha Kite');
+  const [draftBroker, setDraftBroker] = useState(selectedBrokerName);
   const [draftCurrency, setDraftCurrency] = useState(stockPortfolio.currency || '₹');
   const [draftTotalValue, setDraftTotalValue] = useState(String(stockPortfolio.totalValue || 0));
   const [draftTotalInvested, setDraftTotalInvested] = useState(String(stockPortfolio.totalInvested || 0));
@@ -121,7 +127,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
   };
 
   const openPortfolioEditor = () => {
-    setDraftBroker(stockPortfolio.brokerName || 'Zerodha Kite');
+    setDraftBroker(selectedBrokerName);
     setDraftCurrency(stockPortfolio.currency || '₹');
     setDraftTotalValue(String(stockPortfolio.totalValue || 0));
     setDraftTotalInvested(String(stockPortfolio.totalInvested || 0));
@@ -256,7 +262,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
     setSavingPortfolio(true);
     try {
       const nextState: StockPortfolioState = {
-        brokerName: draftBroker.trim() || 'Zerodha Kite',
+        brokerName: draftBroker.trim(),
         totalValue: Math.max(0, Number(draftTotalValue) || 0),
         totalInvested: Math.max(0, Number(draftTotalInvested) || 0),
         currency: draftCurrency || '₹',
@@ -386,7 +392,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
           <div>
             <div className="flex items-center justify-between gap-2">
               <p className="text-neutral-500 dark:text-neutral-400 text-xs font-semibold uppercase tracking-wider font-mono">
-                Stock Portfolio · {stockPortfolio.brokerName}
+                Stock Portfolio{selectedBrokerName ? ` · ${selectedBrokerName}` : ''}
               </p>
               <button
                 type="button"
@@ -440,7 +446,9 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
               })
             ) : (
               <p className="text-xs text-neutral-400 dark:text-neutral-500 font-mono py-2">
-                Connect your stock broking app ({stockPortfolio.brokerName}) &amp; enter your holdings or current balance.
+                {selectedBrokerName
+                  ? `Connected to ${selectedBrokerName} — enter your holdings or current balance.`
+                  : 'Select your stock broker & enter your holdings or current balance.'}
               </p>
             )}
           </div>
@@ -815,6 +823,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
                       onChange={(e) => setDraftBroker(e.target.value)}
                       className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-xs sm:text-sm font-bold outline-none focus:border-sky-500"
                     >
+                      <option value="">Select a stock broker (optional)</option>
                       {BROKER_OPTIONS.map((b) => (
                         <option key={b} value={b}>
                           {b}
@@ -832,10 +841,11 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
                       onChange={(e) => setDraftCurrency(e.target.value)}
                       className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-xs sm:text-sm font-bold outline-none focus:border-sky-500"
                     >
-                      <option value="₹">₹ INR</option>
-                      <option value="$">$ USD</option>
-                      <option value="€">€ EUR</option>
-                      <option value="£">£ GBP</option>
+                      {GLOBAL_CURRENCY_OPTIONS.map((c) => (
+                        <option key={c.code} value={c.symbol}>
+                          {c.symbol} {c.code}
+                        </option>
+                      ))}
                     </select>
                   </div>
                 </div>

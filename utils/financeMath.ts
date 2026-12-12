@@ -1,44 +1,135 @@
-import { PlanTier, InvoiceLineItem, PaymentRegion, BillingCycle, PaymentRail } from '../types';
+import { PlanTier, InvoiceLineItem, PaymentRegion, BillingCycle, PaymentRail, GeoCurrencyState } from '../types';
 
 export const FREE_FEATURE_TRY_LIMIT = 5;
 
-export const FIXED_REGIONAL_PRICING = {
-  IN: {
-    currency: 'INR' as const,
-    symbol: '₹' as const,
-    day: 49,
-    monthly: 149,
-    annual: 999,
+export interface UsdPlanSpec {
+  id: BillingCycle;
+  planTier: 'pro' | 'enterprise';
+  billingCycle: BillingCycle;
+  title: string;
+  audience: string;
+  priceUsd: number;
+  compareAtUsd?: number;
+  effectiveMonthlyUsd: number | null;
+  savingsUsd: number;
+  savingsPct: number;
+  periodLabel: string;
+  dailyBreakdownLabel: string;
+  savingsHeadline?: string;
+  isFlagship?: boolean;
+  isLifetime?: boolean;
+  tagline: string;
+  features: string[];
+}
+
+export const USD_PLANS: Record<BillingCycle, UsdPlanSpec> = {
+  monthly: {
+    id: 'monthly',
+    planTier: 'pro',
+    billingCycle: 'monthly',
+    title: 'Plus',
+    audience: 'For individual flexibility',
+    priceUsd: 15,
+    effectiveMonthlyUsd: 15,
+    savingsUsd: 0,
+    savingsPct: 0,
+    periodLabel: '/ month',
+    dailyBreakdownLabel: '$0.50 / day',
+    tagline: 'Month-to-month access across AI CFO, Vision Studio & Swiss Invoicing with zero long-term lock-in.',
+    features: [
+      'Unlimited Liddy AI Chat, Autonomous Financial Agent & Live Voice',
+      'Unlimited Paper-to-Digital Receipt OCR & 5 Swiss Invoice Templates',
+      'Unlimited Vision Mind Maps, HTML Slide Decks & HD Video Rooms',
+      '100% ad-free workspace with instant Gmail / PDF receipts',
+    ],
   },
-  INTL: {
-    currency: 'USD' as const,
-    symbol: '$' as const,
-    day: 2,
-    monthly: 9,
-    annual: 20,
+  quarterly: {
+    id: 'quarterly',
+    planTier: 'pro',
+    billingCycle: 'quarterly',
+    title: 'Growth',
+    audience: 'For quarterly planners',
+    priceUsd: 39,
+    compareAtUsd: 45,
+    effectiveMonthlyUsd: 13,
+    savingsUsd: 6,
+    savingsPct: 13,
+    periodLabel: '/ 3 months',
+    dailyBreakdownLabel: '$13.00 / mo · $0.43 / day',
+    savingsHeadline: 'Save $6 (13% off)',
+    tagline: 'Lock in a full quarter of uninterrupted financial modeling and client invoicing below monthly cost.',
+    features: [
+      'Everything in Plus across 90 continuous days',
+      'Unlimited multi-format A4, Letter & 80mm thermal billing',
+      'Connected MCP workspace connectors & SKILL.md financial workflows',
+      '100% ad-free workspace across desktop & mobile sessions',
+    ],
+  },
+  annual: {
+    id: 'annual',
+    planTier: 'pro',
+    billingCycle: 'annual',
+    title: 'Apex',
+    audience: 'Most popular · Maximum annual value',
+    priceUsd: 119,
+    compareAtUsd: 180,
+    effectiveMonthlyUsd: 9.92,
+    savingsUsd: 61,
+    savingsPct: 34,
+    periodLabel: '/ year',
+    dailyBreakdownLabel: '$9.92 / mo · under $0.33 / day',
+    savingsHeadline: 'Save $61 (34% off — 4 months free)',
+    isFlagship: true,
+    tagline: 'Flagship annual rate for power founders and everyday investors — 4 months effectively free.',
+    features: [
+      'Full 12 months of unlimited AI CFO, Receipt OCR & HTML Slides',
+      'Unlimited HD collaborative video rooms & live market streaming',
+      'Priority AI failover routing across Gemini, Groq, OpenRouter & Ollama',
+      '100% ad-free experience synced across every signed-in device',
+    ],
+  },
+  lifetime: {
+    id: 'lifetime',
+    planTier: 'enterprise',
+    billingCycle: 'lifetime',
+    title: 'Enterprise',
+    audience: 'For teams, agencies & enterprises',
+    priceUsd: 999,
+    compareAtUsd: 1800,
+    effectiveMonthlyUsd: null,
+    savingsUsd: 801,
+    savingsPct: 45,
+    periodLabel: 'one-time · perpetual license',
+    dailyBreakdownLabel: 'Pay once · Saves $1,800+ over 10 yrs vs monthly',
+    savingsHeadline: 'Zero recurring fees forever',
+    isLifetime: true,
+    tagline: 'Perpetual enterprise workspace ownership with multi-seat governance and unlimited AI & studio usage.',
+    features: [
+      'Perpetual Enterprise license — never pay another renewal bill',
+      'Multi-seat team workspace governance & organization billing ledger',
+      'Dedicated priority capacity across AI Agent, Image Studio & Video Rooms',
+      'Permanent 100% ad-free enterprise access + white-glove invoice templates',
+    ],
   },
 };
 
 export const PLAN_CATALOG: Record<PlanTier, {
   id: PlanTier;
   name: string;
-  dailyUsd?: number;
-  dailyInr?: number;
   monthlyUsd: number;
+  quarterlyUsd: number;
   annualTotalUsd: number;
-  monthlyInr: number;
-  annualTotalInr: number;
+  lifetimeUsd?: number;
   tagline: string;
   quotaLabel: string;
   features: string[];
 }> = {
   free: {
     id: 'free',
-    name: 'Starter Free',
+    name: 'Starter',
     monthlyUsd: 0,
+    quarterlyUsd: 0,
     annualTotalUsd: 0,
-    monthlyInr: 0,
-    annualTotalInr: 0,
     tagline: 'Dashboard, daily expense tracking & stock portfolio open forever, plus 5 AI & Studio tries.',
     quotaLabel: '5 AI & Studio tries total',
     features: [
@@ -47,40 +138,127 @@ export const PLAN_CATALOG: Record<PlanTier, {
       'Live market overview & personal category breakdown',
     ],
   },
-  day: {
-    id: 'day',
-    name: '1-Day Unlimited Pass',
-    dailyUsd: FIXED_REGIONAL_PRICING.INTL.day,
-    dailyInr: FIXED_REGIONAL_PRICING.IN.day,
-    monthlyUsd: FIXED_REGIONAL_PRICING.INTL.day,
-    annualTotalUsd: FIXED_REGIONAL_PRICING.INTL.day,
-    monthlyInr: FIXED_REGIONAL_PRICING.IN.day,
-    annualTotalInr: FIXED_REGIONAL_PRICING.IN.day,
-    tagline: 'Full unlimited workspace access for 24 hours with zero recurring commitment.',
-    quotaLabel: '24h unlimited access',
-    features: [
-      'Unlimited Liddy AI Chat, Financial Agent & Voice sessions for 24h',
-      'Unlimited Vision Mind Maps, HTML Slides & HD Video Rooms',
-      'Unlimited Receipt-to-Digital-Bill OCR & all Swiss templates',
-    ],
-  },
   pro: {
     id: 'pro',
-    name: 'Liddy Pro',
-    monthlyUsd: FIXED_REGIONAL_PRICING.INTL.monthly,
-    annualTotalUsd: FIXED_REGIONAL_PRICING.INTL.annual,
-    monthlyInr: FIXED_REGIONAL_PRICING.IN.monthly,
-    annualTotalInr: FIXED_REGIONAL_PRICING.IN.annual,
+    name: 'Plus',
+    monthlyUsd: USD_PLANS.monthly.priceUsd,
+    quarterlyUsd: USD_PLANS.quarterly.priceUsd,
+    annualTotalUsd: USD_PLANS.annual.priceUsd,
     tagline: 'Unlimited AI CFO, Vision Studio, Slides & Clean Swiss Paper Invoicing.',
-    quotaLabel: 'Unlimited everything',
+    quotaLabel: 'Unlimited Plus / Growth / Apex access',
     features: [
       'Unlimited Liddy AI Financial Agent, OCR & autonomous ledger tools',
       'Unlimited Clean Swiss Paper Invoices & Bill-to-Digital templates',
       'Unlimited Mind Maps, Gamma-style HTML Decks & HD Video Calls',
-      '100% ad-free workspace with priority email receipts',
+      '100% ad-free workspace with instant downloadable & email receipts',
+    ],
+  },
+  enterprise: {
+    id: 'enterprise',
+    name: 'Enterprise',
+    monthlyUsd: 0,
+    quarterlyUsd: 0,
+    annualTotalUsd: 0,
+    lifetimeUsd: USD_PLANS.lifetime.priceUsd,
+    tagline: 'Perpetual lifetime workspace license for teams, studios, and enterprises.',
+    quotaLabel: 'Lifetime perpetual license',
+    features: [
+      'Perpetual lifetime unlock with zero recurring subscription fees',
+      'Multi-seat organization support, analytics & custom MCP workflows',
+      'Unlimited AI Studio, Voice CFO, Invoicing & HD Video Collaboration',
+      '100% ad-free forever across all connected seats and devices',
     ],
   },
 };
+
+export function getPlanDisplayName(planTier: PlanTier, billingCycle?: BillingCycle | string): string {
+  if (planTier === 'enterprise' || billingCycle === 'lifetime') return USD_PLANS.lifetime.title;
+  if (planTier === 'free') return PLAN_CATALOG.free.name;
+  if (billingCycle === 'annual') return USD_PLANS.annual.title;
+  if (billingCycle === 'quarterly') return USD_PLANS.quarterly.title;
+  if (billingCycle === 'monthly') return USD_PLANS.monthly.title;
+  return 'Plus';
+}
+
+export interface CountryCurrencySpec {
+  currencyCode: string;
+  currencySymbol: string;
+  countryName: string;
+}
+
+export const COUNTRY_CURRENCY_MAP: Record<string, CountryCurrencySpec> = {
+  US: { currencyCode: 'USD', currencySymbol: '$', countryName: 'United States' },
+  IN: { currencyCode: 'INR', currencySymbol: '₹', countryName: 'India' },
+  GB: { currencyCode: 'GBP', currencySymbol: '£', countryName: 'United Kingdom' },
+  EU: { currencyCode: 'EUR', currencySymbol: '€', countryName: 'European Union' },
+  DE: { currencyCode: 'EUR', currencySymbol: '€', countryName: 'Germany' },
+  FR: { currencyCode: 'EUR', currencySymbol: '€', countryName: 'France' },
+  IT: { currencyCode: 'EUR', currencySymbol: '€', countryName: 'Italy' },
+  ES: { currencyCode: 'EUR', currencySymbol: '€', countryName: 'Spain' },
+  NL: { currencyCode: 'EUR', currencySymbol: '€', countryName: 'Netherlands' },
+  IE: { currencyCode: 'EUR', currencySymbol: '€', countryName: 'Ireland' },
+  JP: { currencyCode: 'JPY', currencySymbol: '¥', countryName: 'Japan' },
+  CA: { currencyCode: 'CAD', currencySymbol: 'C$', countryName: 'Canada' },
+  AU: { currencyCode: 'AUD', currencySymbol: 'A$', countryName: 'Australia' },
+  SG: { currencyCode: 'SGD', currencySymbol: 'S$', countryName: 'Singapore' },
+  AE: { currencyCode: 'AED', currencySymbol: 'د.إ', countryName: 'United Arab Emirates' },
+  CH: { currencyCode: 'CHF', currencySymbol: 'CHF', countryName: 'Switzerland' },
+  BR: { currencyCode: 'BRL', currencySymbol: 'R$', countryName: 'Brazil' },
+  MX: { currencyCode: 'MXN', currencySymbol: 'MX$', countryName: 'Mexico' },
+  KR: { currencyCode: 'KRW', currencySymbol: '₩', countryName: 'South Korea' },
+  SA: { currencyCode: 'SAR', currencySymbol: '﷼', countryName: 'Saudi Arabia' },
+  SE: { currencyCode: 'SEK', currencySymbol: 'kr', countryName: 'Sweden' },
+  NZ: { currencyCode: 'NZD', currencySymbol: 'NZ$', countryName: 'New Zealand' },
+  ZA: { currencyCode: 'ZAR', currencySymbol: 'R', countryName: 'South Africa' },
+  PH: { currencyCode: 'PHP', currencySymbol: '₱', countryName: 'Philippines' },
+  ID: { currencyCode: 'IDR', currencySymbol: 'Rp', countryName: 'Indonesia' },
+  MY: { currencyCode: 'MYR', currencySymbol: 'RM', countryName: 'Malaysia' },
+};
+
+export const GLOBAL_CURRENCY_OPTIONS: Array<{
+  code: string;
+  symbol: string;
+  label: string;
+}> = [
+  { code: 'USD', symbol: '$', label: 'USD ($) — US Dollar' },
+  { code: 'INR', symbol: '₹', label: 'INR (₹) — Indian Rupee' },
+  { code: 'EUR', symbol: '€', label: 'EUR (€) — Euro' },
+  { code: 'GBP', symbol: '£', label: 'GBP (£) — British Pound' },
+  { code: 'JPY', symbol: '¥', label: 'JPY (¥) — Japanese Yen' },
+  { code: 'AUD', symbol: 'A$', label: 'AUD (A$) — Australian Dollar' },
+  { code: 'CAD', symbol: 'C$', label: 'CAD (C$) — Canadian Dollar' },
+  { code: 'SGD', symbol: 'S$', label: 'SGD (S$) — Singapore Dollar' },
+  { code: 'AED', symbol: 'د.إ', label: 'AED (د.إ) — UAE Dirham' },
+  { code: 'CHF', symbol: 'CHF', label: 'CHF — Swiss Franc' },
+  { code: 'BRL', symbol: 'R$', label: 'BRL (R$) — Brazilian Real' },
+  { code: 'MXN', symbol: 'MX$', label: 'MXN (MX$) — Mexican Peso' },
+  { code: 'KRW', symbol: '₩', label: 'KRW (₩) — South Korean Won' },
+  { code: 'SEK', symbol: 'kr', label: 'SEK (kr) — Swedish Krona' },
+  { code: 'NZD', symbol: 'NZ$', label: 'NZD (NZ$) — New Zealand Dollar' },
+  { code: 'ZAR', symbol: 'R', label: 'ZAR (R) — South African Rand' },
+  { code: 'PHP', symbol: '₱', label: 'PHP (₱) — Philippine Peso' },
+  { code: 'IDR', symbol: 'Rp', label: 'IDR (Rp) — Indonesian Rupiah' },
+  { code: 'MYR', symbol: 'RM', label: 'MYR (RM) — Malaysian Ringgit' },
+];
+
+export function resolveCurrencyForCountry(countryCode: string): CountryCurrencySpec {
+  const code = String(countryCode || 'US').trim().toUpperCase();
+  return COUNTRY_CURRENCY_MAP[code] || COUNTRY_CURRENCY_MAP.US;
+}
+
+export function formatLocalFxEstimate(usdAmount: number, geo?: GeoCurrencyState | null): string | null {
+  if (!geo || geo.currencyCode === 'USD' || !Number.isFinite(geo.usdToLocalRate) || geo.usdToLocalRate <= 0) {
+    return null;
+  }
+  const converted = usdAmount * geo.usdToLocalRate;
+  const zeroDecimal = geo.currencyCode === 'JPY' || geo.currencyCode === 'KRW' || geo.currencyCode === 'IDR';
+  const decimals = zeroDecimal ? 0 : converted >= 100 ? 0 : 2;
+  const formatted = converted.toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+  return `≈ ${geo.currencySymbol}${formatted} ${geo.currencyCode}`;
+}
 
 export interface RegionalPaymentOption {
   rail: PaymentRail;
@@ -92,23 +270,17 @@ export interface RegionalPaymentOption {
 export const REGIONAL_PAYMENT_OPTIONS: Record<PaymentRegion, RegionalPaymentOption[]> = {
   IN: [
     {
-      rail: 'UPI_QR',
-      label: 'UPI QR Scan',
-      subtitle: 'GPay, PhonePe, Paytm and BHIM in INR',
-      connector: 'in_upi_qr',
-    },
-    {
-      rail: 'UPI_ID',
-      label: 'UPI ID / Handle',
-      subtitle: 'Pay via @okicici, @okaxis or @ybl in INR',
-      connector: 'in_upi_collect',
+      rail: 'PAYPAL',
+      label: 'PayPal (USD Checkout)',
+      subtitle: 'PayPal balance or international card settled in USD',
+      connector: 'paypal_checkout',
     },
   ],
   INTL: [
     {
       rail: 'PAYPAL',
-      label: 'PayPal',
-      subtitle: 'PayPal balance or card in USD',
+      label: 'PayPal (USD Checkout)',
+      subtitle: 'PayPal balance or card settled in USD',
       connector: 'paypal_checkout',
     },
   ],
@@ -161,51 +333,73 @@ export function shouldShowAdsForPlan(planTier: PlanTier, adFreeOverride?: boolea
   return planTier === 'free';
 }
 
+export function shouldWatermarkExport(
+  planTier: PlanTier,
+  isAdminUser: boolean,
+  freeTriesRemaining: number,
+  isPostLimitPreview = false
+): boolean {
+  if (isAdminUser || planTier !== 'free') return false;
+  if (isPostLimitPreview) return true;
+  return freeTriesRemaining < 0;
+}
+
 export function getPlanCheckoutCharge(
   planTier: PlanTier,
   billingCycle: BillingCycle,
-  region: PaymentRegion
+  _region?: PaymentRegion
 ): {
-  currency: 'INR' | 'USD';
-  symbol: '₹' | '$';
+  currency: 'USD';
+  symbol: '$';
   totalCharge: number;
   usdEquivalent: number;
   cycleLabel: string;
 } {
-  let usd = 0;
-  let inr = 0;
-  let cycleLabel = 'Free';
-
-  if (planTier === 'day' || billingCycle === 'daily') {
-    usd = FIXED_REGIONAL_PRICING.INTL.day;
-    inr = FIXED_REGIONAL_PRICING.IN.day;
-    cycleLabel = '24 Hours Unlimited';
-  } else if (planTier === 'pro') {
-    if (billingCycle === 'annual') {
-      usd = FIXED_REGIONAL_PRICING.INTL.annual;
-      inr = FIXED_REGIONAL_PRICING.IN.annual;
-      cycleLabel = '1 Year Unlimited';
-    } else {
-      usd = FIXED_REGIONAL_PRICING.INTL.monthly;
-      inr = FIXED_REGIONAL_PRICING.IN.monthly;
-      cycleLabel = '1 Month Unlimited';
-    }
-  }
-
-  if (region === 'IN') {
+  if (planTier === 'free') {
     return {
-      currency: 'INR',
-      symbol: '₹',
-      totalCharge: inr,
-      usdEquivalent: usd,
-      cycleLabel,
+      currency: 'USD',
+      symbol: '$',
+      totalCharge: 0,
+      usdEquivalent: 0,
+      cycleLabel: 'Free',
     };
   }
+
+  if (planTier === 'enterprise' || billingCycle === 'lifetime') {
+    return {
+      currency: 'USD',
+      symbol: '$',
+      totalCharge: USD_PLANS.lifetime.priceUsd,
+      usdEquivalent: USD_PLANS.lifetime.priceUsd,
+      cycleLabel: 'Enterprise Perpetual License',
+    };
+  }
+
+  if (billingCycle === 'annual') {
+    return {
+      currency: 'USD',
+      symbol: '$',
+      totalCharge: USD_PLANS.annual.priceUsd,
+      usdEquivalent: USD_PLANS.annual.priceUsd,
+      cycleLabel: '1 Year Apex Plan',
+    };
+  }
+
+  if (billingCycle === 'quarterly') {
+    return {
+      currency: 'USD',
+      symbol: '$',
+      totalCharge: USD_PLANS.quarterly.priceUsd,
+      usdEquivalent: USD_PLANS.quarterly.priceUsd,
+      cycleLabel: '3 Months Growth Plan',
+    };
+  }
+
   return {
     currency: 'USD',
     symbol: '$',
-    totalCharge: usd,
-    usdEquivalent: usd,
-    cycleLabel,
+    totalCharge: USD_PLANS.monthly.priceUsd,
+    usdEquivalent: USD_PLANS.monthly.priceUsd,
+    cycleLabel: '1 Month Plus Plan',
   };
 }

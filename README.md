@@ -3,10 +3,11 @@
 > **Swiss-precision personal wealth workspace, global equity terminal, automated invoicing studio, and agentic AI CFO powered by Gemini, Firebase Firestore, and Model Context Protocol (MCP).**
 
 [![Stack](https://img.shields.io/badge/Stack-React%2019%20%E2%80%A2%20TypeScript%20%E2%80%A2%20Express%20%E2%80%A2%20Tailwind-4F46E5)](#architecture)
-[![AI Engine](https://img.shields.io/badge/AI-Gemini%204%20Hydrogen%20%2B%203.1%20Flash%20Lite-0F766E)](#liddy-ai-cfo-agent--skills)
+[![AI Engine](https://img.shields.io/badge/AI-Gemini%204%20Hydrogen%20%2B%203.1%20Flash%20Lite-0F766E)](#liddy-ai-cfo-external-connectors--skills-skillmd)
+[![Payments](https://img.shields.io/badge/Payments-Razorpay%20UPI%20%2B%20PayPal%20Orders%20v2-0EA5E9)](#automatic-regional-payment-isolation-in-vs-intl)
 [![Database](https://img.shields.io/badge/Cloud-Firebase%20Auth%20%2B%20Firestore-D97706)](#firestore-schema--security-model)
 
-Liddy unifies everyday expense tracking, OCR receipt scanning, brokerage portfolio analytics, multi-format presentation creation, Swiss-precision invoicing, and an autonomous AI CFO inside one cohesive workspace with strict automatic regional isolation (`/in` and `/intl`).
+Liddy unifies everyday expense tracking, OCR receipt scanning, brokerage portfolio analytics, multi-format presentation creation, Swiss-precision invoicing, real verified regional payments, and an autonomous AI CFO inside one cohesive workspace with strict automatic regional isolation (`/in` and `/intl`).
 
 ---
 
@@ -18,43 +19,44 @@ Liddy unifies everyday expense tracking, OCR receipt scanning, brokerage portfol
 | **Expense Ledger & OCR** | `/workspace/expenses` | Multi-currency ledger (`INR ₹`, `USD $`, etc.), category auditing, duplicate cleansing, and receipt photo extraction. |
 | **Swiss Invoice Studio** | `/workspace/invoices` | 5 Swiss paper templates across A4, US Letter, and Thermal formats with print-ready PDF, HTML, `.eml`, and Gmail dispatch. |
 | **Global Markets** | `/workspace/markets` | Real-time equity quotes, watchlists, company financial deep dives, and curated market wire search grounding. |
-| **Liddy AI CFO** | `/workspace/agent` | Conversational + Agentic workflows with inline Recharts graphs, CSV exports, pure-TS `.pdf` reports, MCP Connectors, and `SKILL.md` playbooks. |
+| **Liddy AI CFO** | `/workspace/agent` | Conversational + Agentic workflows with inline Recharts graphs, CSV exports, pure-TS `.pdf` reports, real Google Workspace OAuth + Custom MCP connectors, and `SKILL.md` playbooks. |
 | **Live Voice Advisor** | `/workspace/voice` | Full-duplex Gemini Live acoustic voice sessions with real-time financial context. |
 | **Vision Studio** | `/workspace/vision` | Multi-slide AI financial decks, goal artwork generation, collaborative rooms, and `.pptx`, `.pdf`, `.html`, `.md` exports. |
-| **Admin Portal** | `/admin` | Platform analytics, revenue telemetry, payout gateway configuration, and live Design/Assets documentation kit. |
+| **Admin Portal** | `/admin` | Platform analytics, revenue telemetry, Razorpay UPI + PayPal gateway credentials, Resend/SMTP Email & Twilio SMS dispatch pipeline, and live Design/Assets documentation kit. |
 
 ---
 
 ## Automatic Regional Payment Isolation (`/in` vs `/intl`)
 
-Liddy enforces strict payment-rail separation without exposing regional switchers in customer UI:
+Liddy enforces strict payment-rail separation and cryptographic server-side settlement verification without client-side region switchers or manual UTR/OTP bypasses:
 
 1. **First-Visit Detection**: On initial load, `FinMindContext` queries `/api/geo/region` (server IP geo headers) and inspects client timezone (`Asia/Kolkata`) to classify users into `IN` or `INTL`.
 2. **Scoped Routing (`utils/router.ts`)**:
-   - **`/in/*` (India Experience)**: Defaults currency to `INR ₹`, renders tier pricing in rupees (`₹49` Day / `₹149` Month / `₹999` Year), activates **UPI QR & VPA** settlement flows (`Hyperswitch` India + `UPIPaymentModal`), and completely hides PayPal UI/copy across pricing, checkout, and invoices.
-   - **`/intl/*` (International Experience)**: Defaults currency to `USD $`, renders tier pricing in dollars (`$2` Day / `$9` Month / `$20` Year), activates **PayPal** checkout & client payment links, and completely hides UPI UI/copy everywhere in the app.
-3. **Locked Integrity**: All checkout modals, invoices, and pricing views read the resolved regional route automatically.
+   - **`/in/*` (India Experience — Razorpay UPI)**: Defaults currency to `INR ₹`, renders tier pricing in rupees (`₹49` Day / `₹149` Month / `₹999` Year), activates **Razorpay UPI Orders** (`POST /api/payments/razorpay/create-order`), opens official `checkout.razorpay.com/v1/checkout.js` (UPI-prioritized), and activates plans **only** after server-side HMAC-SHA256 signature verification + Razorpay Payment API status check (`POST /api/payments/razorpay/verify`) or verified webhook (`/api/payments/razorpay/webhook`). PayPal UI is completely hidden.
+   - **`/intl/*` (International Experience — PayPal Orders v2)**: Defaults currency to `USD $`, renders tier pricing in dollars (`$2` Day / `$9` Month / `$20` Year), activates **PayPal Smart Buttons** (`POST /api/payments/paypal/create-order` + server capture `POST /api/payments/paypal/capture-order`), and completely hides UPI UI/copy everywhere.
+3. **Real-Time Post-Payment Email & SMS Confirmation**:
+   - Immediately after verified settlement (Razorpay signature + API check or PayPal completed capture), `dispatchPostPaymentConfirmations()` on `server.ts` dispatches:
+     - **Official Tax Receipt Email** via **Resend API** (`POST https://api.resend.com/emails`) or **Custom SMTP** (`nodemailer`).
+     - **SMS Payment Alert** via **Twilio REST API** to the buyer's verified E.164 mobile number.
+   - Checkout UI displays the authentic server delivery result (`sent` with provider message ID, `not_configured`, or `failed`) with downloadable `.html` / `.eml` invoices and optional client-side Gmail forward.
 
 ---
 
 ## Liddy AI CFO, External Connectors & Skills (`SKILL.md`)
 
-Liddy AI opens with a focused conversation canvas (and a collapsible history rail on demand) wired with server-side failover and persistent Firestore session sync:
+Liddy AI opens with a clean, full-bleed chat canvas (history sidebar stays closed until opened by the user) powered by server-side model failover and persistent Firestore session sync:
 
 ### Model Failover Router (`server.ts`)
 - **Primary Engine**: `gemini-4-hydrogen` handles multi-step reasoning, uploaded bill PDFs, function calling, and live Google Search grounding.
-- **Automatic Resiliency**: If upstream returns `HTTP 429` quota exhaustion or gateway timeout, requests seamlessly fail over to `gemini-3.1-flash-lite` (`ThinkingLevel.MINIMAL`) during a 5-minute cooldown so chat, visualizations, and downloads stay responsive.
+- **Automatic Resiliency**: If upstream returns `HTTP 429` quota exhaustion or gateway timeout, requests seamlessly fail over to `gemini-3.1-flash-lite` (`ThinkingLevel.MINIMAL`) during a 5-minute cooldown.
 
-### Automatic Financial Toolset & Inline Deliverables
-Uploading a bill PDF, statement, or receipt inside Agent Mode automatically triggers structured extraction and generates ready-to-use deliverables inside the chat bubble:
-- **Interactive Charts**: Inline Recharts Bar, Area, and Donut Pie cards rendered from tool specs.
-- **CSV Dashboards**: Multi-column normalized tables previewed inline with 1-click `.csv` download.
-- **Executive PDF Briefs**: Pure TypeScript `%PDF-1.4` multi-page builder (`utils/agentPdfBuilder.ts`) producing downloadable KPI and table reports without external binary dependencies.
-- **Live Ledger Mutations**: Cleanse duplicate transactions, normalize merchant names, or mark overdue invoices paid with user approval.
+### Real Connectors (Google Workspace OAuth + Custom MCP)
+- **Zero Placeholder Apps**: Only real, live integrations appear inside the Claude/ChatGPT-style **Connectors** dialog (`components/AgentStudioDrawers.tsx`). Built-in Liddy finance tools run automatically inside Agent Mode.
+- **1-Click Google Workspace OAuth (`firebase.ts`)**: Authenticate directly via Firebase GoogleAuthProvider for **Google Drive** (`drive.readonly`), **Gmail** (`gmail.readonly`), and **Google Sheets** (`spreadsheets.readonly`). OAuth access tokens remain strictly in browser memory and pull live workspace snippets directly into Gemini prompts.
+- **Custom HTTP/SSE MCP Endpoints**: Register self-hosted JSON-RPC 2.0 MCP servers and run honest **Test** diagnostics against `/api/mcp/inspect` (strictly rejecting unreachable or non-compliant URLs).
 
-### External Connectors (MCP) & Custom Skills
-- **Connectors Modal**: Supports curated external **Workspace** (`Google Drive`, `Gmail`, `Google Sheets`, `Notion`, `Slack`, `GitHub`), **Banking** (`Plaid Open Banking`, `Stripe Treasury`), **Accounting** (`QuickBooks Online`, `Xero Accounting`), plus **Custom HTTP/SSE MCP** endpoints verified over JSON-RPC 2.0 (`initialize` + `tools/list`). Built-in Liddy finance capabilities stay active automatically in Agent Mode without cluttering the MCP directory.
-- **Skills Workspace (`SKILL.md`)**: Install community finance playbooks from the `skills.sh` search endpoint (`/api/skills/search`) or author custom workflows with YAML frontmatter and Markdown instructions. Active skills sync to `users/{userId}/ai_skills` in Firestore and inject directly into the Liddy AI system prompt.
+### Skills Workspace (`SKILL.md`)
+- Install verified playbooks from the `skills.sh` search endpoint (`/api/skills/search`) or write custom `SKILL.md` instructions with YAML frontmatter. Active skills persist to `users/{userId}/ai_skills` in Firestore and inject into the Liddy AI system prompt.
 
 ---
 
@@ -73,24 +75,27 @@ Vision Studio (`components/GoalVisualizer.tsx`) combines AI-assisted slide deck 
 |                    CLIENT SPA (React 19 + Vite + Tailwind)              |
 |  utils/router.ts (/in/* | /intl/*)  <->  FinMindContext (State + Auth)  |
 |  - Swiss Paper (#F6F6F4) & Obsidian (#09090B) Design System             |
-|  - Recharts Visualizations · Swiss Print Invoices · Pure-TS PDF/PPTX    |
+|  - Razorpay Checkout JS + PayPal Smart Buttons                          |
+|  - In-Memory Google Workspace OAuth (Drive, Gmail, Sheets)              |
 +------------------------------------+------------------------------------+
-                                     | HTTPS /api/* & Bearer OAuth
+                                     | HTTPS /api/* & Bearer Auth
                                      v
 +-------------------------------------------------------------------------+
 |                EXPRESS FULL-STACK SERVER (server.ts :3000)              |
-|  - /api/gemini/*       Primary (gemini-4-hydrogen) -> Fallback Router   |
-|  - /api/skills/search  Curated + Live skills.sh Registry Search         |
-|  - /api/mcp/inspect    External HTTP/SSE JSON-RPC 2.0 Discovery         |
-|  - /api/geo/region     IP Geo Classification (IN vs INTL)               |
-|  - /api/payments/*     Hyperswitch India UPI & Intl PayPal Verification |
+|  - /api/gemini/*               Gemini 4 Hydrogen -> Fallback Router     |
+|  - /api/payments/razorpay/*    Order Creation, HMAC-SHA256 & API Check  |
+|  - /api/payments/paypal/*      PayPal Orders v2 Create & Capture        |
+|  - /api/admin/notifications/*  Resend / SMTP Email + Twilio SMS         |
+|  - /api/mcp/inspect            Live External HTTP/SSE JSON-RPC Probe    |
+|  - /api/geo/region             IP Geo Classification (IN vs INTL)       |
 +------------------------------------+------------------------------------+
                                      | Firebase Admin & Client SDK
                                      v
 +-------------------------------------------------------------------------+
 |               FIREBASE AUTHENTICATION & FIRESTORE CLOUD DB              |
-|  - Strict Default-Deny firestore.rules (Owner-Scoped Subcollections)    |
-|  - Real-Time Sync: Transactions, Invoices, Portfolio, Chat, Skills, MCP |
+|  - Strict Default-Deny firestore.rules (Owner & Admin Scoped)           |
+|  - /platform_config/payout & /notifications (Admin-Only Secrets)        |
+|  - /platform_config/payout_public & /notifications_public (Public Flags)|
 +-------------------------------------------------------------------------+
 ```
 
@@ -110,9 +115,12 @@ All user financial records live in strictly owner-scoped subcollections protecte
 | `users/{userId}/goals/{goalId}` | Owner scoped | Financial target visuals and savings projections. |
 | `users/{userId}/chat_sessions/{sessionId}` | Owner scoped | Liddy AI threads, serialized Recharts specs, CSV & PDF report payloads. |
 | `users/{userId}/ai_skills/{skillId}` | Owner scoped | Installed `skills.sh` and custom user-authored `SKILL.md` playbooks. |
-| `users/{userId}/mcp_connectors/{connectorId}` | Owner scoped | Connected external Workspace, Banking, Accounting, and Custom MCP servers. |
-| `payments/{paymentId}` | Owner + Admin | Verified Hyperswitch UPI (`IN`) & PayPal (`INTL`) checkout receipts. |
-| `platform_config/payout_public` | Signed-in read | Admin-configured merchant VPA and regional payment activation state. |
+| `users/{userId}/mcp_connectors/{connectorId}` | Owner scoped | Connected Google Workspace OAuth & Custom HTTP/SSE MCP records. |
+| `payments/{paymentId}` | Owner + Admin | Verified Razorpay UPI (`IN`) & PayPal (`INTL`) checkout receipts. |
+| `platform_config/payout` | Admin read/write only | Private Razorpay Key/Webhook Secrets, PayPal Client Secret, and bank info. |
+| `platform_config/payout_public` | Signed-in read | Safe public Razorpay Key ID, PayPal Client ID, payee name, and environment flags. |
+| `platform_config/notifications` | Admin read/write only | Private Resend API key, SMTP password, and Twilio Auth Token. |
+| `platform_config/notifications_public` | Public/Signed-in read | Non-secret notification provider flags (Resend/SMTP/Twilio availability). |
 
 ---
 
@@ -135,14 +143,21 @@ All user financial records live in strictly owner-scoped subcollections protecte
 
 ## Environment Variables
 
-Create a local environment file based on `.env.example` before starting the server:
+Configure via `.env.example` or save credentials directly in **Admin Portal &rarr; Payments**:
 
 | Variable | Required | Purpose |
 | :--- | :--- | :--- |
 | `GEMINI_API_KEY` | Yes | Server-side key for `/api/gemini/*` endpoints (never exposed to browser bundle). |
 | `PORT` | No | Express + Vite server port (defaults to `3000`). |
-| `VITE_GOOGLE_CLIENT_ID` | Optional | Client-side Google Workspace OAuth token flow for direct Gmail invoice sending. |
-| `HYPERSWITCH_API_KEY` | Optional | Live Hyperswitch orchestrator secret for server-side payment verification. |
+| `RAZORPAY_KEY_ID` | Optional | Razorpay API Key ID (`rzp_test_*` or `rzp_live_*`) for India UPI checkout. |
+| `RAZORPAY_KEY_SECRET` | Optional | Private Razorpay Key Secret used strictly on server for order creation & HMAC-SHA256 verification. |
+| `RAZORPAY_WEBHOOK_SECRET` | Optional | Razorpay webhook HMAC secret for `/api/payments/razorpay/webhook`. |
+| `PAYPAL_CLIENT_ID` | Optional | PayPal REST App Client ID for International USD checkout. |
+| `PAYPAL_CLIENT_SECRET` | Optional | Private PayPal REST App Secret used strictly on server for Orders v2 capture. |
+| `PAYPAL_ENV` | Optional | `sandbox` (default) or `live`. |
+| `RESEND_API_KEY` | Optional | Resend transactional email API key for post-payment receipts. |
+| `SMTP_HOST` / `SMTP_USER` / `SMTP_PASS` | Optional | Custom SMTP credentials for Nodemailer receipt dispatch. |
+| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM_NUMBER` | Optional | Twilio REST API credentials for real-time post-payment SMS alerts. |
 
 ---
 
@@ -169,16 +184,17 @@ npm start
 
 ```
 .
-├── App.tsx                       # Root window router & regional shell controller
-├── server.ts                     # Express backend, Gemini failover router, MCP & skills APIs
-├── firebase.ts                   # Firebase SDK initialization & Firestore error wrappers
+├── App.tsx                       # Root window router, ErrorBoundary & regional shell controller
+├── server.ts                     # Express backend: Gemini failover, Razorpay/PayPal, Resend/SMTP/Twilio, MCP & Geo
+├── firebase.ts                   # Firebase SDK, Google Workspace OAuth token manager & Firestore helpers
 ├── firestore.rules               # Default-deny Firestore security rules
 ├── context/
-│   └── FinMindContext.tsx        # App state, Auth, Firestore sync, regional & theme context
+│   └── FinMindContext.tsx        # App state, Auth, Firestore sync, regional, payout & notification config
 ├── components/
-│   ├── ChatAssistant.tsx         # Liddy AI CFO, collapsed sidebar, inline CSV/PDF/chart cards
+│   ├── HyperswitchCheckoutModal.tsx # Verified Razorpay UPI (IN) & PayPal Orders v2 (INTL) checkout modal
+│   ├── ChatAssistant.tsx         # Liddy AI CFO, collapsed sidebar by default, Workspace OAuth & Custom MCP
 │   ├── AgentStudioDrawers.tsx    # Centered Claude/ChatGPT-style Connectors & Skills modals
-│   ├── AdminAnalyticsPortal.tsx  # Admin metrics, user access control & Assets hub
+│   ├── AdminAnalyticsPortal.tsx  # Admin console: Razorpay/PayPal, Resend/SMTP/Twilio, Users & Assets
 │   ├── AdminAssetsShowcase.tsx   # Live tokens, diagrams, media gallery & README viewer
 │   ├── Dashboard.tsx             # Net worth, cashflow analytics & goal widgets
 │   ├── Transactions.tsx          # Expense ledger, OCR receipt scanner & invoice workspace
@@ -186,7 +202,7 @@ npm start
 │   └── Markets.tsx               # Real-time stock quotes, watchlists & news grounding
 ├── services/
 │   ├── geminiService.ts          # Client SDK bridge to /api/gemini/*, /api/skills & /api/mcp
-│   └── agentExtensionsData.ts    # Curated external MCP templates & default finance SKILL.md library
+│   └── agentExtensionsData.ts    # Google Workspace OAuth connector definitions & SKILL.md library
 └── utils/
     ├── router.ts                 # /in and /intl regional URL parser & SEO metadata sync
     ├── agentPdfBuilder.ts        # Pure TypeScript %PDF-1.4 multi-page report builder

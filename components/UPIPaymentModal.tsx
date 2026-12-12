@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import QRCode from 'qrcode';
 import { useFinMind } from '../context/FinMindContext';
+import { acquireBodyScrollLock } from '../utils/scrollLock';
 
 interface UPIPaymentModalProps {
   isOpen: boolean;
@@ -46,11 +47,7 @@ export const UPIPaymentModal: React.FC<UPIPaymentModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      const original = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = original;
-      };
+      return acquireBodyScrollLock();
     }
   }, [isOpen]);
 

@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import { flushSync } from 'react-dom';
 import {
   Transaction,
   Goal,
@@ -11,12 +12,15 @@ import {
   IdeationBoardRecord,
   StockPortfolioState,
   MerchantPayoutConfig,
+  NotificationsConfig,
   AiImageConfig,
   AgentLedgerOperations,
   UserAccessRecord,
   UserAccessStatus,
   BillingCycle,
   PaymentRegion,
+  AdSenseConfig,
+  GeoCurrencyState,
 } from '../types';
 import { auth, db, logout, OperationType, handleFirestoreError } from '../firebase';
 import { onAuthStateChanged } from 'firebase/auth';
@@ -37,9 +41,16 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { SUPPORTED_LANGUAGES, getTranslation, triggerGlobalTranslation } from '../services/localization';
-import { FREE_FEATURE_TRY_LIMIT, shouldShowAdsForPlan } from '../utils/financeMath';
-import { fetchDetectedRegion } from '../services/geminiService';
+import {
+  FREE_FEATURE_TRY_LIMIT,
+  USD_PLANS,
+  shouldShowAdsForPlan,
+  resolveCurrencyForCountry,
+  shouldWatermarkExport,
+} from '../utils/financeMath';
+import { fetchGeoCurrencyState } from '../services/geminiService';
 import { parsePathToWindow, parseRegionFromPath, windowToPath } from '../utils/router';
+import { forceResetBodyScrollLock } from '../utils/scrollLock';
 
 export interface LiddyUser {
   uid?: string;
@@ -64,6 +75,7 @@ interface FinMindContextType extends AppState {
   loginUser: (user: LiddyUser) => void;
   logoutUser: () => Promise<void>;
   trackEngagement: (featureName?: string) => boolean;
+  consumeFeatureRun: (featureName?: string) => { allowed: boolean; watermarked: boolean };
   isGuestTrialExpired: () => boolean;
   isGuestLocked: boolean;
   remainingGuestMinutes: number;
@@ -85,6 +97,7 @@ interface FinMindContextType extends AppState {
   payments: HyperswitchPaymentRecord[];
   upgradePlan: (tier: PlanTier, billingCycle?: BillingCycle) => Promise<void>;
   recordGatewayPayment: (payment: HyperswitchPaymentRecord) => Promise<void>;
+  refreshEntitlement: () => Promise<void>;
   logAnalyticsEvent: (
     eventType: AnalyticsEventType,
     featureWindow: string,
@@ -148,7 +161,9 @@ interface FinMindContextType extends AppState {
   ) => Invoice;
   updateInvoice: (id: string, updates: Partial<Invoice>) => void;
   deleteInvoice: (id: string) => void;
-  markInvoicePaid: (id: string, paymentMethod?: string, upiRef?: string) => void;
+  markInvoicePaid: (id: string, paymentMethod?: string, upiRef?: string, paypalOrderId?: string) => void;
+  paypalSettlementNotice: string | null;
+  clearPaypalSettlementNotice: () => void;
 
   addGoal: (g: Omit<Goal, 'id' | 'createdAt'>) => void;
   deleteGoal: (id: string) => void;
@@ -163,13 +178,23 @@ interface FinMindContextType extends AppState {
   payoutConfig: MerchantPayoutConfig;
   updatePayoutConfig: (next: MerchantPayoutConfig) => Promise<{ ok: boolean; error?: string }>;
 
+  // Post-Payment Email (Resend/SMTP) & SMS (Twilio) Notification Credentials
+  notificationsConfig: NotificationsConfig;
+  updateNotificationsConfig: (next: NotificationsConfig) => Promise<{ ok: boolean; error?: string }>;
+
   // Free AI Image Engine Configuration (Admin Exclusive Secrets + Public Capability Flags)
   aiImageConfig: AiImageConfig;
   updateAiImageConfig: (next: AiImageConfig) => Promise<{ ok: boolean; error?: string }>;
 
-  // Currency & Formatting
+  // Google AdSense Configuration (Admin Managed + Public Free-Tier Slot IDs)
+  adsenseConfig: AdSenseConfig;
+  updateAdSenseConfig: (next: AdSenseConfig) => Promise<{ ok: boolean; error?: string }>;
+
+  // Currency, Geo-Location & Live FX Formatting
   paymentRegion: PaymentRegion;
   setPaymentRegion: (region: PaymentRegion, persist?: boolean) => void;
+  geoCurrency: GeoCurrencyState;
+  refreshGeoCurrency: (forceApplyCurrency?: boolean) => Promise<GeoCurrencyState>;
   currencySymbol: string;
   setCurrencySymbol: (sym: string) => void;
   currencyPlacement: CurrencyPlacement;
@@ -186,7 +211,7 @@ interface FinMindContextType extends AppState {
   openSettings: () => void;
   closeSettings: () => void;
   themeMode: ThemeMode;
-  setThemeMode: (mode: ThemeMode) => void;
+  setThemeMode: (mode: ThemeMode, origin?: { x: number; y: number } | React.MouseEvent<HTMLElement>) => void;
   highContrast: boolean;
   setHighContrast: (val: boolean) => void;
   reducedMotion: boolean;
@@ -275,9 +300,30 @@ function buildInvoicePayload(userId: string, inv: Invoice, isCreate: boolean) {
   if (inv.upiId) payload.upiId = String(inv.upiId).slice(0, 120);
   if (inv.payeeName) payload.payeeName = String(inv.payeeName).slice(0, 120);
   if (inv.paypalId) payload.paypalId = String(inv.paypalId).slice(0, 254);
+  if (inv.paypalOrderId) payload.paypalOrderId = String(inv.paypalOrderId).slice(0, 120);
   if (inv.paymentRegion === 'IN' || inv.paymentRegion === 'INTL') payload.paymentRegion = inv.paymentRegion;
   if (inv.paidAt) payload.paidAt = String(inv.paidAt).slice(0, 64);
   return payload;
+}
+
+function normalizeBrokerName(
+  rawBroker: unknown,
+  totalValue: unknown,
+  totalInvested: unknown,
+  holdings: unknown
+): string {
+  const clean = String(rawBroker || '').trim();
+  if (!clean || clean === 'Unselected') return '';
+  const hasHoldings = Array.isArray(holdings) && holdings.length > 0;
+  if (
+    clean === 'Zerodha Kite' &&
+    (Number(totalValue) || 0) === 0 &&
+    (Number(totalInvested) || 0) === 0 &&
+    !hasHoldings
+  ) {
+    return '';
+  }
+  return clean.slice(0, 80);
 }
 
 export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -329,13 +375,14 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [planTier, setPlanTierState] = useState<PlanTier>(() => {
     const saved = localStorage.getItem('liddy_plan_tier');
     const exp = localStorage.getItem('liddy_plan_expires_at');
-    if (saved === 'day') {
-      if (exp && Date.now() < Date.parse(exp)) return 'day';
-      return 'free';
+    if (saved === 'enterprise') return 'enterprise';
+    if (saved === 'pro' || saved === 'team') {
+      if (exp && Date.now() >= Date.parse(exp)) return 'free';
+      return 'pro';
     }
-    if (saved === 'pro' || saved === 'team') return 'pro';
     return 'free';
   });
+  const serverEntitlementRef = useRef<{ planTier: PlanTier; adFree: boolean; planExpiresAt: string | null } | null>(null);
   const [adFree, setAdFreeState] = useState<boolean>(() => {
     return localStorage.getItem('liddy_ad_free') === 'true';
   });
@@ -370,7 +417,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return localStorage.getItem('liddy_reduced_motion') === 'true';
   });
 
-  // Settings: Region & Currency
+  // Settings: Region & Currency (Live IP Geo + Real FX Rates)
   const [paymentRegion, setPaymentRegionState] = useState<PaymentRegion>(() => {
     try {
       const pathRegion = parseRegionFromPath(window.location.pathname);
@@ -382,6 +429,58 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     } catch {}
     return 'INTL';
   });
+
+  const [geoCurrency, setGeoCurrency] = useState<GeoCurrencyState>(() => {
+    try {
+      const cached = localStorage.getItem('liddy_geo_currency_cache');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        const rateNum = Number(parsed?.usdToLocalRate ?? parsed?.fxRateFromUsd);
+        if (parsed && typeof parsed.currencyCode === 'string' && typeof parsed.currencySymbol === 'string' && Number.isFinite(rateNum) && rateNum > 0) {
+          return {
+            countryCode: String(parsed.countryCode || 'US'),
+            countryName: String(parsed.countryName || 'United States'),
+            region: parsed.region === 'IN' ? 'IN' : 'INTL',
+            currencyCode: parsed.currencyCode,
+            currencySymbol: parsed.currencySymbol,
+            usdToLocalRate: rateNum,
+            rateSource: String(parsed.rateSource || 'cache'),
+            updatedAt: String(parsed.updatedAt || new Date().toISOString()),
+            source: String(parsed.source || parsed.detectionSource || 'cache'),
+          };
+        }
+      }
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+      if (/kolkata|calcutta|india/i.test(tz)) {
+        const mapped = resolveCurrencyForCountry('IN');
+        return {
+          countryCode: 'IN',
+          countryName: mapped.countryName,
+          region: 'IN',
+          currencyCode: mapped.currencyCode,
+          currencySymbol: mapped.currencySymbol,
+          usdToLocalRate: 84,
+          rateSource: 'pending-live-fx',
+          updatedAt: new Date().toISOString(),
+          source: 'timezone',
+        };
+      }
+    } catch {}
+    return {
+      countryCode: 'US',
+      countryName: 'United States',
+      region: 'INTL',
+      currencyCode: 'USD',
+      currencySymbol: '$',
+      usdToLocalRate: 1,
+      rateSource: 'usd-base',
+      updatedAt: new Date().toISOString(),
+      source: 'default',
+    };
+  });
+
+  const geoCurrencyRef = useRef<GeoCurrencyState>(geoCurrency);
+  geoCurrencyRef.current = geoCurrency;
 
   const syncBrowserUrlForRegion = useCallback((region: PaymentRegion) => {
     if (typeof window === 'undefined') return;
@@ -402,10 +501,70 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           localStorage.setItem('liddy_payment_region', region);
         } catch {}
       }
-      if (!localStorage.getItem('liddy_currency_symbol')) {
-        setCurrencySymbolState(region === 'IN' ? '₹' : '$');
-      }
       syncBrowserUrlForRegion(region);
+    },
+    [syncBrowserUrlForRegion]
+  );
+
+  const [currencySymbol, setCurrencySymbolState] = useState<string>(() => {
+    const saved = localStorage.getItem('liddy_currency_symbol');
+    if (saved) return saved;
+    try {
+      const cached = localStorage.getItem('liddy_geo_currency_cache');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed?.currencySymbol) return String(parsed.currencySymbol);
+      }
+      const pathRegion = parseRegionFromPath(window.location.pathname);
+      if (pathRegion === 'IN') return '₹';
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+      if (/kolkata|calcutta|india/i.test(tz)) return '₹';
+    } catch {}
+    return '$';
+  });
+
+  const refreshGeoCurrency = useCallback(
+    async (forceApplyCurrency = false): Promise<GeoCurrencyState> => {
+      let tz = '';
+      try {
+        tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+      } catch {}
+      if (forceApplyCurrency) {
+        try {
+          localStorage.removeItem('liddy_currency_manual');
+        } catch {}
+      }
+      const liveGeo = await fetchGeoCurrencyState(tz);
+      if (!liveGeo) {
+        return geoCurrencyRef.current;
+      }
+      setGeoCurrency(liveGeo);
+      try {
+        localStorage.setItem('liddy_geo_currency_cache', JSON.stringify(liveGeo));
+      } catch {}
+
+      const hasManualCurrency = (() => {
+        if (forceApplyCurrency) return false;
+        try {
+          return localStorage.getItem('liddy_currency_manual') === 'true';
+        } catch {
+          return false;
+        }
+      })();
+
+      if (!hasManualCurrency && liveGeo.currencySymbol) {
+        setCurrencySymbolState(liveGeo.currencySymbol);
+        try {
+          localStorage.setItem('liddy_currency_symbol', liveGeo.currencySymbol);
+        } catch {}
+      }
+
+      const pathRegion = typeof window !== 'undefined' ? parseRegionFromPath(window.location.pathname) : null;
+      if (!pathRegion && (liveGeo.region === 'IN' || liveGeo.region === 'INTL')) {
+        setPaymentRegionState(liveGeo.region);
+        syncBrowserUrlForRegion(liveGeo.region);
+      }
+      return liveGeo;
     },
     [syncBrowserUrlForRegion]
   );
@@ -415,58 +574,17 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const pathRegion = typeof window !== 'undefined' ? parseRegionFromPath(window.location.pathname) : null;
     if (pathRegion) {
       syncBrowserUrlForRegion(pathRegion);
-      return;
     }
-
-    let hasOverride = false;
-    try {
-      const saved = localStorage.getItem('liddy_payment_region');
-      hasOverride = saved === 'IN' || saved === 'INTL';
-      if (hasOverride && (saved === 'IN' || saved === 'INTL')) {
-        syncBrowserUrlForRegion(saved);
-        return;
-      }
-    } catch {}
-
-    let tz = '';
-    try {
-      tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
-    } catch {}
-
-    fetchDetectedRegion(tz).then((res) => {
+    refreshGeoCurrency(false).then(() => {
       if (!active) return;
-      try {
-        const saved = localStorage.getItem('liddy_payment_region');
-        if (saved === 'IN' || saved === 'INTL') return;
-      } catch {}
-      if (res.region === 'IN' || res.region === 'INTL') {
-        setPaymentRegionState(res.region);
-        if (!localStorage.getItem('liddy_currency_symbol')) {
-          setCurrencySymbolState(res.region === 'IN' ? '₹' : '$');
-        }
-        syncBrowserUrlForRegion(res.region);
-      }
     });
-
     return () => {
       active = false;
     };
-  }, [syncBrowserUrlForRegion]);
-
-  const [currencySymbol, setCurrencySymbolState] = useState<string>(() => {
-    const saved = localStorage.getItem('liddy_currency_symbol');
-    if (saved) return saved;
-    try {
-      const pathRegion = parseRegionFromPath(window.location.pathname);
-      if (pathRegion) return pathRegion === 'IN' ? '₹' : '$';
-      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
-      if (/kolkata|calcutta|india/i.test(tz)) return '₹';
-    } catch {}
-    return '$';
-  });
+  }, [refreshGeoCurrency, syncBrowserUrlForRegion]);
 
   const [currencyPlacement, setCurrencyPlacementState] = useState<CurrencyPlacement>(() => {
-    return (localStorage.getItem('liddy_currency_placement') as CurrencyPlacement) || 'after';
+    return (localStorage.getItem('liddy_currency_placement') as CurrencyPlacement) || 'before';
   });
 
   // Language & Localization
@@ -528,11 +646,21 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const saved = localStorage.getItem('liddy_stock_portfolio');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (parsed && typeof parsed.brokerName === 'string') return parsed;
+        if (parsed && typeof parsed.brokerName === 'string') {
+          return {
+            ...parsed,
+            brokerName: normalizeBrokerName(
+              parsed.brokerName,
+              parsed.totalValue,
+              parsed.totalInvested,
+              parsed.holdings
+            ),
+          };
+        }
       }
     } catch {}
     return {
-      brokerName: 'Zerodha Kite',
+      brokerName: '',
       totalValue: 0,
       totalInvested: 0,
       currency: '₹',
@@ -555,6 +683,12 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
             accountHolder: '',
             accountNumber: '',
             ifscCode: '',
+            razorpayEnabled: Boolean(parsed.razorpayEnabled),
+            razorpayEnvironment: parsed.razorpayEnvironment === 'live' ? 'live' : 'test',
+            razorpayKeyId: String(parsed.razorpayKeyId || ''),
+            razorpayKeySecret: '',
+            razorpayWebhookSecret: '',
+            hasRazorpayConfigured: Boolean(parsed.hasRazorpayConfigured),
             paypalEnabled: Boolean(parsed.paypalEnabled),
             paypalEnvironment: parsed.paypalEnvironment === 'live' ? 'live' : 'sandbox',
             paypalClientId: String(parsed.paypalClientId || ''),
@@ -573,6 +707,12 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       accountHolder: '',
       accountNumber: '',
       ifscCode: '',
+      razorpayEnabled: false,
+      razorpayEnvironment: 'test',
+      razorpayKeyId: '',
+      razorpayKeySecret: '',
+      razorpayWebhookSecret: '',
+      hasRazorpayConfigured: false,
       paypalEnabled: false,
       paypalEnvironment: 'sandbox',
       paypalClientId: '',
@@ -580,6 +720,19 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       paypalMerchantEmail: '',
       hasPaypalConfigured: false,
     };
+  });
+
+  const [notificationsConfig, setNotificationsConfig] = useState<NotificationsConfig>({
+    emailProvider: 'none',
+    resendApiKey: '',
+    hasResendConfigured: false,
+    smtpHost: '',
+    smtpPort: 587,
+    smtpSecure: false,
+    smtpUser: '',
+    smtpPass: '',
+    hasSmtpConfigured: false,
+    emailFrom: '',
   });
 
   const [aiImageConfig, setAiImageConfig] = useState<AiImageConfig>({
@@ -597,12 +750,38 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     activeTurboMode: false,
   });
 
+  const [adsenseConfig, setAdsenseConfig] = useState<AdSenseConfig>(() => {
+    try {
+      const saved = localStorage.getItem('liddy_adsense_public_config');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            enabled: Boolean(parsed.enabled),
+            autoAds: Boolean(parsed.autoAds),
+            clientId: String(parsed.clientId || ''),
+            landingSlotId: String(parsed.landingSlotId || ''),
+            workspaceSlotId: String(parsed.workspaceSlotId || ''),
+            updatedAt: parsed.updatedAt,
+          };
+        }
+      }
+    } catch {}
+    return {
+      enabled: false,
+      autoAds: false,
+      clientId: '',
+      landingSlotId: '',
+      workspaceSlotId: '',
+    };
+  });
+
   const isAdminUser = Boolean(
     (!currentUser?.isGuest && currentUser?.email?.toLowerCase() === PLATFORM_OWNER_EMAIL) ||
     isAdminDocVerified
   );
 
-  const showAds = shouldShowAdsForPlan(planTier, adFree);
+  const showAds = !isAdminUser && shouldShowAdsForPlan(planTier, adFree);
 
   const prefStateRef = useRef({
     watchlist,
@@ -633,26 +812,33 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const syncPreferencesToCloud = useCallback(async (uid: string, overrides?: Partial<typeof prefStateRef.current>) => {
     const nextPrefs = { ...prefStateRef.current, ...overrides };
     const path = `users/${uid}/preferences/settings`;
+    const basePayload: Record<string, any> = {
+      userId: uid,
+      watchlist: nextPrefs.watchlist.slice(0, 40),
+      currencySymbol: nextPrefs.currencySymbol.slice(0, 8),
+      currencyPlacement: nextPrefs.currencyPlacement,
+      themeMode: nextPrefs.themeMode,
+      currentLanguage: nextPrefs.currentLanguage.slice(0, 16),
+      updatedAt: serverTimestamp(),
+    };
+    if (isAdminUser) {
+      basePayload.planTier = nextPrefs.planTier;
+      if (nextPrefs.planExpiresAt) {
+        basePayload.planExpiresAt = String(nextPrefs.planExpiresAt).slice(0, 64);
+      }
+      basePayload.adFree = Boolean(nextPrefs.adFree);
+      if (nextPrefs.organizationId) {
+        basePayload.organizationId = nextPrefs.organizationId.slice(0, 128);
+      }
+    }
     try {
-      await setDoc(doc(db, 'users', uid, 'preferences', 'settings'), {
-        userId: uid,
-        watchlist: nextPrefs.watchlist.slice(0, 40),
-        currencySymbol: nextPrefs.currencySymbol.slice(0, 8),
-        currencyPlacement: nextPrefs.currencyPlacement,
-        themeMode: nextPrefs.themeMode,
-        currentLanguage: nextPrefs.currentLanguage.slice(0, 16),
-        planTier: nextPrefs.planTier,
-        ...(nextPrefs.planExpiresAt ? { planExpiresAt: String(nextPrefs.planExpiresAt).slice(0, 64) } : {}),
-        adFree: Boolean(nextPrefs.adFree),
-        ...(nextPrefs.organizationId ? { organizationId: nextPrefs.organizationId.slice(0, 128) } : {}),
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(doc(db, 'users', uid, 'preferences', 'settings'), basePayload, { merge: true });
     } catch (err) {
       try {
         handleFirestoreError(err, OperationType.WRITE, path);
       } catch {}
     }
-  }, []);
+  }, [isAdminUser]);
 
   const logAnalyticsEvent = useCallback(
     async (
@@ -700,30 +886,79 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [firebaseUid, currentUser?.uid, organizationId]
   );
 
+  const getAdminAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const token = await auth.currentUser?.getIdToken().catch(() => '');
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  }, []);
+
+  const refreshEntitlement = useCallback(async () => {
+    if (!auth.currentUser) return;
+    try {
+      const token = await auth.currentUser.getIdToken().catch(() => '');
+      if (!token) return;
+      const resp = await fetch('/api/billing/entitlement', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!resp.ok) return;
+      const ent = await resp.json();
+      const resolvedTier: PlanTier =
+        ent.planTier === 'enterprise' ? 'enterprise' : ent.planTier === 'pro' ? 'pro' : 'free';
+      const resolvedAdFree = Boolean(ent.adFree) || resolvedTier !== 'free';
+      const resolvedExp = typeof ent.planExpiresAt === 'string' && ent.planExpiresAt ? ent.planExpiresAt : null;
+      serverEntitlementRef.current = {
+        planTier: resolvedTier,
+        adFree: resolvedAdFree,
+        planExpiresAt: resolvedExp,
+      };
+      if (resolvedTier !== 'free') {
+        setPlanTierState(resolvedTier);
+        setPlanExpiresAtState(resolvedExp);
+        setAdFreeState(resolvedAdFree);
+        localStorage.setItem('liddy_plan_tier', resolvedTier);
+        if (resolvedExp) localStorage.setItem('liddy_plan_expires_at', resolvedExp);
+        else localStorage.removeItem('liddy_plan_expires_at');
+        localStorage.setItem('liddy_ad_free', resolvedAdFree ? 'true' : 'false');
+      }
+    } catch {}
+  }, []);
+
   const upgradePlan = useCallback(
     async (tier: PlanTier, billingCycle?: BillingCycle) => {
-      const nextAdFree = tier !== 'free';
-      const nextExpiry =
-        tier === 'day' ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() : null;
-      setPlanTierState(tier);
+      const normalizedTier: PlanTier = tier === 'enterprise' ? 'enterprise' : tier === 'pro' ? 'pro' : 'free';
+      const nextAdFree = normalizedTier !== 'free';
+      let nextExpiry: string | null = null;
+      if (normalizedTier === 'pro') {
+        const days = billingCycle === 'annual' ? 365 : billingCycle === 'quarterly' ? 90 : 30;
+        nextExpiry = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+      }
+      setPlanTierState(normalizedTier);
       setPlanExpiresAtState(nextExpiry);
       setAdFreeState(nextAdFree);
-      localStorage.setItem('liddy_plan_tier', tier);
+      localStorage.setItem('liddy_plan_tier', normalizedTier);
       if (nextExpiry) localStorage.setItem('liddy_plan_expires_at', nextExpiry);
       else localStorage.removeItem('liddy_plan_expires_at');
       localStorage.setItem('liddy_ad_free', nextAdFree ? 'true' : 'false');
 
-      if (firebaseUid) {
+      if (firebaseUid && isAdminUser) {
         await syncPreferencesToCloud(firebaseUid, {
-          planTier: tier,
+          planTier: normalizedTier,
           planExpiresAt: nextExpiry || undefined,
           adFree: nextAdFree,
         });
       }
-      const priceUsd = tier === 'day' ? 2 : tier === 'pro' ? (billingCycle === 'annual' ? 20 : 9) : 0;
-      await logAnalyticsEvent('pro_upgrade', 'pricing', `plan:${tier}`, priceUsd);
+      const priceUsd =
+        normalizedTier === 'enterprise'
+          ? USD_PLANS.lifetime.priceUsd
+          : normalizedTier === 'pro'
+          ? billingCycle === 'annual'
+            ? USD_PLANS.annual.priceUsd
+            : billingCycle === 'quarterly'
+            ? USD_PLANS.quarterly.priceUsd
+            : USD_PLANS.monthly.priceUsd
+          : 0;
+      await logAnalyticsEvent('pro_upgrade', 'pricing', `plan:${normalizedTier}:${billingCycle || 'monthly'}`, priceUsd);
     },
-    [firebaseUid, syncPreferencesToCloud, logAnalyticsEvent]
+    [firebaseUid, isAdminUser, syncPreferencesToCloud, logAnalyticsEvent]
   );
 
   const recordGatewayPayment = useCallback(
@@ -731,7 +966,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const safeId = sanitizeDocId(payment.paymentId);
       const effectiveUserId = firebaseUid || payment.userId || currentUser?.uid || 'guest';
       const normalizedTier: PlanTier =
-        payment.planTier === 'day' ? 'day' : payment.planTier === 'free' ? 'free' : 'pro';
+        payment.planTier === 'enterprise' ? 'enterprise' : payment.planTier === 'free' ? 'free' : 'pro';
       const normalized: HyperswitchPaymentRecord = {
         ...payment,
         planTier: normalizedTier,
@@ -749,7 +984,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return next;
       });
 
-      if (firebaseUid) {
+      if (firebaseUid && (isAdminUser || normalized.status !== 'succeeded')) {
         const path = `payments/${safeId}`;
         try {
           await setDoc(doc(db, 'payments', safeId), {
@@ -764,7 +999,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
             amount: Math.max(0, Number(normalized.amount) || 0),
             amountUsdEquivalent: Math.max(0, Number(normalized.amountUsdEquivalent) || 0),
             paymentRail: normalized.paymentRail,
-            connector: String(normalized.connector || 'hyperswitch').slice(0, 80),
+            connector: String(normalized.connector || 'paypal').slice(0, 80),
             status: normalized.status,
             referenceCode: String(normalized.referenceCode || safeId).slice(0, 120),
             createdAt: serverTimestamp(),
@@ -778,10 +1013,17 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       if (normalized.status === 'succeeded') {
         const nextAdFree = normalized.planTier !== 'free';
-        const nextExpiry =
-          normalized.planTier === 'day'
-            ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
-            : null;
+        let nextExpiry: string | null = null;
+        if (normalized.planTier === 'pro' && normalized.billingCycle !== 'lifetime') {
+          const days =
+            normalized.billingCycle === 'annual' ? 365 : normalized.billingCycle === 'quarterly' ? 90 : 30;
+          nextExpiry = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+        }
+        serverEntitlementRef.current = {
+          planTier: normalized.planTier,
+          adFree: nextAdFree,
+          planExpiresAt: nextExpiry,
+        };
         setPlanTierState(normalized.planTier);
         setPlanExpiresAtState(nextExpiry);
         setAdFreeState(nextAdFree);
@@ -789,13 +1031,14 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (nextExpiry) localStorage.setItem('liddy_plan_expires_at', nextExpiry);
         else localStorage.removeItem('liddy_plan_expires_at');
         localStorage.setItem('liddy_ad_free', nextAdFree ? 'true' : 'false');
-        if (firebaseUid) {
+        if (firebaseUid && isAdminUser) {
           await syncPreferencesToCloud(firebaseUid, {
             planTier: normalized.planTier,
             planExpiresAt: nextExpiry || undefined,
             adFree: nextAdFree,
           });
         }
+        await refreshEntitlement();
         await logAnalyticsEvent(
           'pro_upgrade',
           'pricing',
@@ -804,7 +1047,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         );
       }
     },
-    [firebaseUid, currentUser, syncPreferencesToCloud, logAnalyticsEvent]
+    [firebaseUid, isAdminUser, currentUser, syncPreferencesToCloud, refreshEntitlement, logAnalyticsEvent]
   );
 
   const saveIdeationBoard = useCallback(
@@ -1004,11 +1247,15 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     payments.forEach((p) => byId.set(p.paymentId, p));
 
     try {
-      const resp = await fetch('/api/payments/history');
-      if (resp.ok) {
-        const data = await resp.json();
-        if (Array.isArray(data.payments)) {
-          data.payments.forEach((p: HyperswitchPaymentRecord) => byId.set(p.paymentId, p));
+      const headers = await getAdminAuthHeaders();
+      const endpoint = isAdminUser ? '/api/payments/history' : '/api/payments/my-history';
+      if (Object.keys(headers).length > 0) {
+        const resp = await fetch(endpoint, { headers });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (Array.isArray(data.payments)) {
+            data.payments.forEach((p: HyperswitchPaymentRecord) => byId.set(p.paymentId, p));
+          }
         }
       }
     } catch {}
@@ -1023,14 +1270,14 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
             userId: data.userId || 'user',
             userEmail: data.userEmail,
             userName: data.userName,
-            planTier: data.planTier || 'pro',
+            planTier: data.planTier === 'enterprise' ? 'enterprise' : data.planTier === 'free' ? 'free' : 'pro',
             billingCycle: data.billingCycle || 'annual',
             region: data.region || 'INTL',
             currency: data.currency || 'USD',
             amount: Number(data.amount) || 0,
             amountUsdEquivalent: Number(data.amountUsdEquivalent) || 0,
             paymentRail: data.paymentRail || 'PAYPAL',
-            connector: data.connector || 'hyperswitch',
+            connector: data.connector || 'paypal',
             status: data.status || 'succeeded',
             referenceCode: data.referenceCode || d.id,
             createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : new Date().toISOString(),
@@ -1040,12 +1287,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     return Array.from(byId.values()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-  }, [payments, firebaseUid, isAdminUser]);
-
-  const getAdminAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
-    const token = await auth.currentUser?.getIdToken().catch(() => '');
-    return token ? { Authorization: `Bearer ${token}` } : {};
-  }, []);
+  }, [payments, firebaseUid, isAdminUser, getAdminAuthHeaders]);
 
   const reportClientFailure = useCallback((subsystem: string, source: string, message: string) => {
     fetch('/api/ops/report-error', {
@@ -1242,15 +1484,18 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const refreshOrganizations = useCallback(async () => {
-    try {
-      const resp = await fetch('/api/analytics/organizations');
-      if (resp.ok) {
-        const json = await resp.json();
-        if (Array.isArray(json.organizations)) {
-          setOrganizations(json.organizations);
+    if (isAdminUser) {
+      try {
+        const headers = await getAdminAuthHeaders();
+        const resp = await fetch('/api/analytics/organizations', { headers });
+        if (resp.ok) {
+          const json = await resp.json();
+          if (Array.isArray(json.organizations)) {
+            setOrganizations(json.organizations);
+          }
         }
-      }
-    } catch {}
+      } catch {}
+    }
 
     if (firebaseUid && isAdminUser) {
       try {
@@ -1287,7 +1532,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         } catch {}
       }
     }
-  }, [firebaseUid, isAdminUser]);
+  }, [firebaseUid, isAdminUser, getAdminAuthHeaders]);
 
   const createOrganization = useCallback(
     async (
@@ -1305,9 +1550,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       };
 
       try {
+        const headers = await getAdminAuthHeaders();
         await fetch('/api/analytics/organizations', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...headers },
           body: JSON.stringify(record),
         });
       } catch {}
@@ -1340,7 +1586,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       await logAnalyticsEvent('org_created', 'admin', record.name, record.monthlyRevenueUsd);
       return record;
     },
-    [firebaseUid, logAnalyticsEvent]
+    [firebaseUid, getAdminAuthHeaders, logAnalyticsEvent]
   );
 
   const updateOrganization = useCallback(
@@ -1351,9 +1597,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
 
       try {
+        const headers = await getAdminAuthHeaders();
         await fetch(`/api/analytics/organizations/${encodeURIComponent(safeId)}`, {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...headers },
           body: JSON.stringify(updates),
         });
       } catch {}
@@ -1378,7 +1625,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
     },
-    [firebaseUid]
+    [firebaseUid, getAdminAuthHeaders]
   );
 
   const deleteOrganization = useCallback(
@@ -1386,8 +1633,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const safeId = sanitizeDocId(orgId);
       setOrganizations((prev) => prev.filter((o) => o.orgId !== safeId));
       try {
+        const headers = await getAdminAuthHeaders();
         await fetch(`/api/analytics/organizations/${encodeURIComponent(safeId)}`, {
           method: 'DELETE',
+          headers,
         });
       } catch {}
 
@@ -1402,14 +1651,98 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
     },
-    [firebaseUid]
+    [firebaseUid, getAdminAuthHeaders]
   );
 
-  const setThemeMode = (mode: ThemeMode) => {
-    setThemeModeState(mode);
-    localStorage.setItem('liddy_theme_mode', mode);
-    if (firebaseUid) syncPreferencesToCloud(firebaseUid, { themeMode: mode });
-  };
+  const applyImmediateThemeClass = useCallback((mode: ThemeMode) => {
+    if (typeof document === 'undefined') return;
+    const root = document.documentElement;
+    const isDark =
+      mode === 'dark' ||
+      (mode === 'system' &&
+        typeof window !== 'undefined' &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches);
+    if (isDark) root.classList.add('dark');
+    else root.classList.remove('dark');
+    if (document.body) {
+      document.body.style.backgroundColor = isDark ? '#09090B' : '#F6F6F4';
+    }
+  }, []);
+
+  const setThemeMode = useCallback(
+    (mode: ThemeMode, origin?: { x: number; y: number } | React.MouseEvent<HTMLElement>) => {
+      const commitTheme = () => {
+        setThemeModeState(mode);
+        applyImmediateThemeClass(mode);
+        try {
+          localStorage.setItem('liddy_theme_mode', mode);
+        } catch {}
+        if (firebaseUid) syncPreferencesToCloud(firebaseUid, { themeMode: mode });
+      };
+
+      if (typeof document === 'undefined' || typeof window === 'undefined') {
+        commitTheme();
+        return;
+      }
+
+      const prefersReduced =
+        reducedMotion ||
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      const startVt = (document as any).startViewTransition?.bind(document);
+
+      if (prefersReduced || typeof startVt !== 'function') {
+        commitTheme();
+        return;
+      }
+
+      let x = window.innerWidth / 2;
+      let y = window.innerHeight / 2;
+      if (origin && 'currentTarget' in origin && origin.currentTarget) {
+        const rect = origin.currentTarget.getBoundingClientRect();
+        if (rect.width > 0 || rect.height > 0) {
+          x = rect.left + rect.width / 2;
+          y = rect.top + rect.height / 2;
+        } else if (Number.isFinite(origin.clientX) && Number.isFinite(origin.clientY)) {
+          x = origin.clientX;
+          y = origin.clientY;
+        }
+      } else if (origin && 'x' in origin && 'y' in origin) {
+        x = origin.x;
+        y = origin.y;
+      }
+
+      const endRadius = Math.hypot(
+        Math.max(x, window.innerWidth - x),
+        Math.max(y, window.innerHeight - y)
+      );
+
+      const root = document.documentElement;
+      root.style.setProperty('--theme-x', `${Math.round(x)}px`);
+      root.style.setProperty('--theme-y', `${Math.round(y)}px`);
+      root.style.setProperty('--theme-radius', `${Math.ceil(endRadius)}px`);
+      root.classList.add('theme-wiping');
+
+      try {
+        const transition = startVt(() => {
+          flushSync(() => {
+            commitTheme();
+          });
+        });
+        Promise.resolve(transition?.finished)
+          .catch(() => {})
+          .finally(() => {
+            root.classList.remove('theme-wiping');
+            root.style.removeProperty('--theme-x');
+            root.style.removeProperty('--theme-y');
+            root.style.removeProperty('--theme-radius');
+          });
+      } catch {
+        root.classList.remove('theme-wiping');
+        commitTheme();
+      }
+    },
+    [applyImmediateThemeClass, firebaseUid, reducedMotion]
+  );
 
   const setHighContrast = (val: boolean) => {
     setHighContrastState(val);
@@ -1424,6 +1757,9 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const setCurrencySymbol = (sym: string) => {
     setCurrencySymbolState(sym);
     localStorage.setItem('liddy_currency_symbol', sym);
+    try {
+      localStorage.setItem('liddy_currency_manual', 'true');
+    } catch {}
     if (firebaseUid) syncPreferencesToCloud(firebaseUid, { currencySymbol: sym });
   };
 
@@ -1694,6 +2030,8 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       } catch {}
 
+      await refreshEntitlement();
+
       try {
         const { transactions: localTx, invoices: localInv, goals: localGoals } = localDataRef.current;
         for (const tx of localTx.slice(0, 25)) {
@@ -1758,6 +2096,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setCurrentLanguageState(d.currentLanguage);
           localStorage.setItem('liddy_language', d.currentLanguage);
         }
+        const serverEnt = serverEntitlementRef.current;
+        if (serverEnt && serverEnt.planTier !== 'free') {
+          return;
+        }
         const expiryStr = typeof d.planExpiresAt === 'string' && d.planExpiresAt ? d.planExpiresAt : null;
         if (expiryStr) {
           setPlanExpiresAtState(expiryStr);
@@ -1766,9 +2108,9 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setPlanExpiresAtState(null);
           localStorage.removeItem('liddy_plan_expires_at');
         }
-        if (d.planTier === 'free' || d.planTier === 'day' || d.planTier === 'pro' || d.planTier === 'team') {
+        if (d.planTier === 'free' || d.planTier === 'pro' || d.planTier === 'enterprise' || d.planTier === 'team') {
           let resolvedTier: PlanTier = d.planTier === 'team' ? 'pro' : d.planTier;
-          if (resolvedTier === 'day' && expiryStr && Date.now() >= Date.parse(expiryStr)) {
+          if (resolvedTier === 'pro' && expiryStr && Date.now() >= Date.parse(expiryStr)) {
             resolvedTier = 'free';
           }
           setPlanTierState(resolvedTier);
@@ -1898,7 +2240,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (isCancelled || !snap.exists()) return;
         const d = snap.data();
         const synced: StockPortfolioState = {
-          brokerName: d.brokerName || 'Zerodha Kite',
+          brokerName: normalizeBrokerName(d.brokerName, d.totalValue, d.totalInvested, d.holdings),
           totalValue: Number(d.totalValue) || 0,
           totalInvested: Number(d.totalInvested) || 0,
           currency: d.currency || '₹',
@@ -1925,6 +2267,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           upiId: String(d.upiId || ''),
           payeeName: String(d.payeeName || ''),
           bankName: String(d.bankName || ''),
+          razorpayEnabled: Boolean(d.razorpayEnabled),
+          razorpayEnvironment: (d.razorpayEnvironment === 'live' ? 'live' : 'test') as 'test' | 'live',
+          razorpayKeyId: String(d.razorpayKeyId || ''),
+          hasRazorpayConfigured: Boolean(d.hasRazorpayConfigured ?? Boolean(d.razorpayKeyId)),
           paypalEnabled: Boolean(d.paypalEnabled),
           paypalEnvironment: (d.paypalEnvironment === 'live' ? 'live' : 'sandbox') as 'sandbox' | 'live',
           paypalClientId: String(d.paypalClientId || ''),
@@ -1939,6 +2285,23 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         try {
           localStorage.setItem('liddy_payout_public_config', JSON.stringify(syncedPublic));
         } catch {}
+      },
+      () => {}
+    );
+
+    const unsubPublicNotifications = onSnapshot(
+      doc(db, 'platform_config', 'notifications_public'),
+      (snap) => {
+        if (isCancelled || !snap.exists()) return;
+        const d = snap.data();
+        setNotificationsConfig((prev) => ({
+          ...prev,
+          emailProvider: d.emailProvider === 'resend' || d.emailProvider === 'smtp' ? d.emailProvider : 'none',
+          hasResendConfigured: Boolean(d.hasResendConfigured),
+          hasSmtpConfigured: Boolean(d.hasSmtpConfigured),
+          emailFrom: typeof d.emailFrom === 'string' ? d.emailFrom : prev.emailFrom,
+          updatedAt: d.updatedAt?.toDate ? d.updatedAt.toDate().toISOString() : prev.updatedAt,
+        }));
       },
       () => {}
     );
@@ -1972,28 +2335,47 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       unsubGoals();
       unsubPortfolio();
       unsubPublicPayout();
+      unsubPublicNotifications();
       unsubPublicAiImage();
     };
   }, [firebaseUid, syncPreferencesToCloud]);
 
-  // Admin-only full bank, UPI and PayPal config sync (/platform_config/payout + /api/admin/payout-config)
+  // Admin-only full bank, Razorpay, PayPal and Notification config sync
   useEffect(() => {
     if (!firebaseUid || !isAdminUser) {
       fetch('/api/payments/payout-config/public')
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
-          if (data && (data.upiId || data.payeeName || data.paypalClientId)) {
+          if (data && (data.upiId || data.payeeName || data.paypalClientId || data.razorpayKeyId)) {
             setPayoutConfig((prev) => ({
               ...prev,
               upiId: String(data.upiId || ''),
               payeeName: String(data.payeeName || ''),
               bankName: String(data.bankName || ''),
+              razorpayEnabled: Boolean(data.razorpayEnabled),
+              razorpayEnvironment: data.razorpayEnvironment === 'live' ? 'live' : 'test',
+              razorpayKeyId: String(data.razorpayKeyId || ''),
+              hasRazorpayConfigured: Boolean(data.hasRazorpayConfigured),
               paypalEnabled: Boolean(data.paypalEnabled),
               paypalEnvironment: data.paypalEnvironment === 'live' ? 'live' : 'sandbox',
               paypalClientId: String(data.paypalClientId || ''),
               paypalMerchantEmail: String(data.paypalMerchantEmail || ''),
               hasPaypalConfigured: Boolean(data.hasPaypalConfigured),
               updatedAt: data.updatedAt,
+            }));
+          }
+        })
+        .catch(() => {});
+      fetch('/api/notifications/config/public')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && typeof data === 'object') {
+            setNotificationsConfig((prev) => ({
+              ...prev,
+              emailProvider: data.emailProvider === 'resend' || data.emailProvider === 'smtp' ? data.emailProvider : 'none',
+              hasResendConfigured: Boolean(data.hasResendConfigured),
+              hasSmtpConfigured: Boolean(data.hasSmtpConfigured),
+              updatedAt: data.updatedAt || prev.updatedAt,
             }));
           }
         })
@@ -2009,7 +2391,48 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         })
         .catch(() => {});
-      return;
+      fetch('/api/adsense/config/public')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && typeof data === 'object') {
+            const pubCfg: AdSenseConfig = {
+              enabled: Boolean(data.enabled),
+              autoAds: Boolean(data.autoAds),
+              clientId: String(data.clientId || ''),
+              landingSlotId: String(data.landingSlotId || ''),
+              workspaceSlotId: String(data.workspaceSlotId || ''),
+              updatedAt: data.updatedAt,
+            };
+            setAdsenseConfig(pubCfg);
+            try {
+              localStorage.setItem('liddy_adsense_public_config', JSON.stringify(pubCfg));
+            } catch {}
+          }
+        })
+        .catch(() => {});
+      const unsubAdSensePublic = onSnapshot(
+        doc(db, 'platform_config', 'adsense_public'),
+        (snap) => {
+          if (!snap.exists()) return;
+          const d = snap.data();
+          const pubCfg: AdSenseConfig = {
+            enabled: Boolean(d.enabled),
+            autoAds: Boolean(d.autoAds),
+            clientId: String(d.clientId || ''),
+            landingSlotId: String(d.landingSlotId || ''),
+            workspaceSlotId: String(d.workspaceSlotId || ''),
+            updatedAt: d.updatedAt?.toDate ? d.updatedAt.toDate().toISOString() : undefined,
+          };
+          setAdsenseConfig(pubCfg);
+          try {
+            localStorage.setItem('liddy_adsense_public_config', JSON.stringify(pubCfg));
+          } catch {}
+        },
+        () => {}
+      );
+      return () => {
+        unsubAdSensePublic();
+      };
     }
 
     let cancelled = false;
@@ -2025,6 +2448,12 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           accountHolder: String(d.accountHolder || ''),
           accountNumber: String(d.accountNumber || ''),
           ifscCode: String(d.ifscCode || ''),
+          razorpayEnabled: Boolean(d.razorpayEnabled ?? Boolean(d.razorpayKeyId)),
+          razorpayEnvironment: d.razorpayEnvironment === 'live' ? 'live' : 'test',
+          razorpayKeyId: String(d.razorpayKeyId || ''),
+          razorpayKeySecret: String(d.razorpayKeySecret || ''),
+          razorpayWebhookSecret: String(d.razorpayWebhookSecret || ''),
+          hasRazorpayConfigured: Boolean(d.razorpayKeyId && d.razorpayKeySecret),
           paypalEnabled: Boolean(d.paypalEnabled ?? Boolean(d.paypalClientId)),
           paypalEnvironment: d.paypalEnvironment === 'live' ? 'live' : 'sandbox',
           paypalClientId: String(d.paypalClientId || ''),
@@ -2034,7 +2463,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           updatedAt: d.updatedAt?.toDate ? d.updatedAt.toDate().toISOString() : new Date().toISOString(),
         };
         setPayoutConfig(full);
-        if (full.upiId || full.accountNumber || full.paypalClientId) {
+        if (full.upiId || full.accountNumber || full.paypalClientId || full.razorpayKeyId) {
           const headers = await getAdminAuthHeaders();
           fetch('/api/admin/payout-config', {
             method: 'POST',
@@ -2052,14 +2481,58 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       .then((data) => {
         if (cancelled) return;
         const cfg = data?.payoutConfig;
-        if (cfg && (cfg.upiId || cfg.accountNumber || cfg.paypalClientId)) {
-          setPayoutConfig((prev) => {
-            if ((prev.upiId || prev.accountNumber || prev.paypalClientId) && prev.updatedAt && cfg.updatedAt && prev.updatedAt > cfg.updatedAt) {
-              return prev;
-            }
-            return cfg;
-          });
+        if (cfg && (cfg.upiId || cfg.hasAccountNumber || cfg.paypalClientId || cfg.razorpayKeyId || cfg.payeeName)) {
+          setPayoutConfig((prev) => ({
+            ...cfg,
+            accountNumber: prev.accountNumber || '',
+            razorpayKeySecret: prev.razorpayKeySecret || '',
+            razorpayWebhookSecret: prev.razorpayWebhookSecret || '',
+            paypalClientSecret: prev.paypalClientSecret || '',
+          }));
         }
+      })
+      .catch(() => {});
+
+    const unsubAdminNotifications = onSnapshot(
+      doc(db, 'platform_config', 'notifications'),
+      async (snap) => {
+        if (cancelled || !snap.exists()) return;
+        const d = snap.data();
+        const full: NotificationsConfig = {
+          emailProvider: d.emailProvider === 'resend' || d.emailProvider === 'smtp' ? d.emailProvider : 'none',
+          resendApiKey: String(d.resendApiKey || ''),
+          hasResendConfigured: Boolean(d.resendApiKey),
+          smtpHost: String(d.smtpHost || ''),
+          smtpPort: Number(d.smtpPort) || 587,
+          smtpSecure: Boolean(d.smtpSecure),
+          smtpUser: String(d.smtpUser || ''),
+          smtpPass: String(d.smtpPass || ''),
+          hasSmtpConfigured: Boolean(d.smtpHost && d.smtpUser && d.smtpPass),
+          emailFrom: String(d.emailFrom || ''),
+          updatedAt: d.updatedAt?.toDate ? d.updatedAt.toDate().toISOString() : new Date().toISOString(),
+        };
+        setNotificationsConfig(full);
+        const headers = await getAdminAuthHeaders();
+        fetch('/api/admin/notifications-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify(full),
+        }).catch(() => {});
+      },
+      () => {}
+    );
+
+    getAdminAuthHeaders()
+      .then((headers) => fetch('/api/admin/notifications-config', { headers }))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || !data?.notificationsConfig) return;
+        const cfg = data.notificationsConfig as NotificationsConfig;
+        setNotificationsConfig((prev) => ({
+          ...cfg,
+          resendApiKey: prev.resendApiKey || '',
+          smtpPass: prev.smtpPass || '',
+        }));
       })
       .catch(() => {});
 
@@ -2103,7 +2576,49 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       .then((data) => {
         if (cancelled || !data?.aiImageConfig) return;
         const cfg = data.aiImageConfig as AiImageConfig;
-        setAiImageConfig((prev) => {
+        setAiImageConfig((prev) => ({
+          ...cfg,
+          aiHordeApiKey: prev.aiHordeApiKey || '',
+          cloudflareApiToken: prev.cloudflareApiToken || '',
+          huggingfaceToken: prev.huggingfaceToken || '',
+        }));
+      })
+      .catch(() => {});
+
+    const unsubAdminAdSense = onSnapshot(
+      doc(db, 'platform_config', 'adsense'),
+      async (snap) => {
+        if (cancelled || !snap.exists()) return;
+        const d = snap.data();
+        const cfg: AdSenseConfig = {
+          enabled: Boolean(d.enabled),
+          autoAds: Boolean(d.autoAds),
+          clientId: String(d.clientId || ''),
+          landingSlotId: String(d.landingSlotId || ''),
+          workspaceSlotId: String(d.workspaceSlotId || ''),
+          updatedAt: d.updatedAt?.toDate ? d.updatedAt.toDate().toISOString() : new Date().toISOString(),
+        };
+        setAdsenseConfig(cfg);
+        try {
+          localStorage.setItem('liddy_adsense_public_config', JSON.stringify(cfg));
+        } catch {}
+        const headers = await getAdminAuthHeaders();
+        fetch('/api/adsense/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify(cfg),
+        }).catch(() => {});
+      },
+      () => {}
+    );
+
+    getAdminAuthHeaders()
+      .then((headers) => fetch('/api/adsense/config', { headers }))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || !data?.adsenseConfig) return;
+        const cfg = data.adsenseConfig as AdSenseConfig;
+        setAdsenseConfig((prev) => {
           if (prev.updatedAt && cfg.updatedAt && prev.updatedAt > cfg.updatedAt) return prev;
           return cfg;
         });
@@ -2113,7 +2628,9 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return () => {
       cancelled = true;
       unsubAdminPayout();
+      unsubAdminNotifications();
       unsubAdminAiImage();
+      unsubAdminAdSense();
     };
   }, [firebaseUid, isAdminUser, getAdminAuthHeaders]);
 
@@ -2146,8 +2663,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [freeTierActionCount, setFreeTierActionCount] = useState<number>(0);
 
   const unlockScrollSafely = () => {
-    document.body.style.overflow = '';
-    document.documentElement.style.overflow = '';
+    forceResetBodyScrollLock();
     window.dispatchEvent(new Event('resize'));
     window.dispatchEvent(new Event('scroll'));
   };
@@ -2167,6 +2683,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const logoutUser = useCallback(async () => {
     await logout();
+    serverEntitlementRef.current = null;
     setFirebaseUid(null);
     setCurrentUser(null);
     setIsAdminDocVerified(false);
@@ -2226,19 +2743,20 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const GUEST_ACTION_LIMIT = 8;
   const FREE_PAYMENT_PROMPT_THRESHOLD = FREE_FEATURE_TRY_LIMIT;
 
-  // Auto-expire 1-Day Unlimited Pass when its 24h window elapses
+  // Auto-expire fixed-term Pro subscriptions when their billing period elapses
   useEffect(() => {
-    if (planTier !== 'day' || !planExpiresAt) return;
+    if (planTier !== 'pro' || !planExpiresAt) return;
     const checkExpiry = () => {
       const expiresMs = Date.parse(planExpiresAt);
       if (Number.isFinite(expiresMs) && Date.now() >= expiresMs) {
+        serverEntitlementRef.current = null;
         setPlanTierState('free');
         setPlanExpiresAtState(null);
         setAdFreeState(false);
         localStorage.setItem('liddy_plan_tier', 'free');
         localStorage.removeItem('liddy_plan_expires_at');
         localStorage.setItem('liddy_ad_free', 'false');
-        if (firebaseUid) {
+        if (firebaseUid && isAdminUser) {
           void syncPreferencesToCloud(firebaseUid, { planTier: 'free', planExpiresAt: '', adFree: false });
         }
       }
@@ -2246,7 +2764,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     checkExpiry();
     const timer = window.setInterval(checkExpiry, 60000);
     return () => window.clearInterval(timer);
-  }, [planTier, planExpiresAt, firebaseUid, syncPreferencesToCloud]);
+  }, [planTier, planExpiresAt, firebaseUid, isAdminUser, syncPreferencesToCloud]);
 
   const getGuestSessionStart = useCallback((): number => {
     try {
@@ -2336,8 +2854,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return true;
     }
 
-    const hasActiveDayPass = planTier === 'day' && (!planExpiresAt || Date.now() < Date.parse(planExpiresAt));
-    if (planTier === 'pro' || hasActiveDayPass || isAdminUser) {
+    if (planTier === 'pro' || planTier === 'enterprise' || isAdminUser) {
       return true;
     }
 
@@ -2365,6 +2882,40 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setFreeTierActionCount(nextFreeCount);
     return true;
   }, [currentUser, engagementCount, freeTierActionCount, planTier, planExpiresAt, isAdminUser, isGuestTrialExpired, openAuthModal, openUpgradeModal]);
+
+  const consumeFeatureRun = useCallback((featureName?: string): { allowed: boolean; watermarked: boolean } => {
+    if (!currentUser || currentUser.isGuest) {
+      const ok = trackEngagement(featureName);
+      return { allowed: ok, watermarked: false };
+    }
+
+    if (planTier === 'pro' || planTier === 'enterprise' || isAdminUser) {
+      return { allowed: true, watermarked: false };
+    }
+
+    const userKey = sanitizeDocId(currentUser.uid || currentUser.email || 'member');
+    let currentStored = freeTierActionCount;
+    try {
+      const stored = parseInt(localStorage.getItem(`liddy_free_actions_${userKey}`) || String(freeTierActionCount), 10);
+      if (!isNaN(stored)) currentStored = Math.max(currentStored, stored);
+    } catch {}
+
+    const isPostLimit = currentStored >= FREE_PAYMENT_PROMPT_THRESHOLD;
+    const nextFreeCount = currentStored + 1;
+    try {
+      localStorage.setItem(`liddy_free_actions_${userKey}`, nextFreeCount.toString());
+    } catch {}
+    setFreeTierActionCount(nextFreeCount);
+
+    const watermarked = shouldWatermarkExport(
+      planTier,
+      isAdminUser,
+      Math.max(0, FREE_PAYMENT_PROMPT_THRESHOLD - nextFreeCount),
+      isPostLimit
+    );
+
+    return { allowed: true, watermarked };
+  }, [currentUser, freeTierActionCount, planTier, isAdminUser, FREE_PAYMENT_PROMPT_THRESHOLD, trackEngagement]);
 
   const user = {
     name: currentUser?.displayName || 'Member',
@@ -2646,11 +3197,13 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         'dueDate', 'senderName', 'senderDetails', 'senderTaxId', 'clientName', 'clientDetails',
         'clientEmail', 'clientTaxId', 'templateStyle', 'paperFormat',
         'items', 'subtotal', 'taxTotal', 'discountTotal', 'grandTotal',
-        'notes', 'upiId', 'payeeName', 'paypalId', 'paymentRegion', 'paymentStatus', 'paidAt'
+        'notes', 'upiId', 'payeeName', 'paypalId', 'paypalOrderId', 'paymentRegion', 'paymentStatus', 'paidAt'
       ];
       for (const k of allowedKeys) {
         if ((updates as any)[k] !== undefined) {
-          allowedUpdates[k] = (updates as any)[k];
+          allowedUpdates[k] = k === 'paypalOrderId'
+            ? String((updates as any)[k]).slice(0, 120)
+            : (updates as any)[k];
         }
       }
       const path = `users/${firebaseUid}/invoices/${safeId}`;
@@ -2678,7 +3231,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   };
 
-  const markInvoicePaid = (id: string, paymentMethod?: string, upiRef?: string) => {
+  const [paypalSettlementNotice, setPaypalSettlementNotice] = useState<string | null>(null);
+  const clearPaypalSettlementNotice = useCallback(() => setPaypalSettlementNotice(null), []);
+
+  const markInvoicePaid = (id: string, paymentMethod?: string, upiRef?: string, paypalOrderId?: string) => {
     const target = invoices.find(inv => inv.id === id);
     if (!target || target.paymentStatus === 'paid') return;
 
@@ -2689,7 +3245,8 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const paidAt = new Date().toISOString();
     updateInvoice(id, {
       paymentStatus: 'paid',
-      paidAt
+      paidAt,
+      ...(paypalOrderId ? { paypalOrderId: String(paypalOrderId).slice(0, 120) } : {}),
     });
 
     const normalizedMethod =
@@ -2710,11 +3267,125 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       date: paidAt.split('T')[0],
       status: 'completed',
       invoiceId: target.id,
-      upiReference: upiRef || target.upiId,
+      upiReference: upiRef || target.upiId || target.paypalId,
       paymentMethod: normalizedMethod,
-      notes: `Settled ${target.invoiceNumber} (${target.industry}) via ${paymentMethod}${upiRef ? ` · Ref ${upiRef}` : ''}`
+      notes: `Settled ${target.invoiceNumber} (${target.industry}) via ${effectiveMethod}${upiRef ? ` · Ref ${upiRef}` : ''}`
     });
   };
+
+  const [pendingPaypalCapture, setPendingPaypalCapture] = useState<{
+    invoiceId: string;
+    orderId: string;
+    captureId: string;
+  } | null>(null);
+  const handledPaypalReturnRef = useRef(false);
+
+  useEffect(() => {
+    if (handledPaypalReturnRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const paypalState = params.get('paypal');
+    if (paypalState !== 'return' && paypalState !== 'cancel') return;
+    handledPaypalReturnRef.current = true;
+
+    const token = String(params.get('token') || '').trim();
+    const returnInvoiceId = String(params.get('invoiceId') || '').trim();
+
+    ['paypal', 'token', 'PayerID', 'invoiceId'].forEach((k) => params.delete(k));
+    const remainingQs = params.toString();
+    const cleanedUrl = `${window.location.pathname}${remainingQs ? `?${remainingQs}` : ''}${window.location.hash || ''}`;
+    window.history.replaceState({}, '', cleanedUrl);
+
+    if (paypalState !== 'return' || !token) return;
+
+    (async () => {
+      try {
+        if (returnInvoiceId) {
+          const resp = await fetch('/api/payments/paypal/capture-invoice-order', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ orderId: token }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok && data?.ok) {
+            setPendingPaypalCapture({
+              invoiceId: returnInvoiceId,
+              orderId: token,
+              captureId: String(data.captureId || token),
+            });
+          }
+        } else {
+          const headers = await getAdminAuthHeaders().catch(() => ({}));
+          const resp = await fetch('/api/payments/paypal/capture-order', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...headers },
+            body: JSON.stringify({ orderId: token }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok && data?.ok) {
+            if (data.payment) await recordGatewayPayment(data.payment);
+            await refreshEntitlement();
+          }
+        }
+      } catch {}
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (!pendingPaypalCapture) return;
+
+    if (pendingPaypalCapture.invoiceId === 'draft-preview') {
+      try {
+        const rawDraft = sessionStorage.getItem('liddy_pending_paypal_draft');
+        if (rawDraft) {
+          const parsedDraft = JSON.parse(rawDraft) as Invoice;
+          sessionStorage.removeItem('liddy_pending_paypal_draft');
+          const paidAt = new Date().toISOString();
+          const saved = addInvoice({
+            ...parsedDraft,
+            paymentRegion: parsedDraft.paymentRegion || 'INTL',
+            paypalOrderId: pendingPaypalCapture.orderId,
+            paymentStatus: 'paid',
+            paidAt,
+          });
+          addTransaction({
+            merchant: saved.clientName || saved.senderName || 'Settled Client Bill',
+            amount: saved.grandTotal,
+            category: saved.industry || 'Client Retainer',
+            date: paidAt.split('T')[0],
+            status: 'completed',
+            invoiceId: saved.id,
+            upiReference: pendingPaypalCapture.captureId,
+            paymentMethod: 'PAYPAL',
+            notes: `Settled ${saved.invoiceNumber} (${saved.industry}) via PAYPAL · Ref ${pendingPaypalCapture.captureId}`,
+          });
+          setPaypalSettlementNotice(
+            `Invoice ${saved.invoiceNumber} settled via PayPal (Ref: ${pendingPaypalCapture.captureId}).`
+          );
+          setPendingPaypalCapture(null);
+          return;
+        }
+      } catch {}
+    }
+
+    const match = invoices.find(
+      (inv) =>
+        inv.id === pendingPaypalCapture.invoiceId ||
+        (inv.paypalOrderId && inv.paypalOrderId === pendingPaypalCapture.orderId)
+    );
+    if (!match) return;
+    setPendingPaypalCapture(null);
+    if (match.paymentStatus !== 'paid') {
+      markInvoicePaid(
+        match.id,
+        'PAYPAL',
+        pendingPaypalCapture.captureId,
+        pendingPaypalCapture.orderId
+      );
+      setPaypalSettlementNotice(
+        `Invoice ${match.invoiceNumber} settled via PayPal (Ref: ${pendingPaypalCapture.captureId}).`
+      );
+    }
+  }, [pendingPaypalCapture, invoices]);
 
   const addGoal = (g: Omit<Goal, 'id' | 'createdAt'>) => {
     const id = sanitizeDocId('goal-' + Date.now().toString() + '-' + Math.random().toString(36).substring(2, 5));
@@ -2785,8 +3456,12 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       avgPrice: Math.max(0, Number(h.avgPrice) || 0),
       currentPrice: Math.max(0, Number(h.currentPrice) || 0),
     }));
+    const cleanBroker =
+      next.brokerName && next.brokerName.trim() && next.brokerName.trim() !== 'Unselected'
+        ? next.brokerName.trim().slice(0, 80)
+        : '';
     const normalized: StockPortfolioState = {
-      brokerName: String(next.brokerName || 'Zerodha Kite').slice(0, 80),
+      brokerName: cleanBroker,
       totalValue: Math.max(0, Number(next.totalValue) || 0),
       totalInvested: Math.max(0, Number(next.totalInvested) || 0),
       currency: String(next.currency || currencySymbol || '₹').slice(0, 8),
@@ -2804,7 +3479,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       try {
         await setDoc(doc(db, 'users', firebaseUid, 'portfolio', 'main'), {
           userId: firebaseUid,
-          brokerName: normalized.brokerName,
+          brokerName: normalized.brokerName || 'Unselected',
           totalValue: normalized.totalValue,
           totalInvested: normalized.totalInvested,
           currency: normalized.currency,
@@ -2825,20 +3500,38 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!firebaseUid || !isAdminUser) {
         return { ok: false, error: 'Only verified platform administrators can modify receiving payout details.' };
       }
+      const razorpayKeyId = String(next.razorpayKeyId || '').trim().slice(0, 200);
+      const razorpayKeySecret = String(next.razorpayKeySecret || payoutConfig.razorpayKeySecret || '').trim().slice(0, 200);
+      const razorpayWebhookSecret = String(next.razorpayWebhookSecret || payoutConfig.razorpayWebhookSecret || '').trim().slice(0, 200);
+      const razorpayEnvironment: 'test' | 'live' =
+        next.razorpayEnvironment === 'live' || razorpayKeyId.startsWith('rzp_live_') ? 'live' : 'test';
+      const hasRazorpayConfigured = Boolean(razorpayKeyId && (razorpayKeySecret || payoutConfig.hasRazorpayConfigured));
+      const razorpayEnabled =
+        typeof next.razorpayEnabled === 'boolean' ? next.razorpayEnabled : hasRazorpayConfigured;
+
       const paypalClientId = String(next.paypalClientId || '').trim().slice(0, 200);
-      const paypalClientSecret = String(next.paypalClientSecret || '').trim().slice(0, 200);
+      const paypalClientSecret = String(next.paypalClientSecret || payoutConfig.paypalClientSecret || '').trim().slice(0, 200);
       const paypalEnvironment: 'sandbox' | 'live' = next.paypalEnvironment === 'live' ? 'live' : 'sandbox';
       const paypalMerchantEmail = String(next.paypalMerchantEmail || '').trim().slice(0, 254);
-      const hasPaypalConfigured = Boolean(paypalClientId && paypalClientSecret);
+      const hasPaypalConfigured = Boolean(paypalClientId && (paypalClientSecret || payoutConfig.hasPaypalConfigured));
       const paypalEnabled = typeof next.paypalEnabled === 'boolean' ? next.paypalEnabled : hasPaypalConfigured;
+      const resolvedAccountNumber = String(next.accountNumber || payoutConfig.accountNumber || '').trim().slice(0, 40);
 
       const normalized: MerchantPayoutConfig = {
         upiId: String(next.upiId || '').trim().slice(0, 120),
         payeeName: String(next.payeeName || '').trim().slice(0, 120),
         bankName: String(next.bankName || '').trim().slice(0, 120),
         accountHolder: String(next.accountHolder || '').trim().slice(0, 120),
-        accountNumber: String(next.accountNumber || '').trim().slice(0, 40),
+        accountNumber: resolvedAccountNumber,
+        accountNumberLast4: resolvedAccountNumber ? resolvedAccountNumber.slice(-4) : payoutConfig.accountNumberLast4 || '',
+        hasAccountNumber: Boolean(resolvedAccountNumber || payoutConfig.hasAccountNumber),
         ifscCode: String(next.ifscCode || '').trim().toUpperCase().slice(0, 32),
+        razorpayEnabled,
+        razorpayEnvironment,
+        razorpayKeyId,
+        razorpayKeySecret,
+        razorpayWebhookSecret,
+        hasRazorpayConfigured,
         paypalEnabled,
         paypalEnvironment,
         paypalClientId,
@@ -2854,11 +3547,14 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (paypalMerchantEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(paypalMerchantEmail)) {
         return { ok: false, error: 'Enter a valid PayPal merchant email address.' };
       }
-      if (paypalEnabled && (!paypalClientId || !paypalClientSecret)) {
+      if (razorpayEnabled && !hasRazorpayConfigured) {
+        return { ok: false, error: 'Provide both your Razorpay Key ID and Key Secret to enable Razorpay UPI.' };
+      }
+      if (paypalEnabled && !hasPaypalConfigured) {
         return { ok: false, error: 'Provide both your PayPal Client ID and PayPal Client Secret to enable PayPal.' };
       }
-      if (!normalized.upiId && !normalized.accountNumber && !paypalClientId) {
-        return { ok: false, error: 'Provide UPI, bank account or PayPal credentials.' };
+      if (!normalized.upiId && !normalized.hasAccountNumber && !paypalClientId && !razorpayKeyId) {
+        return { ok: false, error: 'Provide Razorpay UPI, PayPal, or bank/UPI receiving credentials.' };
       }
       if (!normalized.payeeName) {
         return { ok: false, error: 'Enter a payee or business name.' };
@@ -2872,7 +3568,11 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
             upiId: normalized.upiId,
             payeeName: normalized.payeeName,
             bankName: normalized.bankName || '',
-            paypalEnabled: Boolean(normalized.paypalEnabled),
+            razorpayEnabled: Boolean(normalized.razorpayEnabled && hasRazorpayConfigured),
+            razorpayEnvironment: normalized.razorpayEnvironment || 'test',
+            razorpayKeyId: normalized.razorpayKeyId || '',
+            hasRazorpayConfigured,
+            paypalEnabled: Boolean(normalized.paypalEnabled && hasPaypalConfigured),
             paypalEnvironment: normalized.paypalEnvironment || 'sandbox',
             paypalClientId: normalized.paypalClientId || '',
             paypalMerchantEmail: normalized.paypalMerchantEmail || '',
@@ -2905,6 +3605,11 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           accountHolder: normalized.accountHolder || normalized.payeeName || '',
           accountNumber: normalized.accountNumber || '',
           ifscCode: normalized.ifscCode || '',
+          razorpayEnabled: Boolean(normalized.razorpayEnabled),
+          razorpayEnvironment: normalized.razorpayEnvironment || 'test',
+          razorpayKeyId: normalized.razorpayKeyId || '',
+          razorpayKeySecret: normalized.razorpayKeySecret || '',
+          razorpayWebhookSecret: normalized.razorpayWebhookSecret || '',
           paypalEnabled: Boolean(normalized.paypalEnabled),
           paypalEnvironment: normalized.paypalEnvironment || 'sandbox',
           paypalClientId: normalized.paypalClientId || '',
@@ -2919,17 +3624,114 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           payeeName: normalized.payeeName,
           bankName: normalized.bankName || '',
           accountNumberLast4: normalized.accountNumber ? normalized.accountNumber.slice(-4) : '',
-          paypalEnabled: Boolean(normalized.paypalEnabled),
+          razorpayEnabled: Boolean(normalized.razorpayEnabled && hasRazorpayConfigured),
+          razorpayEnvironment: normalized.razorpayEnvironment || 'test',
+          razorpayKeyId: normalized.razorpayKeyId || '',
+          hasRazorpayConfigured,
+          paypalEnabled: Boolean(normalized.paypalEnabled && hasPaypalConfigured),
           paypalEnvironment: normalized.paypalEnvironment || 'sandbox',
           paypalClientId: normalized.paypalClientId || '',
           paypalMerchantEmail: normalized.paypalMerchantEmail || '',
           hasPaypalConfigured,
-          hasPayoutConfigured: Boolean(normalized.upiId || normalized.accountNumber || hasPaypalConfigured),
+          hasPayoutConfigured: Boolean(
+            normalized.upiId || normalized.accountNumber || hasRazorpayConfigured || hasPaypalConfigured
+          ),
           updatedAt: serverTimestamp(),
         });
       } catch (err: any) {
         try {
           handleFirestoreError(err, OperationType.WRITE, 'platform_config/payout');
+        } catch (formatted: any) {
+          return { ok: true, error: formatted?.message || 'Saved on server; cloud sync retry pending.' };
+        }
+      }
+
+      return { ok: true };
+    },
+    [firebaseUid, isAdminUser, getAdminAuthHeaders]
+  );
+
+  const updateNotificationsConfig = useCallback(
+    async (next: NotificationsConfig): Promise<{ ok: boolean; error?: string }> => {
+      if (!firebaseUid || !isAdminUser) {
+        return { ok: false, error: 'Only verified platform administrators can modify notification credentials.' };
+      }
+
+      const emailProvider: NotificationsConfig['emailProvider'] =
+        next.emailProvider === 'resend' || next.emailProvider === 'smtp' ? next.emailProvider : 'none';
+      const resendApiKey = String(next.resendApiKey || notificationsConfig.resendApiKey || '').trim().slice(0, 250);
+      const smtpHost = String(next.smtpHost || '').trim().slice(0, 200);
+      const smtpPort = Math.min(65535, Math.max(1, Number(next.smtpPort) || 587));
+      const smtpSecure = Boolean(next.smtpSecure);
+      const smtpUser = String(next.smtpUser || '').trim().slice(0, 200);
+      const smtpPass = String(next.smtpPass || notificationsConfig.smtpPass || '').trim().slice(0, 250);
+      const emailFrom = String(next.emailFrom || '').trim().slice(0, 200);
+      const hasResendConfigured = Boolean(resendApiKey || notificationsConfig.hasResendConfigured);
+      const hasSmtpConfigured = Boolean(smtpHost && smtpUser && (smtpPass || notificationsConfig.hasSmtpConfigured));
+
+      if (emailProvider === 'resend' && !hasResendConfigured) {
+        return { ok: false, error: 'Provide a Resend API Key to enable Resend email receipts.' };
+      }
+      if (emailProvider === 'smtp' && !hasSmtpConfigured) {
+        return { ok: false, error: 'Provide SMTP host, username, and password to enable SMTP email receipts.' };
+      }
+
+      const normalized: NotificationsConfig = {
+        emailProvider,
+        resendApiKey,
+        hasResendConfigured,
+        smtpHost,
+        smtpPort,
+        smtpSecure,
+        smtpUser,
+        smtpPass,
+        hasSmtpConfigured,
+        emailFrom,
+        updatedAt: new Date().toISOString(),
+      };
+
+      try {
+        const headers = await getAdminAuthHeaders();
+        const serverResp = await fetch('/api/admin/notifications-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify(normalized),
+        });
+        if (!serverResp.ok) {
+          const errJson = await serverResp.json().catch(() => ({}));
+          return { ok: false, error: errJson.error || 'Server rejected notifications configuration.' };
+        }
+      } catch (err: any) {
+        return { ok: false, error: err?.message || 'Network error saving notifications configuration.' };
+      }
+
+      setNotificationsConfig(normalized);
+
+      try {
+        await setDoc(doc(db, 'platform_config', 'notifications'), {
+          emailProvider: normalized.emailProvider,
+          resendApiKey: normalized.resendApiKey || '',
+          smtpHost: normalized.smtpHost || '',
+          smtpPort: normalized.smtpPort || 587,
+          smtpSecure: Boolean(normalized.smtpSecure),
+          smtpUser: normalized.smtpUser || '',
+          smtpPass: normalized.smtpPass || '',
+          emailFrom: normalized.emailFrom || '',
+          updatedBy: firebaseUid,
+          updatedAt: serverTimestamp(),
+        });
+
+        await setDoc(doc(db, 'platform_config', 'notifications_public'), {
+          emailProvider: normalized.emailProvider,
+          hasEmailConfigured: Boolean(normalized.hasResendConfigured || normalized.hasSmtpConfigured),
+          hasResendConfigured: Boolean(normalized.hasResendConfigured),
+          hasSmtpConfigured: Boolean(normalized.hasSmtpConfigured),
+          emailFrom: normalized.emailFrom || '',
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err: any) {
+        try {
+          handleFirestoreError(err, OperationType.WRITE, 'platform_config/notifications');
         } catch (formatted: any) {
           return { ok: true, error: formatted?.message || 'Saved on server; cloud sync retry pending.' };
         }
@@ -2947,17 +3749,23 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
 
       const cleanTimeout = Math.min(90, Math.max(15, Math.round(Number(next.queueTimeoutSec) || 45)));
+      const aiHordeApiKey = String(next.aiHordeApiKey || aiImageConfig.aiHordeApiKey || '').trim().slice(0, 120);
+      const cloudflareAccountId = String(next.cloudflareAccountId || '').trim().slice(0, 120);
+      const cloudflareApiToken = String(next.cloudflareApiToken || aiImageConfig.cloudflareApiToken || '').trim().slice(0, 250);
+      const huggingfaceToken = String(next.huggingfaceToken || aiImageConfig.huggingfaceToken || '').trim().slice(0, 250);
+      const hasCloudflareConfigured = Boolean(cloudflareAccountId && (cloudflareApiToken || aiImageConfig.hasCloudflareConfigured));
+      const hasHuggingfaceConfigured = Boolean(huggingfaceToken || aiImageConfig.hasHuggingfaceConfigured);
       const normalized: AiImageConfig = {
         aiHordeEnabled: next.aiHordeEnabled !== false,
-        aiHordeApiKey: String(next.aiHordeApiKey || '').trim().slice(0, 120),
-        hasAiHordeKey: Boolean(String(next.aiHordeApiKey || '').trim()),
+        aiHordeApiKey,
+        hasAiHordeKey: Boolean(aiHordeApiKey || aiImageConfig.hasAiHordeKey),
         cloudflareEnabled: Boolean(next.cloudflareEnabled),
-        cloudflareAccountId: String(next.cloudflareAccountId || '').trim().slice(0, 120),
-        cloudflareApiToken: String(next.cloudflareApiToken || '').trim().slice(0, 250),
-        hasCloudflareConfigured: Boolean(String(next.cloudflareAccountId || '').trim() && String(next.cloudflareApiToken || '').trim()),
+        cloudflareAccountId,
+        cloudflareApiToken,
+        hasCloudflareConfigured,
         huggingfaceEnabled: Boolean(next.huggingfaceEnabled),
-        huggingfaceToken: String(next.huggingfaceToken || '').trim().slice(0, 250),
-        hasHuggingfaceConfigured: Boolean(String(next.huggingfaceToken || '').trim()),
+        huggingfaceToken,
+        hasHuggingfaceConfigured,
         queueTimeoutSec: cleanTimeout,
         updatedAt: new Date().toISOString(),
       };
@@ -3028,6 +3836,87 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [firebaseUid, isAdminUser, getAdminAuthHeaders]
   );
 
+  const updateAdSenseConfig = useCallback(
+    async (next: AdSenseConfig): Promise<{ ok: boolean; error?: string }> => {
+      if (!isAdminUser || !firebaseUid) {
+        return { ok: false, error: 'Only verified platform administrators can configure Google AdSense.' };
+      }
+      const clientId = String(next.clientId || '').trim().slice(0, 64);
+      const landingSlotId = String(next.landingSlotId || '').trim().slice(0, 40);
+      const workspaceSlotId = String(next.workspaceSlotId || '').trim().slice(0, 40);
+      const normalized: AdSenseConfig = {
+        enabled: Boolean(next.enabled),
+        autoAds: Boolean(next.autoAds),
+        clientId,
+        landingSlotId,
+        workspaceSlotId,
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (clientId && !/^ca-pub-\d{10,20}$/.test(clientId)) {
+        return { ok: false, error: 'Publisher ID must match ca-pub-XXXXXXXXXXXXXXXX (10–20 digits).' };
+      }
+      if (landingSlotId && !/^\d{6,20}$/.test(landingSlotId)) {
+        return { ok: false, error: 'Landing Ad Slot ID must be 6–20 numeric digits.' };
+      }
+      if (workspaceSlotId && !/^\d{6,20}$/.test(workspaceSlotId)) {
+        return { ok: false, error: 'Workspace Ad Slot ID must be 6–20 numeric digits.' };
+      }
+      if (normalized.enabled && (!clientId || (!landingSlotId && !workspaceSlotId && !normalized.autoAds))) {
+        return { ok: false, error: 'Enter your Publisher ID and at least one Ad Slot ID (or enable Auto Ads).' };
+      }
+
+      try {
+        const headers = await getAdminAuthHeaders();
+        const serverResp = await fetch('/api/adsense/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify(normalized),
+        });
+        if (!serverResp.ok) {
+          const errJson = await serverResp.json().catch(() => ({}));
+          return { ok: false, error: errJson.error || 'Server rejected AdSense update.' };
+        }
+      } catch (err: any) {
+        return { ok: false, error: err?.message || 'Network error saving AdSense config.' };
+      }
+
+      setAdsenseConfig(normalized);
+      try {
+        localStorage.setItem('liddy_adsense_public_config', JSON.stringify(normalized));
+      } catch {}
+
+      try {
+        await setDoc(doc(db, 'platform_config', 'adsense'), {
+          enabled: normalized.enabled,
+          autoAds: normalized.autoAds,
+          clientId: normalized.clientId,
+          landingSlotId: normalized.landingSlotId,
+          workspaceSlotId: normalized.workspaceSlotId,
+          updatedBy: firebaseUid,
+          updatedAt: serverTimestamp(),
+        });
+        await setDoc(doc(db, 'platform_config', 'adsense_public'), {
+          enabled: normalized.enabled,
+          autoAds: normalized.autoAds,
+          clientId: normalized.clientId,
+          landingSlotId: normalized.landingSlotId,
+          workspaceSlotId: normalized.workspaceSlotId,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err: any) {
+        try {
+          handleFirestoreError(err, OperationType.WRITE, 'platform_config/adsense');
+        } catch (formatted: any) {
+          return { ok: true, error: formatted?.message || 'Saved on server; cloud sync retry pending.' };
+        }
+      }
+
+      return { ok: true };
+    },
+    [firebaseUid, isAdminUser, getAdminAuthHeaders]
+  );
+
   return (
     <FinMindContext.Provider value={{
       transactions,
@@ -3044,6 +3933,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       loginUser,
       logoutUser,
       trackEngagement,
+      consumeFeatureRun,
       planTier,
       planExpiresAt,
       adFree,
@@ -3052,6 +3942,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       payments,
       upgradePlan,
       recordGatewayPayment,
+      refreshEntitlement,
       logAnalyticsEvent,
       saveIdeationBoard,
       loadIdeationBoards,
@@ -3086,6 +3977,8 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       updateInvoice,
       deleteInvoice,
       markInvoicePaid,
+      paypalSettlementNotice,
+      clearPaypalSettlementNotice,
       addGoal,
       deleteGoal,
       addToWatchlist,
@@ -3094,10 +3987,16 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       updateStockPortfolio,
       payoutConfig,
       updatePayoutConfig,
+      notificationsConfig,
+      updateNotificationsConfig,
       aiImageConfig,
       updateAiImageConfig,
+      adsenseConfig,
+      updateAdSenseConfig,
       paymentRegion,
       setPaymentRegion,
+      geoCurrency,
+      refreshGeoCurrency,
       currencySymbol,
       setCurrencySymbol,
       currencyPlacement,

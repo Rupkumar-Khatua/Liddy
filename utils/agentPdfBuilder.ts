@@ -1,17 +1,19 @@
 import { AgentPdfReportSpec } from '../types';
+import { cleanReportLine } from './textClean';
 
 function sanitizePdfAscii(raw: unknown): string {
-  return String(raw ?? '')
+  return cleanReportLine(raw)
     .replace(/₹/g, 'INR ')
     .replace(/€/g, 'EUR ')
     .replace(/£/g, 'GBP ')
     .replace(/¥/g, 'JPY ')
     .replace(/[—–]/g, '-')
-    .replace(/[•·]/g, '*')
+    .replace(/[•·]/g, '-')
     .replace(/[✓✔]/g, '[OK]')
     .replace(/→/g, '->')
     .replace(/[“”]/g, '"')
     .replace(/[‘’]/g, "'")
+    .replace(/\*/g, '')
     .replace(/[^\x20-\x7E]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -77,6 +79,11 @@ class PdfPageCanvas {
   private readonly marginLeft = 42;
   private readonly marginRight = 42;
   private readonly bottomLimit = 58;
+  private readonly headerLabel: string;
+
+  constructor(headerLabel = 'FINANCIAL REPORT') {
+    this.headerLabel = sanitizePdfAscii(headerLabel).slice(0, 48).toUpperCase() || 'FINANCIAL REPORT';
+  }
 
   get contentWidth(): number {
     return this.pageWidth - this.marginLeft - this.marginRight;
@@ -98,7 +105,7 @@ class PdfPageCanvas {
     this.cursorY = this.pageHeight - 52;
     this.drawRect(0, this.pageHeight - 28, this.pageWidth, 28, '0.965 0.965 0.957');
     this.drawLine(0, this.pageHeight - 28, this.pageWidth, this.pageHeight - 28, '0.898 0.898 0.898', 0.75);
-    this.drawText(this.marginLeft, this.pageHeight - 18, 'LIDDY AI CFO — CONTINUATION', 8, 'F2', '0.35 0.35 0.38');
+    this.drawText(this.marginLeft, this.pageHeight - 18, `${this.headerLabel} - CONTINUATION`, 8, 'F2', '0.35 0.35 0.38');
   }
 
   private pushOp(op: string): void {
@@ -135,22 +142,23 @@ class PdfPageCanvas {
   }
 
   drawHeaderBanner(title: string, subtitle?: string, generatedAt?: string): void {
-    // Crisp dark top accent header banner
     this.drawRect(0, this.pageHeight - 108, this.pageWidth, 108, '0.067 0.071 0.094');
-    this.drawText(this.marginLeft, this.pageHeight - 32, 'LIDDY AI CFO  |  FINANCIAL INTELLIGENCE BRIEF', 8.5, 'F3', '0.56 0.64 0.96');
+    this.drawText(this.marginLeft, this.pageHeight - 32, 'EXECUTIVE FINANCIAL BRIEF', 8.5, 'F3', '0.56 0.64 0.96');
 
-    const titleLines = wrapText(title || 'Financial Intelligence Report', 54).slice(0, 2);
+    const titleLines = wrapText(title || 'Financial Report', 54).slice(0, 2);
     let y = this.pageHeight - 54;
     for (const line of titleLines) {
       this.drawText(this.marginLeft, y, line, 17, 'F2', '1 1 1');
       y -= 20;
     }
 
-    const subText = subtitle
-      ? `${sanitizePdfAscii(subtitle)}${generatedAt ? `   |   ${sanitizePdfAscii(generatedAt)}` : ''}`
-      : generatedAt
-      ? `Generated ${sanitizePdfAscii(generatedAt)}`
-      : 'Autonomous CFO Audit & Document Intelligence';
+    const cleanSub = sanitizePdfAscii(subtitle || '');
+    const cleanDate = sanitizePdfAscii(generatedAt || '');
+    const subText = cleanSub
+      ? `${cleanSub}${cleanDate ? `   |   ${cleanDate}` : ''}`
+      : cleanDate
+      ? `Prepared ${cleanDate}`
+      : 'Financial Performance & Ledger Overview';
     const clippedSub = subText.slice(0, 94);
     this.drawText(this.marginLeft, this.pageHeight - 94, clippedSub, 9, 'F1', '0.78 0.80 0.86');
 
@@ -191,7 +199,7 @@ class PdfPageCanvas {
       if (lines.length === 0) continue;
       this.ensureSpace(lines.length * 14 + 6);
       lines.forEach((line, i) => {
-        const prefix = i === 0 ? '*  ' : '   ';
+        const prefix = i === 0 ? '-  ' : '   ';
         this.drawText(this.marginLeft + 4, this.cursorY, `${prefix}${line}`, 9.5, 'F1', '0.20 0.22 0.26');
         this.cursorY -= 13.5;
       });
@@ -237,24 +245,25 @@ class PdfPageCanvas {
     this.cursorY -= 14;
   }
 
-  buildPdfBytes(): Uint8Array {
+  buildPdfBytes(watermarked = false): Uint8Array {
     const pageCount = this.pages.length;
-    // Stamp footers on every page
     this.pages.forEach((ops, idx) => {
+      if (watermarked) {
+        // Subtle post-limit diagonal preview watermark (only after 5 free runs are exhausted)
+        ops.push(
+          `q\n0.88 0.89 0.93 rg\nBT\n/F2 34 Tf\n0.707 0.707 -0.707 0.707 148.00 280.00 Tm\n(PREVIEW - UPGRADE FOR CLEAN EXPORT) Tj\nET\nQ`
+        );
+      }
+
       ops.push(`q\n0.88 0.88 0.90 RG\n0.6 w\n${this.marginLeft} 40 m\n${this.pageWidth - this.marginRight} 40 l\nS\nQ`);
-      const footerLeft = 'Liddy Financial Workspace  |  Confidential Executive Report';
+      const footerLeft = watermarked
+        ? 'Preview Watermark (Free 5-Run Limit Reached)  |  Upgrade for Clean Exports'
+        : 'Confidential Executive Financial Report';
       const footerRight = `Page ${idx + 1} of ${pageCount}`;
       ops.push(`BT\n/F3 7.5 Tf\n0.48 0.49 0.54 rg\n1 0 0 1 ${this.marginLeft} 26 Tm\n(${escapePdfText(footerLeft)}) Tj\nET`);
       ops.push(`BT\n/F3 7.5 Tf\n0.48 0.49 0.54 rg\n1 0 0 1 ${this.pageWidth - this.marginRight - 56} 26 Tm\n(${escapePdfText(footerRight)}) Tj\nET`);
     });
 
-    // Assemble PDF objects:
-    // 1: Catalog
-    // 2: Pages
-    // 3: Font F1 Helvetica
-    // 4: Font F2 Helvetica-Bold
-    // 5: Font F3 Courier
-    // Then pairs per page: pageObj (6 + i*2), contentObj (7 + i*2)
     const objects: string[] = [];
     const pageObjectIds: number[] = [];
 
@@ -303,8 +312,12 @@ class PdfPageCanvas {
   }
 }
 
-export function buildAgentPdfBlob(report: AgentPdfReportSpec): Blob {
-  const canvas = new PdfPageCanvas();
+export function buildAgentPdfBlob(
+  report: AgentPdfReportSpec,
+  options?: { watermarked?: boolean }
+): Blob {
+  const isWatermarked = Boolean(options?.watermarked ?? report.watermarked);
+  const canvas = new PdfPageCanvas(report.title || 'FINANCIAL REPORT');
   canvas.drawHeaderBanner(report.title, report.subtitle, report.generatedAt);
 
   if (report.kpis && report.kpis.length > 0) {
@@ -321,15 +334,18 @@ export function buildAgentPdfBlob(report: AgentPdfReportSpec): Blob {
     }
   }
 
-  const pdfBytes = canvas.buildPdfBytes();
+  const pdfBytes = canvas.buildPdfBytes(isWatermarked);
   const buffer = new ArrayBuffer(pdfBytes.byteLength);
   new Uint8Array(buffer).set(pdfBytes);
   return new Blob([buffer], { type: 'application/pdf' });
 }
 
-export function downloadAgentPdfReport(report: AgentPdfReportSpec): void {
-  const blob = buildAgentPdfBlob(report);
-  const safeName = (report.filename || 'liddy-financial-report.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
+export function downloadAgentPdfReport(
+  report: AgentPdfReportSpec,
+  options?: { watermarked?: boolean }
+): void {
+  const blob = buildAgentPdfBlob(report, options);
+  const safeName = (report.filename || 'executive-financial-report.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
   const finalName = safeName.toLowerCase().endsWith('.pdf') ? safeName : `${safeName}.pdf`;
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

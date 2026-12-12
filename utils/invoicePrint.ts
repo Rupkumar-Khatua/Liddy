@@ -74,7 +74,8 @@ export function buildPrintableInvoiceHtml(
   qrDataUrl?: string,
   overrideTemplate?: InvoiceTemplateStyle,
   overridePaper?: InvoicePaperFormat,
-  overrideRegion?: PaymentRegion
+  overrideRegion?: PaymentRegion,
+  paypalCheckoutUrl?: string
 ): string {
   const tpl: InvoiceTemplateStyle = overrideTemplate || invoice.templateStyle || 'swiss';
   const paper: InvoicePaperFormat = overridePaper || invoice.paperFormat || 'a4';
@@ -141,21 +142,37 @@ export function buildPrintableInvoiceHtml(
       max-width: ${spec.widthPx}px;
       margin: 0 auto;
       background: #FFFFFF;
-      border: ${isThermal ? '1px dashed #D4D4D8' : '1px solid #E5E5E5'};
-      border-radius: ${isThermal ? '4px' : '12px'};
+      border: ${isThermal ? '1px dashed #111111' : '1px solid #18181B'};
+      border-radius: ${isThermal ? '4px' : '10px'};
       overflow: hidden;
     }
+    .Minimalist {
+      color: #000000;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    .Minimalist .sheet {
+      background: #FFFFFF;
+      color: #000000;
+      border-color: #000000;
+    }
     @media print {
-      body { background: #FFFFFF; padding: 0; }
-      .sheet { border-color: #E5E5E5; }
+      body, body.Minimalist { background: #FFFFFF !important; color: #000000 !important; padding: 0 !important; }
+      .Minimalist .sheet { border: 1px solid #000000 !important; box-shadow: none !important; border-radius: 0 !important; }
+      .Minimalist .no-print,
+      .Minimalist [data-non-essential="true"],
+      .Minimalist button,
+      .Minimalist input,
+      .Minimalist select,
+      .no-print { display: none !important; }
     }
   </style>
 </head>
-<body>
-  <div class="sheet">
+<body class="Minimalist">
+  <div class="sheet Minimalist">
     <div style="background:${headerBg};color:${headerColor};padding:${isThermal ? '12px' : '26px 30px'};border-bottom:${isLightHeader ? '1px solid #E5E5E5' : 'none'};border-top:${tpl === 'swiss' ? '4px solid #111111' : tpl === 'executive' ? '4px solid #2563EB' : 'none'};">
-      <div style="font-size:10px;letter-spacing:0.16em;text-transform:uppercase;opacity:${isLightHeader ? '0.65' : '0.75'};font-family:ui-monospace,Menlo,monospace;">
-        ${tpl === 'corporate' ? 'TAX INVOICE / OFFICIAL STATEMENT' : tpl === 'executive' ? 'DIGITAL STATEMENT' : 'SWISS PAPER INVOICE'} · ${esc(spec.badge)}
+      <div style="font-size:10px;letter-spacing:0.18em;text-transform:uppercase;opacity:${isLightHeader ? '0.65' : '0.78'};font-family:ui-monospace,Menlo,monospace;font-weight:700;">
+        INVOICE
       </div>
       <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:12px;margin-top:10px;flex-wrap:wrap;">
         <div>
@@ -205,11 +222,23 @@ export function buildPrintableInvoiceHtml(
         <div>
           ${
             region === 'INTL'
-              ? `<div style="padding:10px 12px;border:1px solid #E5E5E5;border-radius:8px;background:#FAFAFA;font-size:11px;font-family:ui-monospace,Menlo,monospace;color:#27272A;">
-                  <div style="font-weight:700;color:#003087;margin-bottom:2px;">PayPal Settlement</div>
-                  <div>PayPal ID: ${esc(invoice.paypalId || 'Configured on Request')}</div>
-                  ${invoice.payeeName || invoice.senderName ? `<div style="color:#52525B;margin-top:2px;">Payee: ${esc(invoice.payeeName || invoice.senderName)}</div>` : ''}
-                </div>`
+              ? (() => {
+                  const ppId = String(invoice.paypalId || '').trim();
+                  const ppLink = String(paypalCheckoutUrl || '').trim();
+                  const hasPayee = Boolean(invoice.payeeName || invoice.senderName);
+                  return `<div style="display:inline-flex;align-items:center;gap:12px;padding:10px 14px;border:1px solid #E5E7EB;border-radius:10px;background:#FAFAFA;-webkit-print-color-adjust:exact;print-color-adjust:exact;">
+                    ${qrDataUrl ? `<img src="${qrDataUrl}" alt="PayPal QR" style="width:${isThermal ? '64px' : '82px'};height:${isThermal ? '64px' : '82px'};border:1px solid #E5E7EB;border-radius:8px;background:#FFFFFF;padding:3px;flex-shrink:0;" />` : ''}
+                    <div style="font-size:11px;line-height:1.45;color:#27272A;">
+                      <div style="display:inline-flex;align-items:center;gap:6px;margin-bottom:3px;">
+                        <span style="display:inline-block;padding:2px 7px;border-radius:5px;background:#003087;color:#FFFFFF;font-weight:800;font-size:10px;letter-spacing:0.02em;">Pay<span style="color:#60A5FA;">Pal</span></span>
+                        <span style="font-size:10px;font-weight:700;color:#3F3F46;text-transform:uppercase;letter-spacing:0.06em;">Scan or Pay</span>
+                      </div>
+                      ${ppId ? `<div style="font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:#18181B;">${esc(ppId)}</div>` : ''}
+                      ${hasPayee ? `<div style="font-size:10.5px;color:#52525B;">Payee: ${esc(invoice.payeeName || invoice.senderName)}</div>` : ''}
+                      ${ppLink ? `<div style="margin-top:3px;"><a href="${esc(ppLink)}" style="font-size:10.5px;font-weight:700;color:#0070BA;text-decoration:underline;">Open PayPal Checkout &rarr;</a></div>` : ''}
+                    </div>
+                  </div>`;
+                })()
               : qrDataUrl
               ? `<div style="display:flex;align-items:center;gap:10px;">
                   <img src="${qrDataUrl}" alt="UPI QR" style="width:${isThermal ? '64px' : '82px'};height:${isThermal ? '64px' : '82px'};border:1px solid #E5E5E5;border-radius:6px;padding:3px;" />

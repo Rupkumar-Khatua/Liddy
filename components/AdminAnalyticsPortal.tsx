@@ -14,6 +14,7 @@ import {
   HyperswitchPaymentRecord,
   IdeationBoardRecord,
   UserAccessRecord,
+  ChannelDeliveryStatus,
 } from '../types';
 import { triggerFileDownload } from '../services/emailReceiptService';
 import { Logo } from './Logo';
@@ -180,6 +181,10 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
     updateAdminUserAccess,
     payoutConfig,
     updatePayoutConfig,
+    adsenseConfig,
+    updateAdSenseConfig,
+    notificationsConfig,
+    updateNotificationsConfig,
     aiImageConfig,
     updateAiImageConfig,
     transactions,
@@ -214,6 +219,15 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
   const [payoutAccountHolder, setPayoutAccountHolder] = useState(payoutConfig.accountHolder || '');
   const [payoutAccountNumber, setPayoutAccountNumber] = useState(payoutConfig.accountNumber || '');
   const [payoutIfscCode, setPayoutIfscCode] = useState(payoutConfig.ifscCode || '');
+  const [razorpayEnabled, setRazorpayEnabled] = useState(Boolean(payoutConfig.razorpayEnabled));
+  const [razorpayEnvironment, setRazorpayEnvironment] = useState<'test' | 'live'>(
+    payoutConfig.razorpayEnvironment === 'live' ? 'live' : 'test'
+  );
+  const [razorpayKeyId, setRazorpayKeyId] = useState(payoutConfig.razorpayKeyId || '');
+  const [razorpayKeySecret, setRazorpayKeySecret] = useState(payoutConfig.razorpayKeySecret || '');
+  const [razorpayWebhookSecret, setRazorpayWebhookSecret] = useState(payoutConfig.razorpayWebhookSecret || '');
+  const [showRazorpaySecret, setShowRazorpaySecret] = useState(false);
+
   const [paypalEnabled, setPaypalEnabled] = useState(Boolean(payoutConfig.paypalEnabled));
   const [paypalEnvironment, setPaypalEnvironment] = useState<'sandbox' | 'live'>(
     payoutConfig.paypalEnvironment === 'live' ? 'live' : 'sandbox'
@@ -232,12 +246,71 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
     setPayoutAccountHolder(payoutConfig.accountHolder || '');
     setPayoutAccountNumber(payoutConfig.accountNumber || '');
     setPayoutIfscCode(payoutConfig.ifscCode || '');
+    setRazorpayEnabled(Boolean(payoutConfig.razorpayEnabled));
+    setRazorpayEnvironment(payoutConfig.razorpayEnvironment === 'live' ? 'live' : 'test');
+    setRazorpayKeyId(payoutConfig.razorpayKeyId || '');
+    setRazorpayKeySecret(payoutConfig.razorpayKeySecret || '');
+    setRazorpayWebhookSecret(payoutConfig.razorpayWebhookSecret || '');
     setPaypalEnabled(Boolean(payoutConfig.paypalEnabled));
     setPaypalEnvironment(payoutConfig.paypalEnvironment === 'live' ? 'live' : 'sandbox');
     setPaypalClientId(payoutConfig.paypalClientId || '');
     setPaypalClientSecret(payoutConfig.paypalClientSecret || '');
     setPaypalMerchantEmail(payoutConfig.paypalMerchantEmail || '');
   }, [payoutConfig]);
+
+  // Google AdSense Publisher & Slot Controls (Admin Only)
+  const [adEnabled, setAdEnabled] = useState(Boolean(adsenseConfig.enabled));
+  const [adAutoAds, setAdAutoAds] = useState(Boolean(adsenseConfig.autoAds));
+  const [adClientId, setAdClientId] = useState(adsenseConfig.clientId || '');
+  const [adLandingSlotId, setAdLandingSlotId] = useState(adsenseConfig.landingSlotId || '');
+  const [adWorkspaceSlotId, setAdWorkspaceSlotId] = useState(adsenseConfig.workspaceSlotId || '');
+  const [savingAdSense, setSavingAdSense] = useState(false);
+  const [adsenseFeedback, setAdsenseFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    setAdEnabled(Boolean(adsenseConfig.enabled));
+    setAdAutoAds(Boolean(adsenseConfig.autoAds));
+    setAdClientId(adsenseConfig.clientId || '');
+    setAdLandingSlotId(adsenseConfig.landingSlotId || '');
+    setAdWorkspaceSlotId(adsenseConfig.workspaceSlotId || '');
+  }, [adsenseConfig]);
+
+  // Post-Payment Email (Resend/SMTP) Notification Pipeline
+  const [emailProvider, setEmailProvider] = useState<'none' | 'resend' | 'smtp'>(
+    notificationsConfig.emailProvider === 'resend' || notificationsConfig.emailProvider === 'smtp'
+      ? notificationsConfig.emailProvider
+      : 'none'
+  );
+  const [resendApiKey, setResendApiKey] = useState(notificationsConfig.resendApiKey || '');
+  const [smtpHost, setSmtpHost] = useState(notificationsConfig.smtpHost || '');
+  const [smtpPort, setSmtpPort] = useState(notificationsConfig.smtpPort || 587);
+  const [smtpSecure, setSmtpSecure] = useState(Boolean(notificationsConfig.smtpSecure));
+  const [smtpUser, setSmtpUser] = useState(notificationsConfig.smtpUser || '');
+  const [smtpPass, setSmtpPass] = useState(notificationsConfig.smtpPass || '');
+  const [emailFrom, setEmailFrom] = useState(notificationsConfig.emailFrom || '');
+  const [showNotifSecrets, setShowNotifSecrets] = useState(false);
+  const [savingNotif, setSavingNotif] = useState(false);
+  const [notifFeedback, setNotifFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [testEmailInput, setTestEmailInput] = useState('');
+  const [testingNotif, setTestingNotif] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    email: ChannelDeliveryStatus;
+  } | null>(null);
+
+  useEffect(() => {
+    setEmailProvider(
+      notificationsConfig.emailProvider === 'resend' || notificationsConfig.emailProvider === 'smtp'
+        ? notificationsConfig.emailProvider
+        : 'none'
+    );
+    setResendApiKey(notificationsConfig.resendApiKey || '');
+    setSmtpHost(notificationsConfig.smtpHost || '');
+    setSmtpPort(notificationsConfig.smtpPort || 587);
+    setSmtpSecure(Boolean(notificationsConfig.smtpSecure));
+    setSmtpUser(notificationsConfig.smtpUser || '');
+    setSmtpPass(notificationsConfig.smtpPass || '');
+    setEmailFrom(notificationsConfig.emailFrom || '');
+  }, [notificationsConfig]);
 
   // Free AI Image Engines Configuration (Admin Only)
   const [aiHordeEnabled, setAiHordeEnabled] = useState(aiImageConfig.aiHordeEnabled !== false);
@@ -271,7 +344,7 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
   const [orgIndustry, setOrgIndustry] = useState('Solo Design & Product Studio');
   const [orgPlan, setOrgPlan] = useState<'free' | 'pro' | 'team' | 'enterprise'>('pro');
   const [orgSeats, setOrgSeats] = useState(1);
-  const [orgMrr, setOrgMrr] = useState(12);
+  const [orgMrr, setOrgMrr] = useState(15);
   const [orgEmail, setOrgEmail] = useState('');
   const [orgNotes, setOrgNotes] = useState('');
   const [savingOrg, setSavingOrg] = useState(false);
@@ -298,7 +371,7 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
       const headers = await getAdminAuthHeaders();
       const [, summaryResp, loadedPayments, loadedUsers, loadedBoards, loadedAdmins, loadedAccess, sysResp] = await Promise.all([
         refreshOrganizations(),
-        fetch('/api/analytics/summary').catch(() => null),
+        fetch('/api/analytics/summary', { headers }).catch(() => null),
         fetchAdminPayments().catch(() => [] as HyperswitchPaymentRecord[]),
         fetchAdminUsers().catch(() => [] as AdminUserRow[]),
         fetchAdminIdeationBoards().catch(() => [] as IdeationBoardRecord[]),
@@ -357,6 +430,11 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
         accountHolder: payoutAccountHolder,
         accountNumber: payoutAccountNumber,
         ifscCode: payoutIfscCode,
+        razorpayEnabled,
+        razorpayEnvironment,
+        razorpayKeyId,
+        razorpayKeySecret,
+        razorpayWebhookSecret,
         paypalEnabled,
         paypalEnvironment,
         paypalClientId,
@@ -364,18 +442,105 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
         paypalMerchantEmail,
       });
       if (!res.ok) {
-        setPayoutFeedback({ type: 'err', text: res.error || 'Please check your payout details.' });
+        setPayoutFeedback({ type: 'err', text: res.error || 'Please check your gateway & payout details.' });
       } else {
         setPayoutFeedback({
           type: 'ok',
           text: res.error
             ? `Saved on server (${res.error})`
-            : 'UPI and PayPal receiving credentials synced to Firestore and checkout gateway.',
+            : 'USD PayPal & receiving payout settings synced to Firestore and server verification runtime.',
         });
         await loadConsoleData();
       }
     } finally {
       setSavingPayout(false);
+    }
+  };
+
+  const handleSaveAdSenseConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdsenseFeedback(null);
+    setSavingAdSense(true);
+    try {
+      const res = await updateAdSenseConfig({
+        enabled: adEnabled,
+        autoAds: adAutoAds,
+        clientId: adClientId.trim(),
+        landingSlotId: adLandingSlotId.trim(),
+        workspaceSlotId: adWorkspaceSlotId.trim(),
+      });
+      if (!res.ok) {
+        setAdsenseFeedback({ type: 'err', text: res.error || 'Please check your AdSense Publisher ID and Slot IDs.' });
+      } else {
+        setAdsenseFeedback({
+          type: 'ok',
+          text: res.error
+            ? `Saved on server (${res.error})`
+            : 'Google AdSense configuration saved and published to free-tier ad slots.',
+        });
+        await loadConsoleData();
+      }
+    } finally {
+      setSavingAdSense(false);
+    }
+  };
+
+  const handleSaveNotificationsConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNotifFeedback(null);
+    setSavingNotif(true);
+    try {
+      const res = await updateNotificationsConfig({
+        emailProvider,
+        resendApiKey,
+        smtpHost,
+        smtpPort,
+        smtpSecure,
+        smtpUser,
+        smtpPass,
+        emailFrom,
+      });
+      if (!res.ok) {
+        setNotifFeedback({ type: 'err', text: res.error || 'Please check your email receipt credentials.' });
+      } else {
+        setNotifFeedback({
+          type: 'ok',
+          text: res.error
+            ? `Saved on server (${res.error})`
+            : 'Real-time email delivery settings synced to Firestore and server runtime.',
+        });
+        await loadConsoleData();
+      }
+    } finally {
+      setSavingNotif(false);
+    }
+  };
+
+  const handleTestNotifications = async () => {
+    setTestResult(null);
+    setNotifFeedback(null);
+    if (!testEmailInput.trim()) {
+      setNotifFeedback({ type: 'err', text: 'Enter a recipient email address to send a live test receipt.' });
+      return;
+    }
+    setTestingNotif(true);
+    try {
+      const headers = await getAdminAuthHeaders();
+      const resp = await fetch('/api/admin/notifications/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({
+          email: testEmailInput.trim(),
+        }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setNotifFeedback({ type: 'err', text: json.error || 'Could not dispatch test email.' });
+      } else {
+        setTestResult({ email: json.email });
+      }
+    } finally {
+      setTestingNotif(false);
     }
   };
 
@@ -863,12 +1028,14 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
               </div>
 
               <div className="rounded-2xl bg-neutral-900 border border-white/10 p-5">
-                <p className="text-[11px] font-mono text-neutral-400">Owner Payout</p>
-                <p className={`text-lg font-extrabold mt-2 truncate ${payoutConfig.upiId || payoutConfig.accountNumber ? 'text-emerald-400' : 'text-amber-400'}`}>
-                  {payoutConfig.upiId ? 'Configured' : payoutConfig.accountNumber ? 'Bank Set' : 'Pending'}
+                <p className="text-[11px] font-mono text-neutral-400">Monetization Status</p>
+                <p className={`text-lg font-extrabold mt-2 truncate ${payoutConfig.hasPaypalConfigured || adsenseConfig.enabled ? 'text-emerald-400' : 'text-amber-400'}`}>
+                  {payoutConfig.hasPaypalConfigured ? 'PayPal USD Live' : 'PayPal Pending'}
                 </p>
                 <p className="text-xs text-neutral-500 mt-1 truncate">
-                  {payoutConfig.upiId || 'Set up in Payments tab'}
+                  {adsenseConfig.enabled && adsenseConfig.clientId
+                    ? `AdSense Active (${adsenseConfig.clientId})`
+                    : 'AdSense Off · Configure in Payments'}
                 </p>
               </div>
             </div>
@@ -907,18 +1074,18 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
 
               <div className="lg:col-span-5 rounded-3xl bg-neutral-900 border border-white/10 p-6 flex flex-col justify-between">
                 <div className="space-y-4">
-                  <h2 className="text-base font-bold">Regional Revenue &amp; Subsystem Status</h2>
+                  <h2 className="text-base font-bold">USD Revenue &amp; Subsystem Status</h2>
                   <div className="space-y-3 text-sm">
                     <div className="flex justify-between py-2 border-b border-white/10">
-                      <span className="text-neutral-400">India UPI Settled</span>
-                      <span className="font-mono font-bold tabular-nums text-emerald-400">
-                        &#8377;{paymentStats.indiaInr.toLocaleString()} ({paymentStats.indiaCount})
+                      <span className="text-neutral-400">PayPal USD Checkouts</span>
+                      <span className="font-mono font-bold tabular-nums text-sky-400">
+                        ${paymentStats.totalUsdEq.toLocaleString()} ({paymentStats.succeededCount})
                       </span>
                     </div>
                     <div className="flex justify-between py-2 border-b border-white/10">
-                      <span className="text-neutral-400">International PayPal</span>
-                      <span className="font-mono font-bold tabular-nums text-sky-400">
-                        ${paymentStats.intlUsd.toLocaleString()} ({paymentStats.intlCount})
+                      <span className="text-neutral-400">Google AdSense (Free Tier)</span>
+                      <span className={`font-mono font-bold ${adsenseConfig.enabled && adsenseConfig.clientId ? 'text-emerald-400' : 'text-neutral-400'}`}>
+                        {adsenseConfig.enabled && adsenseConfig.clientId ? 'Enabled' : 'Disabled'} ({summary?.adImpressions ?? 0} views)
                       </span>
                     </div>
                     <div className="flex justify-between py-2 border-b border-white/10">
@@ -990,27 +1157,20 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                     Platform Owner Settlement Account
                   </p>
                   <h2 className="text-xl font-extrabold tracking-tight mt-0.5">
-                    Receiving Payout, UPI &amp; PayPal Credentials
+                    USD PayPal Checkout &amp; Invoice Payout Credentials
                   </h2>
                   <p className="text-xs text-neutral-400 mt-1">
-                    Configure where customer subscription payments arrive. India routes to your UPI details and International routes through PayPal Orders v2. Saved to Firestore (<span className="font-mono text-neutral-300">/platform_config/payout</span>) while keeping private secrets off public endpoints.
+                    All subscription tiers ($15/mo, $39/3mo, $119/yr, $999 Lifetime) settle cleanly in USD via PayPal Orders v2. Saved to Firestore (<span className="font-mono text-neutral-300">/platform_config/payout</span>) while keeping secrets strictly server-side.
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2 self-start">
-                  <span className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold ${
-                    payoutConfig.upiId || payoutConfig.accountNumber
-                      ? 'bg-emerald-500/15 text-emerald-400'
-                      : 'bg-amber-500/15 text-amber-300'
-                  }`}>
-                    {payoutConfig.upiId || payoutConfig.accountNumber ? 'India UPI Active' : 'UPI Pending'}
-                  </span>
                   <span className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold ${
                     payoutConfig.hasPaypalConfigured || (payoutConfig.paypalClientId && payoutConfig.paypalClientSecret)
                       ? 'bg-sky-500/15 text-sky-400'
                       : 'bg-amber-500/15 text-amber-300'
                   }`}>
                     {payoutConfig.hasPaypalConfigured || (payoutConfig.paypalClientId && payoutConfig.paypalClientSecret)
-                      ? `PayPal ${payoutConfig.paypalEnvironment === 'live' ? 'Live' : 'Sandbox'}`
+                      ? `PayPal ${payoutConfig.paypalEnvironment === 'live' ? 'Live USD' : 'Sandbox USD'}`
                       : 'PayPal Pending'}
                   </span>
                 </div>
@@ -1019,7 +1179,7 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                 <div>
                   <label className="block text-[11px] font-mono text-neutral-400 mb-1.5">
-                    Receiving UPI ID *
+                    Invoice Receiving UPI ID (Optional)
                   </label>
                   <input
                     type="text"
@@ -1052,7 +1212,7 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                     type="text"
                     value={payoutBankName}
                     onChange={(e) => setPayoutBankName(e.target.value)}
-                    placeholder="HDFC Bank / ICICI / SBI"
+                    placeholder="Mercury / HDFC / Chase"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-white/15 text-xs font-semibold text-white outline-none focus:border-indigo-400"
                   />
                 </div>
@@ -1074,13 +1234,17 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                   <label className="block text-[11px] font-mono text-neutral-400 mb-1.5">
                     Bank Account Number
                   </label>
-                  <input
-                    type="text"
-                    value={payoutAccountNumber}
-                    onChange={(e) => setPayoutAccountNumber(e.target.value)}
-                    placeholder="Private account number"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-white/15 text-xs font-mono font-semibold text-white outline-none focus:border-indigo-400"
-                  />
+                    <input
+                      type="text"
+                      value={payoutAccountNumber}
+                      onChange={(e) => setPayoutAccountNumber(e.target.value)}
+                      placeholder={
+                        payoutConfig.accountNumberLast4
+                          ? `Saved ending in ${payoutConfig.accountNumberLast4} (enter new to update)`
+                          : 'Private account number'
+                      }
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-white/15 text-xs font-mono font-semibold text-white outline-none focus:border-indigo-400"
+                    />
                 </div>
 
                 <div>
@@ -1091,19 +1255,19 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                     type="text"
                     value={payoutIfscCode}
                     onChange={(e) => setPayoutIfscCode(e.target.value.toUpperCase())}
-                    placeholder="HDFC0001234"
+                    placeholder="Routing / SWIFT / IFSC"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-white/15 text-xs font-mono uppercase font-semibold text-white outline-none focus:border-indigo-400"
                   />
                 </div>
               </div>
 
-              {/* PayPal International Receiving Credentials */}
+              {/* PayPal USD Receiving Credentials */}
               <div className="pt-4 border-t border-white/10 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h3 className="text-sm font-bold text-white">PayPal International Checkout Credentials</h3>
+                    <h3 className="text-sm font-bold text-white">PayPal USD Checkout Credentials</h3>
                     <p className="text-xs text-neutral-400">
-                      Used on International USD checkouts via PayPal Smart Buttons and Orders v2 Capture. Client Secret stays server-side and admin-only.
+                      Accepts global USD subscription payments ($15/mo, $39/3mo, $119/yr, $999 Lifetime) via PayPal Smart Buttons and server-side Orders v2 Capture verification.
                     </p>
                   </div>
                   <label className="inline-flex items-center gap-2 text-xs font-bold cursor-pointer select-none">
@@ -1175,7 +1339,11 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                       type={showPaypalSecret ? 'text' : 'password'}
                       value={paypalClientSecret}
                       onChange={(e) => setPaypalClientSecret(e.target.value)}
-                      placeholder="Private PayPal REST secret"
+                      placeholder={
+                        payoutConfig.hasPaypalConfigured
+                          ? `Saved (${payoutConfig.paypalClientSecretMasked || '••••'}) — enter new to rotate`
+                          : 'Private PayPal REST secret'
+                      }
                       className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-white/15 text-xs font-mono font-semibold text-white outline-none focus:border-indigo-400"
                     />
                   </div>
@@ -1210,6 +1378,343 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
               </div>
             </form>
 
+            {/* Real Google AdSense Publisher & Placement Controls */}
+            <form onSubmit={handleSaveAdSenseConfig} className="rounded-3xl bg-neutral-900 border border-sky-500/30 p-6 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs font-mono text-sky-400 font-semibold">
+                    Free-Tier Ad Monetization (Real Google AdSense Only)
+                  </p>
+                  <h2 className="text-xl font-extrabold tracking-tight mt-0.5">
+                    Google AdSense Publisher &amp; Slot Controls
+                  </h2>
+                  <p className="text-xs text-neutral-400 mt-1">
+                    Serves real Google AdSense units (<span className="font-mono text-neutral-300">adsbygoogle.js</span>) exclusively to free-tier non-admin visitors on the Landing Page and Workspace bottom bar. Paid Pro/Enterprise users never see ads. Zero fake fallback ads are ever shown.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 self-start">
+                  <span className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold ${
+                    adEnabled && /^ca-pub-\d{10,20}$/.test(adClientId.trim())
+                      ? 'bg-emerald-500/15 text-emerald-400'
+                      : 'bg-neutral-800 text-neutral-400'
+                  }`}>
+                    {adEnabled && /^ca-pub-\d{10,20}$/.test(adClientId.trim()) ? 'AdSense Live' : 'AdSense Off'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="p-4 rounded-2xl bg-neutral-950 border border-white/10 space-y-3">
+                  <label className="inline-flex items-center gap-2 text-xs font-bold cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={adEnabled}
+                      onChange={(e) => setAdEnabled(e.target.checked)}
+                      className="w-4 h-4 accent-sky-500 cursor-pointer"
+                    />
+                    <span className="text-white">Enable Google AdSense</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold cursor-pointer select-none block">
+                    <input
+                      type="checkbox"
+                      checked={adAutoAds}
+                      onChange={(e) => setAdAutoAds(e.target.checked)}
+                      className="w-4 h-4 accent-sky-500 cursor-pointer"
+                    />
+                    <span className="text-neutral-300">Allow Google Auto Ads</span>
+                  </label>
+                  <p className="text-[11px] text-neutral-500">
+                    Syncs to <span className="font-mono">/platform_config/adsense_public</span>
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-mono text-neutral-400 mb-1.5">
+                    AdSense Publisher Client ID *
+                  </label>
+                  <input
+                    type="text"
+                    value={adClientId}
+                    onChange={(e) => setAdClientId(e.target.value)}
+                    placeholder="ca-pub-1234567890123456"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-white/15 text-xs font-mono font-semibold text-white outline-none focus:border-sky-400"
+                  />
+                  <p className="text-[11px] text-neutral-500 mt-1">
+                    Required format: <span className="font-mono">ca-pub-...</span>
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-mono text-neutral-400 mb-1.5">
+                    Landing Page Slot ID
+                  </label>
+                  <input
+                    type="text"
+                    value={adLandingSlotId}
+                    onChange={(e) => setAdLandingSlotId(e.target.value)}
+                    placeholder="10-digit Ad Unit Slot ID"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-white/15 text-xs font-mono font-semibold text-white outline-none focus:border-sky-400"
+                  />
+                  <p className="text-[11px] text-neutral-500 mt-1">
+                    Placement: <span className="font-mono">landing_mid_banner</span>
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-mono text-neutral-400 mb-1.5">
+                    Workspace Bottom Slot ID
+                  </label>
+                  <input
+                    type="text"
+                    value={adWorkspaceSlotId}
+                    onChange={(e) => setAdWorkspaceSlotId(e.target.value)}
+                    placeholder="10-digit Ad Unit Slot ID"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-white/15 text-xs font-mono font-semibold text-white outline-none focus:border-sky-400"
+                  />
+                  <p className="text-[11px] text-neutral-500 mt-1">
+                    Placement: <span className="font-mono">workspace_*</span>
+                  </p>
+                </div>
+              </div>
+
+              {adsenseFeedback && (
+                <div
+                  className={`p-3 rounded-xl text-xs font-semibold border ${
+                    adsenseFeedback.type === 'ok'
+                      ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                      : 'bg-rose-500/15 border-rose-500/30 text-rose-300'
+                  }`}
+                >
+                  {adsenseFeedback.text}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <span className="text-xs font-mono text-neutral-400">
+                  {adsenseConfig.updatedAt
+                    ? `AdSense synced: ${new Date(adsenseConfig.updatedAt).toLocaleString()} · Logged impressions: ${summary?.adImpressions ?? 0}`
+                    : 'Enter your Google AdSense Publisher ID and Slot IDs above.'}
+                </span>
+                <button
+                  type="submit"
+                  disabled={savingAdSense}
+                  className="px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {savingAdSense ? 'Saving AdSense...' : 'Save AdSense Settings'}
+                </button>
+              </div>
+            </form>
+
+            {/* Post-Payment Email (Resend / SMTP) Notification Pipeline */}
+            <form onSubmit={handleSaveNotificationsConfig} className="rounded-3xl bg-neutral-900 border border-emerald-500/25 p-6 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs font-mono text-emerald-400 font-semibold">
+                    Real-Time Transactional Dispatch
+                  </p>
+                  <h2 className="text-xl font-extrabold tracking-tight mt-0.5">
+                    Post-Payment Email Receipts (Resend / SMTP)
+                  </h2>
+                  <p className="text-xs text-neutral-400 mt-1">
+                    Triggered automatically by the server strictly after a payment passes PayPal Orders v2 capture verification. Secrets never leave the backend.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 self-start">
+                  <span className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold ${
+                    notificationsConfig.hasResendConfigured || notificationsConfig.hasSmtpConfigured || emailProvider !== 'none'
+                      ? 'bg-emerald-500/15 text-emerald-400'
+                      : 'bg-neutral-800 text-neutral-400'
+                  }`}>
+                    {notificationsConfig.emailProvider === 'resend' || notificationsConfig.hasResendConfigured
+                      ? 'Email: Resend'
+                      : notificationsConfig.emailProvider === 'smtp' || notificationsConfig.hasSmtpConfigured
+                      ? 'Email: SMTP'
+                      : 'Email Off'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Email Delivery Card */}
+              <div className="p-4 rounded-2xl bg-neutral-950 border border-white/10 space-y-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold text-white uppercase tracking-wider font-mono">
+                    Confirmation Email Provider
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowNotifSecrets((v) => !v)}
+                    className="text-[11px] font-mono text-sky-400 hover:underline cursor-pointer"
+                  >
+                    {showNotifSecrets ? 'Hide Secrets' : 'Show Secrets'}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-mono text-neutral-400 mb-1">Provider</label>
+                    <select
+                      value={emailProvider}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setEmailProvider(v === 'resend' || v === 'smtp' ? v : 'none');
+                      }}
+                      className="w-full px-3 py-2 rounded-xl bg-neutral-900 border border-white/15 text-xs font-mono text-white outline-none focus:border-indigo-400"
+                    >
+                      <option value="none">Disabled</option>
+                      <option value="resend">Resend API</option>
+                      <option value="smtp">Custom SMTP (Nodemailer / Gmail App Pass)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-mono text-neutral-400 mb-1">Sender From Address</label>
+                    <input
+                      type="text"
+                      value={emailFrom}
+                      onChange={(e) => setEmailFrom(e.target.value)}
+                      placeholder="Liddy Billing <billing@yourdomain.com>"
+                      className="w-full px-3 py-2 rounded-xl bg-neutral-900 border border-white/15 text-xs text-white outline-none focus:border-indigo-400"
+                    />
+                  </div>
+                </div>
+
+                {emailProvider === 'resend' && (
+                  <div>
+                    <label className="block text-[11px] font-mono text-neutral-400 mb-1">Resend API Key</label>
+                    <input
+                      type={showNotifSecrets ? 'text' : 'password'}
+                      value={resendApiKey}
+                      onChange={(e) => setResendApiKey(e.target.value)}
+                      placeholder={
+                        notificationsConfig.hasResendConfigured
+                          ? `Saved (${notificationsConfig.resendApiKeyMasked || '••••'}) — enter new to rotate`
+                          : 're_...'
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-neutral-900 border border-white/15 text-xs font-mono text-white outline-none focus:border-indigo-400"
+                    />
+                  </div>
+                )}
+
+                {emailProvider === 'smtp' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-mono text-neutral-400 mb-1">SMTP Host</label>
+                      <input
+                        type="text"
+                        value={smtpHost}
+                        onChange={(e) => setSmtpHost(e.target.value)}
+                        placeholder="smtp.gmail.com"
+                        className="w-full px-3 py-2 rounded-xl bg-neutral-900 border border-white/15 text-xs font-mono text-white outline-none focus:border-indigo-400"
+                      />
+                    </div>
+                    <div className="flex gap-2">
+                      <div className="flex-1">
+                        <label className="block text-[11px] font-mono text-neutral-400 mb-1">Port</label>
+                        <input
+                          type="number"
+                          value={smtpPort}
+                          onChange={(e) => setSmtpPort(Number(e.target.value) || 587)}
+                          className="w-full px-3 py-2 rounded-xl bg-neutral-900 border border-white/15 text-xs font-mono text-white outline-none"
+                        />
+                      </div>
+                      <label className="flex items-end pb-2 gap-1.5 text-xs text-neutral-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={smtpSecure}
+                          onChange={(e) => setSmtpSecure(e.target.checked)}
+                          className="w-4 h-4 accent-indigo-500"
+                        />
+                        TLS
+                      </label>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-mono text-neutral-400 mb-1">SMTP Username</label>
+                      <input
+                        type="text"
+                        value={smtpUser}
+                        onChange={(e) => setSmtpUser(e.target.value)}
+                        placeholder="apikey or user@domain.com"
+                        className="w-full px-3 py-2 rounded-xl bg-neutral-900 border border-white/15 text-xs font-mono text-white outline-none focus:border-indigo-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-mono text-neutral-400 mb-1">SMTP Password / App Pass</label>
+                      <input
+                        type={showNotifSecrets ? 'text' : 'password'}
+                        value={smtpPass}
+                        onChange={(e) => setSmtpPass(e.target.value)}
+                        placeholder={
+                          notificationsConfig.hasSmtpConfigured
+                            ? `Saved (${notificationsConfig.smtpPassMasked || '••••'}) — enter new to rotate`
+                            : 'SMTP password'
+                        }
+                        className="w-full px-3 py-2 rounded-xl bg-neutral-900 border border-white/15 text-xs font-mono text-white outline-none focus:border-indigo-400"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Live Test Email Bar */}
+              <div className="p-4 rounded-2xl bg-neutral-950 border border-white/10 space-y-3">
+                <div className="flex flex-col md:flex-row md:items-center gap-3">
+                  <input
+                    type="email"
+                    value={testEmailInput}
+                    onChange={(e) => setTestEmailInput(e.target.value)}
+                    placeholder="Test recipient email (e.g. billing@domain.com)"
+                    className="flex-1 px-3.5 py-2 rounded-xl bg-neutral-900 border border-white/15 text-xs text-white outline-none focus:border-indigo-400"
+                  />
+                  <button
+                    type="button"
+                    disabled={testingNotif}
+                    onClick={handleTestNotifications}
+                    className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-white cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {testingNotif ? 'Sending Test Email...' : 'Send Test Email'}
+                  </button>
+                </div>
+
+                {testResult && (
+                  <div className={`p-2.5 rounded-xl border text-xs font-mono ${
+                    testResult.email.status === 'sent'
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : testResult.email.status === 'failed'
+                      ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                      : 'bg-neutral-900 border-white/10 text-neutral-400'
+                  }`}>
+                    Email: {testResult.email.status} &middot; {testResult.email.detail}
+                  </div>
+                )}
+              </div>
+
+              {notifFeedback && (
+                <div
+                  className={`p-3 rounded-xl text-xs font-semibold border ${
+                    notifFeedback.type === 'ok'
+                      ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                      : 'bg-rose-500/15 border-rose-500/30 text-rose-300'
+                  }`}
+                >
+                  {notifFeedback.text}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <span className="text-xs font-mono text-neutral-400">
+                  {notificationsConfig.updatedAt
+                    ? `Notifications synced: ${new Date(notificationsConfig.updatedAt).toLocaleString()}`
+                    : 'Save Resend or SMTP credentials to enable automatic post-payment email receipts.'}
+                </span>
+                <button
+                  type="submit"
+                  disabled={savingNotif}
+                  className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {savingNotif ? 'Saving Notifications...' : 'Save Notification Pipeline'}
+                </button>
+              </div>
+            </form>
+
             {/* Payments Ledger */}
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
               <div>
@@ -1217,12 +1722,12 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                   Checkout Orchestration Ledger
                 </p>
                 <h2 className="text-2xl font-extrabold tracking-tight mt-1">
-                  India &amp; Global Payments
+                  USD PayPal Checkout Ledger
                 </h2>
               </div>
 
               <div className="inline-flex rounded-xl bg-neutral-900 border border-white/10 p-1">
-                {(['ALL', 'IN', 'INTL'] as const).map((reg) => (
+                {(['ALL', 'INTL', 'IN'] as const).map((reg) => (
                   <button
                     key={reg}
                     type="button"
@@ -1233,7 +1738,7 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                         : 'text-neutral-400 hover:text-white'
                     }`}
                   >
-                    {reg === 'ALL' ? 'All Regions' : reg === 'IN' ? 'India (INR / UPI)' : 'International (USD)'}
+                    {reg === 'ALL' ? 'All Checkouts' : reg === 'INTL' ? 'Global USD (PayPal)' : 'India Visitors (USD)'}
                   </button>
                 ))}
               </div>
@@ -1241,18 +1746,20 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div className="rounded-2xl bg-neutral-900 border border-white/10 p-5">
-                <p className="text-[11px] font-mono text-neutral-400">India UPI Volume</p>
+                <p className="text-[11px] font-mono text-neutral-400">Google AdSense Impressions</p>
                 <p className="text-2xl font-extrabold font-mono tabular-nums text-emerald-400 mt-1">
-                  &#8377;{paymentStats.indiaInr.toLocaleString()}
+                  {(summary?.adImpressions ?? 0).toLocaleString()}
                 </p>
-                <p className="text-xs text-neutral-500 mt-1">{paymentStats.indiaCount} settled India checkouts</p>
+                <p className="text-xs text-neutral-500 mt-1">
+                  {adsenseConfig.enabled && adsenseConfig.clientId ? `Publisher ${adsenseConfig.clientId}` : 'Enable AdSense above to serve ads'}
+                </p>
               </div>
               <div className="rounded-2xl bg-neutral-900 border border-white/10 p-5">
-                <p className="text-[11px] font-mono text-neutral-400">International PayPal</p>
+                <p className="text-[11px] font-mono text-neutral-400">PayPal USD Volume</p>
                 <p className="text-2xl font-extrabold font-mono tabular-nums text-sky-400 mt-1">
-                  ${paymentStats.intlUsd.toLocaleString()}
+                  ${paymentStats.totalUsdEq.toLocaleString()}
                 </p>
-                <p className="text-xs text-neutral-500 mt-1">{paymentStats.intlCount} settled global checkouts</p>
+                <p className="text-xs text-neutral-500 mt-1">{paymentStats.succeededCount} settled USD checkouts</p>
               </div>
               <div className="rounded-2xl bg-neutral-900 border border-white/10 p-5">
                 <p className="text-[11px] font-mono text-neutral-400">Consolidated USD Equivalent</p>
@@ -1386,14 +1893,14 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                       onChange={(e) => {
                         const next = e.target.value as 'free' | 'pro' | 'team' | 'enterprise';
                         setOrgPlan(next);
-                        setOrgMrr(next === 'free' ? 0 : next === 'pro' ? 9 : next === 'team' ? 20 : 99);
+                        setOrgMrr(next === 'free' ? 0 : next === 'pro' ? 15 : next === 'team' ? 10 : 999);
                       }}
                       className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-white/15 text-sm text-white outline-none focus:border-sky-400"
                     >
-                      <option value="free">Starter Free ($0)</option>
-                      <option value="pro">Liddy Pro ($9/mo)</option>
-                      <option value="team">Annual Pro ($20/yr)</option>
-                      <option value="enterprise">Enterprise ($99+)</option>
+                      <option value="free">Starter ($0)</option>
+                      <option value="pro">Plus ($15/mo)</option>
+                      <option value="team">Apex ($119/yr · ~$10/mo)</option>
+                      <option value="enterprise">Enterprise ($999)</option>
                     </select>
                   </div>
                   <div className="grid grid-cols-2 gap-2">
@@ -1845,7 +2352,7 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                   [
                     { key: 'aiVision', label: 'Vision Studio AI (Images, Maps, Slides)' },
                     { key: 'aiAssistant', label: 'AI Agent, OCR, Voice & Invoices' },
-                    { key: 'paymentsGateway', label: 'Hyperswitch Customer Checkout' },
+                    { key: 'paymentsGateway', label: 'USD PayPal Customer Checkout' },
                     { key: 'marketStream', label: 'Live Stock & News Feeds' },
                     { key: 'collabRooms', label: 'Vision Video Room WebSocket' },
                     { key: 'liveVoice', label: 'Live Audio WebSocket Stream' },
@@ -1949,7 +2456,11 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                       type={showImageSecrets ? 'text' : 'password'}
                       value={aiHordeApiKey}
                       onChange={(e) => setAiHordeApiKey(e.target.value)}
-                      placeholder="Leave blank for anonymous free tier"
+                      placeholder={
+                        aiImageConfig.hasAiHordeKey
+                          ? `Saved (${aiImageConfig.aiHordeApiKeyMasked || '••••'}) — enter new to rotate`
+                          : 'Leave blank for anonymous free tier'
+                      }
                       className="w-full px-3 py-2 rounded-xl bg-neutral-900 border border-white/15 text-xs font-mono text-white outline-none focus:border-indigo-400"
                     />
                   </div>
@@ -2002,7 +2513,11 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                       type={showImageSecrets ? 'text' : 'password'}
                       value={cfApiToken}
                       onChange={(e) => setCfApiToken(e.target.value)}
-                      placeholder="Optional free Workers AI token"
+                      placeholder={
+                        aiImageConfig.hasCloudflareConfigured
+                          ? `Saved (${aiImageConfig.cloudflareApiTokenMasked || '••••'}) — enter new to rotate`
+                          : 'Optional free Workers AI token'
+                      }
                       className="w-full px-3 py-2 rounded-xl bg-neutral-900 border border-white/15 text-xs font-mono text-white outline-none focus:border-indigo-400"
                     />
                   </div>
@@ -2030,7 +2545,11 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                       type={showImageSecrets ? 'text' : 'password'}
                       value={hfToken}
                       onChange={(e) => setHfToken(e.target.value)}
-                      placeholder="hf_..."
+                      placeholder={
+                        aiImageConfig.hasHuggingfaceConfigured
+                          ? `Saved (${aiImageConfig.huggingfaceTokenMasked || '••••'}) — enter new to rotate`
+                          : 'hf_...'
+                      }
                       className="w-full px-3 py-2 rounded-xl bg-neutral-900 border border-white/15 text-xs font-mono text-white outline-none focus:border-indigo-400"
                     />
                   </div>
@@ -2453,6 +2972,8 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                         payout: {
                           ...payoutConfig,
                           accountNumber: payoutConfig.accountNumber ? `••••${payoutConfig.accountNumber.slice(-4)}` : '',
+                          razorpayKeySecret: payoutConfig.razorpayKeySecret ? '•••••••• (saved)' : '',
+                          razorpayWebhookSecret: payoutConfig.razorpayWebhookSecret ? '•••••••• (saved)' : '',
                           paypalClientSecret: payoutConfig.paypalClientSecret ? '•••••••• (saved)' : '',
                         },
                         publicRoutingPreview: {
@@ -2464,6 +2985,23 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                           paypalEnvironment: payoutConfig.paypalEnvironment || 'sandbox',
                           paypalClientId: payoutConfig.paypalClientId || null,
                           paypalMerchantEmail: payoutConfig.paypalMerchantEmail || null,
+                        },
+                        adsense: {
+                          enabled: Boolean(adsenseConfig.enabled),
+                          autoAds: Boolean(adsenseConfig.autoAds),
+                          clientId: adsenseConfig.clientId || null,
+                          landingSlotId: adsenseConfig.landingSlotId || null,
+                          workspaceSlotId: adsenseConfig.workspaceSlotId || null,
+                          updatedAt: adsenseConfig.updatedAt || null,
+                        },
+                        notifications: {
+                          emailProvider: notificationsConfig.emailProvider,
+                          resendApiKey: notificationsConfig.resendApiKey ? '•••••••• (saved)' : '',
+                          smtpHost: notificationsConfig.smtpHost || '',
+                          smtpPort: notificationsConfig.smtpPort || 587,
+                          smtpUser: notificationsConfig.smtpUser || '',
+                          smtpPass: notificationsConfig.smtpPass ? '•••••••• (saved)' : '',
+                          emailFrom: notificationsConfig.emailFrom || '',
                         },
                         ai_image: {
                           aiHordeEnabled: aiImageConfig.aiHordeEnabled,

@@ -566,19 +566,19 @@ export const AdminAssetsShowcase: React.FC = () => {
                 </span>
               </div>
               <p className="text-xs text-neutral-300 leading-relaxed">
-                Resolves <code className="text-sky-300">/api/geo/region</code> IP lookup and timezone (<code className="text-sky-300">Asia/Kolkata</code>) on first visit to assign strict regional paths:
+                Resolves <code className="text-sky-300">/api/geo/currency</code> IP lookup, live USD FX rates, and regional routing cleanly:
               </p>
               <div className="space-y-2 pt-1">
                 <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-3 text-xs">
-                  <p className="font-mono font-bold text-emerald-300">/in/* — India Mode</p>
+                  <p className="font-mono font-bold text-emerald-300">Live IP FX Auto-Currency</p>
                   <p className="text-neutral-300 mt-1">
-                    Currency INR ₹ · Plans ₹49 Day / ₹149 Mo / ₹999 Yr · UPI QR &amp; VPA only · Zero global processor leaks.
+                    Auto-sets local display symbol &amp; live USD exchange estimates across 25+ currencies using real market FX feeds.
                   </p>
                 </div>
                 <div className="rounded-xl border border-sky-500/25 bg-sky-500/10 p-3 text-xs">
-                  <p className="font-mono font-bold text-sky-300">/intl/* — International Mode</p>
+                  <p className="font-mono font-bold text-sky-300">Unified USD Checkout</p>
                   <p className="text-neutral-300 mt-1">
-                    Currency USD $ · Plans $2 Day / $9 Mo / $20 Yr · PayPal Checkout &amp; links only · Zero local rail leaks.
+                    Plans: $0 Starter · $15/mo Plus · $39/3mo Growth · $119/yr Apex · $999 Enterprise · Verified PayPal Orders v2 USD settlement.
                   </p>
                 </div>
               </div>
@@ -783,7 +783,7 @@ export const AdminAssetsShowcase: React.FC = () => {
                     4-Side Rotating Gemini Glow Frame
                   </h4>
                   <p className="text-xs text-neutral-400 mt-1 leading-relaxed">
-                    Used exclusively on the Pro Yearly subscription tier (<code className="text-neutral-200">#4285F4 → #9B72CB → #D96570 → #34A853</code>), automatically respecting <code className="text-neutral-200">prefers-reduced-motion</code> and workspace accessibility toggles.
+                    Used exclusively on the Apex annual flagship tier (<code className="text-neutral-200">#4285F4 → #9B72CB → #D96570 → #34A853</code>), automatically respecting <code className="text-neutral-200">prefers-reduced-motion</code> and workspace accessibility toggles.
                   </p>
                 </div>
               </div>

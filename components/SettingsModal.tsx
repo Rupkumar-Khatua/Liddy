@@ -4,6 +4,8 @@ import { useFinMind } from '../context/FinMindContext';
 import { Logo } from './Logo';
 import { logout } from '../firebase';
 import { SUPPORTED_LANGUAGES } from '../services/localization';
+import { acquireBodyScrollLock } from '../utils/scrollLock';
+import { GLOBAL_CURRENCY_OPTIONS } from '../utils/financeMath';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -35,6 +37,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
     currentLanguage,
     setLanguage,
     paymentRegion,
+    geoCurrency,
+    refreshGeoCurrency,
   } = useFinMind();
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('APPEARANCE');
@@ -47,55 +51,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
 
-  // Location access state
+  // Location & Live IP FX sync state
   const [detectingLocation, setDetectingLocation] = useState(false);
   const [locationFeedback, setLocationFeedback] = useState<string | null>(null);
 
-  const handleDetectLocation = () => {
+  const handleDetectLocation = async () => {
     setLocationFeedback(null);
-    if (!navigator.geolocation) {
-      setLocationFeedback('Geolocation is not supported in this browser.');
-      return;
-    }
     setDetectingLocation(true);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setDetectingLocation(false);
-        const { latitude, longitude } = pos.coords;
-        if (latitude >= 6 && latitude <= 37 && longitude >= 68 && longitude <= 98) {
-          setCurrencySymbol('₹');
-          setLocationFeedback('Synced regional currency: Indian Rupee (₹)');
-        } else if (latitude >= 24 && latitude <= 50 && longitude >= -125 && longitude <= -66) {
-          setCurrencySymbol('$');
-          setLocationFeedback('Synced regional currency: US Dollar ($)');
-        } else if (latitude >= 35 && latitude <= 70 && longitude >= -10 && longitude <= 40) {
-          setCurrencySymbol('€');
-          setLocationFeedback('Synced regional currency: Euro (€)');
-        } else {
-          setLocationFeedback('Location verified. Preferences updated.');
-        }
-        setTimeout(() => setLocationFeedback(null), 4000);
-      },
-      (err) => {
-        setDetectingLocation(false);
-        setLocationFeedback(
-          err?.code === 1
-            ? 'Location permission was declined. Select a currency manually below.'
-            : 'Unable to determine location right now. Select a currency manually below.'
-        );
-      },
-      { timeout: 10000 }
-    );
+    try {
+      const detected = await refreshGeoCurrency(true);
+      const rateSnippet =
+        detected.currencyCode !== 'USD' && detected.usdToLocalRate > 0
+          ? ` · 1 USD = ${detected.usdToLocalRate.toFixed(2)} ${detected.currencyCode} (${detected.rateSource})`
+          : '';
+      setLocationFeedback(
+        `Detected ${detected.countryName} (${detected.countryCode}) · ${detected.currencySymbol} ${detected.currencyCode}${rateSnippet}`
+      );
+      window.setTimeout(() => setLocationFeedback(null), 5000);
+    } catch {
+      setLocationFeedback('Unable to determine IP location right now. Select a currency manually below.');
+    } finally {
+      setDetectingLocation(false);
+    }
   };
 
   // Lock body scroll only when rendered as a portal modal
   useEffect(() => {
     if (isOpen && !isFullScreen) {
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = '';
-        document.documentElement.style.overflow = '';
-      };
+      return acquireBodyScrollLock();
     }
   }, [isOpen, isFullScreen]);
 
@@ -219,7 +202,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
                   ].map(t => (
                     <button
                       key={t.id}
-                      onClick={() => setThemeMode(t.id)}
+                      onClick={(e) => setThemeMode(t.id, e)}
                       className={`p-3.5 rounded-2xl border text-left transition-all flex flex-col justify-between h-[100px] ${
                         themeMode === t.id
                           ? 'border-neutral-900 dark:border-white bg-neutral-50 dark:bg-neutral-800 shadow-sm'
@@ -249,9 +232,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
                       Currency Sign Format
                     </label>
                     <p className="text-xs text-neutral-400 mt-0.5">
-                      {paymentRegion === 'IN'
-                        ? 'Select your preferred currency symbol. UPI invoices always enforce the ₹ sign.'
-                        : 'Select your preferred currency symbol. International invoices settle cleanly in USD ($).'}
+                      Detected via IP: {geoCurrency?.countryName || 'United States'} ({geoCurrency?.currencySymbol || '$'} {geoCurrency?.currencyCode || 'USD'}). Subscription checkouts settle in USD via PayPal.
                     </p>
                   </div>
                   <button
@@ -292,6 +273,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
                       <span className="block text-[10px] font-normal opacity-70">{c.label}</span>
                     </button>
                   ))}
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-mono uppercase text-neutral-500 dark:text-neutral-400 font-bold mb-1">
+                    All Global Currencies
+                  </label>
+                  <select
+                    aria-label="Global Currency Format"
+                    value={currencySymbol}
+                    onChange={(e) => setCurrencySymbol(e.target.value)}
+                    className="w-full bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-xl px-3.5 py-2.5 text-xs font-bold text-neutral-900 dark:text-white outline-none cursor-pointer"
+                  >
+                    {GLOBAL_CURRENCY_OPTIONS.map((c) => (
+                      <option key={c.code} value={c.symbol}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 {/* Currency Sign Placement */}

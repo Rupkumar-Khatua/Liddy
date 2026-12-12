@@ -20,11 +20,32 @@ export type WindowId =
   | 'profile'
   | 'admin';
 
-export type PlanTier = 'free' | 'day' | 'pro';
+export type PlanTier = 'free' | 'pro' | 'enterprise';
 
-export type BillingCycle = 'daily' | 'monthly' | 'annual';
+export type BillingCycle = 'monthly' | 'quarterly' | 'annual' | 'lifetime';
 export type PaymentRegion = 'IN' | 'INTL';
-export type PaymentRail = 'UPI_QR' | 'UPI_ID' | 'PAYPAL';
+export type PaymentRail = 'DIRECT_UPI' | 'PROMO_KEY' | 'RAZORPAY_UPI' | 'PAYPAL' | 'UPI_QR' | 'UPI_ID';
+
+export interface AdSenseConfig {
+  enabled: boolean;
+  autoAds?: boolean;
+  clientId: string;
+  landingSlotId: string;
+  workspaceSlotId: string;
+  updatedAt?: string;
+}
+
+export interface GeoCurrencyState {
+  countryCode: string;
+  countryName: string;
+  currencyCode: string;
+  currencySymbol: string;
+  usdToLocalRate: number;
+  rateSource: string;
+  updatedAt: string;
+  source: string;
+  region: PaymentRegion;
+}
 
 export interface HyperswitchPaymentRecord {
   paymentId: string;
@@ -39,24 +60,113 @@ export interface HyperswitchPaymentRecord {
   amountUsdEquivalent: number;
   paymentRail: PaymentRail | 'CARD' | 'WALLET';
   connector: string;
-  status: 'succeeded' | 'processing' | 'requires_action' | 'failed';
+  status: 'succeeded' | 'processing' | 'requires_action' | 'pending_review' | 'rejected' | 'failed';
   referenceCode: string;
+  utrReference?: string;
+  promoCodeUsed?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
   createdAt: string;
 }
 
 export interface MerchantPayoutConfig {
   upiId: string;
   payeeName: string;
+  directUpiEnabled?: boolean;
   bankName?: string;
   accountHolder?: string;
   accountNumber?: string;
+  accountNumberLast4?: string;
+  hasAccountNumber?: boolean;
   ifscCode?: string;
+  razorpayEnabled?: boolean;
+  razorpayEnvironment?: 'test' | 'live';
+  razorpayKeyId?: string;
+  razorpayKeySecret?: string;
+  razorpayKeySecretMasked?: string;
+  razorpayWebhookSecret?: string;
+  razorpayWebhookSecretMasked?: string;
+  hasRazorpayWebhookSecret?: boolean;
+  hasRazorpayConfigured?: boolean;
   paypalEnabled?: boolean;
   paypalEnvironment?: 'sandbox' | 'live';
   paypalClientId?: string;
   paypalClientSecret?: string;
+  paypalClientSecretMasked?: string;
   paypalMerchantEmail?: string;
   hasPaypalConfigured?: boolean;
+  updatedAt?: string;
+}
+
+export interface NotificationsConfig {
+  emailProvider: 'none' | 'gmail_smtp' | 'smtp' | 'resend';
+  resendApiKey?: string;
+  resendApiKeyMasked?: string;
+  hasResendConfigured?: boolean;
+  smtpHost?: string;
+  smtpPort?: number;
+  smtpSecure?: boolean;
+  smtpUser?: string;
+  smtpPass?: string;
+  smtpPassMasked?: string;
+  hasSmtpConfigured?: boolean;
+  emailFrom?: string;
+  ntfyEnabled?: boolean;
+  ntfyServerUrl?: string;
+  ntfyTopic?: string;
+  hasNtfyConfigured?: boolean;
+  telegramEnabled?: boolean;
+  telegramBotToken?: string;
+  telegramChatId?: string;
+  hasTelegramConfigured?: boolean;
+  updatedAt?: string;
+}
+
+export interface ChannelDeliveryStatus {
+  status: 'sent' | 'not_configured' | 'failed';
+  provider?: string;
+  messageId?: string;
+  detail?: string;
+}
+
+export interface PaymentDeliveryStatus {
+  email: ChannelDeliveryStatus;
+  push?: ChannelDeliveryStatus;
+}
+
+export type AiProviderPreference = 'auto' | 'gemini' | 'ollama' | 'groq' | 'openrouter';
+
+export interface AiRuntimeConfig {
+  preferredProvider: AiProviderPreference;
+  ollamaEnabled: boolean;
+  ollamaBaseUrl: string;
+  ollamaModel: string;
+  ollamaVisionModel?: string;
+  groqModel?: string;
+  openRouterModel?: string;
+  hasGeminiConfigured?: boolean;
+  hasGroqConfigured?: boolean;
+  hasOpenRouterConfigured?: boolean;
+  updatedAt?: string;
+}
+
+export interface PromoKeyRecord {
+  code: string;
+  planTier: 'pro' | 'enterprise';
+  billingCycle: BillingCycle;
+  maxUses: number;
+  usedCount: number;
+  active: boolean;
+  note?: string;
+  expiresAt?: string;
+  createdAt: string;
+  createdBy?: string;
+}
+
+export interface TotpStatusState {
+  enabled: boolean;
+  issuer: string;
+  label: string;
   updatedAt?: string;
 }
 
@@ -73,13 +183,16 @@ export type VisualAspectRatio = '16:9' | '1:1' | '4:3' | '9:16';
 export interface AiImageConfig {
   aiHordeEnabled: boolean;
   aiHordeApiKey?: string;
+  aiHordeApiKeyMasked?: string;
   hasAiHordeKey?: boolean;
   cloudflareEnabled: boolean;
   cloudflareAccountId?: string;
   cloudflareApiToken?: string;
+  cloudflareApiTokenMasked?: string;
   hasCloudflareConfigured?: boolean;
   huggingfaceEnabled: boolean;
   huggingfaceToken?: string;
+  huggingfaceTokenMasked?: string;
   hasHuggingfaceConfigured?: boolean;
   queueTimeoutSec: number;
   activeTurboMode?: boolean;
@@ -304,6 +417,7 @@ export interface Invoice {
   upiId?: string;
   payeeName?: string;
   paypalId?: string;
+  paypalOrderId?: string;
   paymentRegion?: PaymentRegion;
   paymentStatus: 'unpaid' | 'paid' | 'pending';
   paidAt?: string;
@@ -369,6 +483,7 @@ export interface AgentPdfReportSpec {
   subtitle?: string;
   generatedAt?: string;
   currencySymbol?: string;
+  watermarked?: boolean;
   kpis?: Array<{ label: string; value: string }>;
   sections: Array<{
     heading: string;
@@ -424,21 +539,32 @@ export interface AiSkillRecord {
   updatedAt: string;
 }
 
+export interface McpConnectorDiagnostic {
+  ok: boolean;
+  checkedAt: string;
+  message: string;
+  latencyMs?: number;
+  toolsCount?: number;
+  protocolVersion?: string;
+}
+
 export interface McpConnectorRecord {
   connectorId: string;
   userId: string;
   name: string;
   slug: string;
-  providerType: 'builtin' | 'catalog' | 'custom';
+  providerType: 'builtin' | 'oauth' | 'catalog' | 'custom';
   category: string;
   description?: string;
   endpointUrl?: string;
-  transport: 'builtin' | 'http' | 'sse';
-  authType?: 'none' | 'bearer' | 'api_key';
+  transport: 'builtin' | 'oauth' | 'http' | 'sse';
+  authType?: 'none' | 'bearer' | 'api_key' | 'oauth';
   authCredentialMasked?: string;
+  accountEmail?: string;
   toolsList?: string[];
   status: 'connected' | 'disconnected' | 'error';
   enabled: boolean;
+  lastTestDiagnostic?: McpConnectorDiagnostic;
   createdAt: string;
   updatedAt: string;
 }

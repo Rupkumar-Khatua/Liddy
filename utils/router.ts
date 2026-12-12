@@ -92,9 +92,9 @@ export const WINDOW_ROUTES: Record<WindowId, WindowRouteMeta> = {
     path: '/pricing',
     label: 'Plans & Billing',
     shortLabel: 'Pricing',
-    title: 'Starter Free, 1-Day Pass & Pro Plans | Liddy',
+    title: 'Starter, Plus, Growth, Apex & Enterprise Plans | Liddy',
     description:
-      'Start free with 5 AI & Studio tries or unlock unlimited access via 1-Day Pass, Monthly or Yearly regional plans.',
+      'Start on Starter with 5 AI & Studio tries or upgrade in USD: Plus ($15/mo), Growth ($39/3mo), Apex ($119/yr flagship), or Enterprise ($999 one-time).',
   },
   settings: {
     id: 'settings',
@@ -103,7 +103,7 @@ export const WINDOW_ROUTES: Record<WindowId, WindowRouteMeta> = {
     shortLabel: 'Settings',
     title: 'Workspace Preferences & Receiving Settings | Liddy',
     description:
-      'Customize currency, display language, accessibility contrast and receiving payment details for your invoices.',
+      'Customize live IP currency conversion, display language, accessibility contrast and receiving payment details for your invoices.',
   },
   profile: {
     id: 'profile',
@@ -112,7 +112,7 @@ export const WINDOW_ROUTES: Record<WindowId, WindowRouteMeta> = {
     shortLabel: 'Account',
     title: 'Account & Plan Management | Liddy',
     description:
-      'Manage your Liddy cloud sync, connected profile, active pass status and billing history.',
+      'Manage your Liddy cloud sync, connected profile, active plan status and billing history.',
   },
   admin: {
     id: 'admin',
@@ -121,7 +121,7 @@ export const WINDOW_ROUTES: Record<WindowId, WindowRouteMeta> = {
     shortLabel: 'Admin',
     title: 'Platform Operations Console | Liddy',
     description:
-      'Monitor platform revenue, users, payment gateways, design assets, API telemetry and system incidents.',
+      'Monitor platform revenue, users, payment gateways, Google AdSense placements, API telemetry and system incidents.',
   },
 };
 
@@ -173,9 +173,7 @@ export function getWindowRouteMeta(windowId: WindowId, region: PaymentRegion = '
       ...base,
       path: localizedPath,
       description:
-        region === 'IN'
-          ? 'Manage personal expenses in INR, track your stock portfolio, create GST invoices with UPI QR links, follow live NSE/BSE news and work with your AI Finance Agent.'
-          : 'Manage personal expenses in USD, track your stock portfolio, create formatted international invoices with PayPal checkout, follow live global market news and work with your AI Finance Agent.',
+        'Manage daily expenses with live IP currency detection, track your stock portfolio, create formatted invoices, follow live market news and work with your AI Finance Agent.',
     };
   }
   if (windowId === 'expenses') {
@@ -183,9 +181,7 @@ export function getWindowRouteMeta(windowId: WindowId, region: PaymentRegion = '
       ...base,
       path: localizedPath,
       description:
-        region === 'IN'
-          ? 'Review where your money went by category, log daily UPI, card or cash spends in INR and filter your personal ledger.'
-          : 'Review where your money went by category, log daily card, PayPal or cash spends in USD and filter your personal ledger.',
+        'Review where your money went by category, log daily card, PayPal, UPI or cash spends and filter your personal ledger.',
     };
   }
   if (windowId === 'invoices') {
@@ -193,9 +189,7 @@ export function getWindowRouteMeta(windowId: WindowId, region: PaymentRegion = '
       ...base,
       path: localizedPath,
       description:
-        region === 'IN'
-          ? 'Generate crisp Swiss Paper invoices across A4, Letter and 80mm POS sizes with instant UPI QR settlement or scan handwritten bills.'
-          : 'Generate crisp Swiss Paper invoices across A4, US Letter and 80mm POS sizes with PayPal settlement or scan paper bills.',
+        'Generate crisp Swiss Paper invoices across A4, US Letter and 80mm POS sizes or scan handwritten paper bills into editable templates.',
     };
   }
   if (windowId === 'pricing') {
@@ -203,9 +197,7 @@ export function getWindowRouteMeta(windowId: WindowId, region: PaymentRegion = '
       ...base,
       path: localizedPath,
       description:
-        region === 'IN'
-          ? 'Start free with 5 AI & Studio tries or unlock unlimited access for ₹49 Day Pass, ₹149/mo or ₹999/yr via instant UPI.'
-          : 'Start free with 5 AI & Studio tries or unlock unlimited access for $2 Day Pass, $9/mo or $20/yr via PayPal.',
+        'Start on Starter with 5 AI & Studio tries or upgrade via USD PayPal checkout: Plus ($15/mo), Growth ($39/3mo), Apex ($119/yr), or Enterprise ($999).',
     };
   }
 

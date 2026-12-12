@@ -1,25 +1,47 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, useEffect } from 'react';
 import QRCode from 'qrcode';
 import { Invoice, InvoicePaperFormat, InvoiceTemplateStyle } from '../types';
 import { useFinMind } from '../context/FinMindContext';
 import { InvoiceDetailModal } from './InvoiceDetailModal';
 import { UPIPaymentModal } from './UPIPaymentModal';
+import { PayPalPaymentModal } from './PayPalPaymentModal';
 import {
   buildPrintableInvoiceHtml,
   PAPER_FORMAT_SPECS,
   printFormattedInvoiceViaIframe,
 } from '../utils/invoicePrint';
 import { triggerFileDownload } from '../services/emailReceiptService';
+import {
+  useInvoicePaymentStatus,
+  resolveCurrencyCodeForSymbol,
+} from '../hooks/useInvoicePaymentStatus';
+import { generatePayPalBrandedQr, resolvePayPalCheckoutUrl } from '../utils/paypalQr';
 
 interface InvoicesHubProps {
   onCreateNew: () => void;
   onScanPaperBill?: () => void;
+  initialSelectedInvoiceId?: string | null;
+  onConsumeSelectedInvoiceId?: () => void;
 }
 
 type StatusFilter = 'ALL' | 'UNPAID' | 'PAID';
 
-export const InvoicesHub: React.FC<InvoicesHubProps> = ({ onCreateNew, onScanPaperBill }) => {
-  const { invoices, markInvoicePaid, deleteInvoice, formatAmount, payoutConfig, paymentRegion } = useFinMind();
+export const InvoicesHub: React.FC<InvoicesHubProps> = ({
+  onCreateNew,
+  onScanPaperBill,
+  initialSelectedInvoiceId,
+  onConsumeSelectedInvoiceId,
+}) => {
+  const {
+    invoices,
+    markInvoicePaid,
+    deleteInvoice,
+    formatAmount,
+    payoutConfig,
+    paymentRegion,
+    paypalSettlementNotice,
+    clearPaypalSettlementNotice,
+  } = useFinMind();
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedInvoice, setSelectedInvoice] = useState<{
@@ -27,8 +49,30 @@ export const InvoicesHub: React.FC<InvoicesHubProps> = ({ onCreateNew, onScanPap
     previewMode: boolean;
   } | null>(null);
   const [upiTargetInvoice, setUpiTargetInvoice] = useState<Invoice | null>(null);
+  const [paypalTargetInvoice, setPaypalTargetInvoice] = useState<Invoice | null>(null);
   const defaultPaperFormat: InvoicePaperFormat = 'a4';
   const defaultTemplateStyle: InvoiceTemplateStyle = 'swiss';
+
+  useEffect(() => {
+    if (!initialSelectedInvoiceId) return;
+    const found = invoices.find((inv) => inv.id === initialSelectedInvoiceId);
+    if (found) {
+      setSelectedInvoice({ inv: found, previewMode: false });
+      onConsumeSelectedInvoiceId?.();
+    }
+  }, [initialSelectedInvoiceId, invoices, onConsumeSelectedInvoiceId]);
+
+  const activeSelectedInvoice = useMemo(() => {
+    if (!selectedInvoice) return null;
+    return invoices.find((inv) => inv.id === selectedInvoice.inv.id) || selectedInvoice.inv;
+  }, [selectedInvoice, invoices]);
+
+  const activePaypalInvoice = useMemo(() => {
+    if (!paypalTargetInvoice) return null;
+    return invoices.find((inv) => inv.id === paypalTargetInvoice.id) || paypalTargetInvoice;
+  }, [paypalTargetInvoice, invoices]);
+
+  const paymentStatusHook = useInvoicePaymentStatus(activeSelectedInvoice);
 
   const metrics = useMemo(() => {
     const unpaid = invoices.filter((inv) => inv.paymentStatus !== 'paid');
@@ -62,13 +106,32 @@ export const InvoicesHub: React.FC<InvoicesHubProps> = ({ onCreateNew, onScanPap
 
   const handleQuickPdfExport = async (inv: Invoice) => {
     let qr = '';
+    let ppCheckoutUrl = '';
+    const invCurrencyUpper = String(inv.currency || '').trim().toUpperCase();
+    const isIntlInv =
+      paymentRegion === 'INTL' ||
+      inv.paymentRegion === 'INTL' ||
+      (Boolean(invCurrencyUpper) && invCurrencyUpper !== '₹' && invCurrencyUpper !== 'INR');
+
     try {
-      if (paymentRegion === 'IN') {
+      if (!isIntlInv) {
         const activeUpi = inv.upiId?.trim() || payoutConfig.upiId?.trim() || '';
         if (activeUpi) {
           const activePayee = inv.payeeName?.trim() || inv.senderName?.trim() || payoutConfig.payeeName || 'Billing Desk';
           const uri = `upi://pay?pa=${encodeURIComponent(activeUpi)}&pn=${encodeURIComponent(activePayee)}&am=${(Number(inv.grandTotal) || 0).toFixed(2)}&tn=${encodeURIComponent(inv.invoiceNumber)}&cu=INR`;
           qr = await QRCode.toDataURL(uri, { width: 160, margin: 1 });
+        }
+      } else {
+        ppCheckoutUrl = resolvePayPalCheckoutUrl({
+          orderId: inv.paypalOrderId,
+          paypalEnvironment: payoutConfig.paypalEnvironment,
+          paypalId: inv.paypalId?.trim() || payoutConfig.paypalMerchantEmail?.trim() || '',
+          amount: Number(inv.grandTotal) || 0,
+          currencyCode: resolveCurrencyCodeForSymbol(inv.currency, paymentRegion),
+          invoiceNumber: inv.invoiceNumber,
+        });
+        if (ppCheckoutUrl) {
+          qr = await generatePayPalBrandedQr(ppCheckoutUrl, 180);
         }
       }
     } catch {}
@@ -78,7 +141,8 @@ export const InvoicesHub: React.FC<InvoicesHubProps> = ({ onCreateNew, onScanPap
       qr,
       inv.templateStyle || defaultTemplateStyle,
       inv.paperFormat || defaultPaperFormat,
-      paymentRegion
+      isIntlInv ? 'INTL' : 'IN',
+      ppCheckoutUrl
     );
     printFormattedInvoiceViaIframe(html);
   };
@@ -108,8 +172,24 @@ export const InvoicesHub: React.FC<InvoicesHubProps> = ({ onCreateNew, onScanPap
 
   return (
     <div className="space-y-6 animate-enter">
+      {paypalSettlementNotice && (
+        <div
+          className="no-print flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-semibold"
+          data-non-essential="true"
+        >
+          <span>✓ {paypalSettlementNotice}</span>
+          <button
+            type="button"
+            onClick={clearPaypalSettlementNotice}
+            className="text-xs font-bold hover:underline cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* KPI Summary Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="no-print grid grid-cols-1 sm:grid-cols-3 gap-4" data-non-essential="true">
         <div className="bg-white dark:bg-neutral-900/80 border border-neutral-200/80 dark:border-neutral-800 rounded-2xl p-5">
           <p className="text-xs font-mono uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
             Pending Bills
@@ -163,7 +243,10 @@ export const InvoicesHub: React.FC<InvoicesHubProps> = ({ onCreateNew, onScanPap
       </div>
 
       {/* Filter & Register Container */}
-      <div className="bg-white dark:bg-neutral-900/80 border border-neutral-200/80 dark:border-neutral-800 rounded-[28px] overflow-hidden">
+      <div
+        className="no-print bg-white dark:bg-neutral-900/80 border border-neutral-200/80 dark:border-neutral-800 rounded-[28px] overflow-hidden"
+        data-non-essential="true"
+      >
         <div className="p-5 border-b border-neutral-100 dark:border-neutral-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex items-center gap-1 p-1 rounded-xl bg-neutral-100 dark:bg-neutral-800 self-start">
             {([
@@ -277,8 +360,13 @@ export const InvoicesHub: React.FC<InvoicesHubProps> = ({ onCreateNew, onScanPap
                           >
                             Download PDF
                           </button>
-                          {!paid && (
-                            paymentRegion === 'IN' ? (
+                          {!paid && (() => {
+                            const curUpper = String(inv.currency || '').trim().toUpperCase();
+                            const isIntlInv =
+                              paymentRegion === 'INTL' ||
+                              inv.paymentRegion === 'INTL' ||
+                              (Boolean(curUpper) && curUpper !== '₹' && curUpper !== 'INR');
+                            return !isIntlInv ? (
                               <button
                                 type="button"
                                 onClick={() => setUpiTargetInvoice(inv)}
@@ -289,13 +377,13 @@ export const InvoicesHub: React.FC<InvoicesHubProps> = ({ onCreateNew, onScanPap
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => setSelectedInvoice({ inv, previewMode: false })}
-                                className="px-2.5 py-1.5 rounded-lg bg-[#003087] hover:bg-[#002569] text-white text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+                                onClick={() => setPaypalTargetInvoice(inv)}
+                                className="px-3 py-1.5 rounded-lg bg-[#003087] hover:bg-[#002569] text-white text-xs font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors"
                               >
-                                PayPal
+                                Pay using PayPal
                               </button>
-                            )
-                          )}
+                            );
+                          })()}
                           <button
                             type="button"
                             onClick={() => deleteInvoice(inv.id)}
@@ -338,12 +426,13 @@ export const InvoicesHub: React.FC<InvoicesHubProps> = ({ onCreateNew, onScanPap
       </div>
 
       <InvoiceDetailModal
-        invoice={selectedInvoice?.inv || null}
+        invoice={activeSelectedInvoice}
         initialPreviewMode={Boolean(selectedInvoice?.previewMode)}
+        paymentStatus={paymentStatusHook}
         onClose={() => setSelectedInvoice(null)}
       />
 
-      {paymentRegion === 'IN' && upiTargetInvoice && (
+      {upiTargetInvoice && (
         <UPIPaymentModal
           isOpen={Boolean(upiTargetInvoice)}
           onClose={() => setUpiTargetInvoice(null)}
@@ -355,6 +444,17 @@ export const InvoicesHub: React.FC<InvoicesHubProps> = ({ onCreateNew, onScanPap
           onPaymentSuccess={(method, upiRef) => {
             markInvoicePaid(upiTargetInvoice.id, method, upiRef);
             setUpiTargetInvoice(null);
+          }}
+        />
+      )}
+
+      {activePaypalInvoice && (
+        <PayPalPaymentModal
+          isOpen={Boolean(activePaypalInvoice)}
+          onClose={() => setPaypalTargetInvoice(null)}
+          invoice={activePaypalInvoice}
+          onPaymentSuccess={(method, refCode, ppOrderId) => {
+            markInvoicePaid(activePaypalInvoice.id, method, refCode, ppOrderId);
           }}
         />
       )}

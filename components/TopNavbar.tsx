@@ -20,8 +20,8 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({ onNavigateWindow }) => {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const { themeMode, setThemeMode, currentUser, openAuthModal } = useFinMind();
 
-  const toggleTheme = () => {
-    setThemeMode(themeMode === 'dark' ? 'light' : 'dark');
+  const toggleTheme = (e: React.MouseEvent<HTMLButtonElement>) => {
+    setThemeMode(themeMode === 'dark' ? 'light' : 'dark', e);
   };
 
   const handleNavigate = (id: WindowId) => {

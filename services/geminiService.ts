@@ -50,8 +50,10 @@ export interface ActiveMcpConnectorPayload {
   name: string;
   slug: string;
   category: string;
-  transport: 'builtin' | 'http' | 'sse';
+  transport: 'builtin' | 'oauth' | 'http' | 'sse';
   endpointUrl?: string;
+  accountEmail?: string;
+  workspaceSnippets?: string;
   toolsList?: string[];
 }
 
@@ -67,7 +69,7 @@ export interface McpInspectResult {
 const FRIENDLY_AGENT_ERROR =
   "Sorry, I wasn't able to proceed with that request right now. Please try again in a moment.";
 
-// --- 1. Chat Assistant (Text, Web Grounding & Multimodal) ---
+// --- 1. Chat Assistant (Text, Web Grounding & Multimodal with Low-Latency SSE Streaming) ---
 export const queryFinanceAgent = async (
   prompt: string,
   mode: AgentMode = 'chat',
@@ -75,12 +77,19 @@ export const queryFinanceAgent = async (
   history: Array<{ role: 'user' | 'model'; text: string }> = [],
   financialContext?: FinancialContextSnapshot,
   activeSkills?: ActiveAgentSkillPayload[],
-  activeConnectors?: ActiveMcpConnectorPayload[]
+  activeConnectors?: ActiveMcpConnectorPayload[],
+  explicitSkills?: string[],
+  explicitConnectors?: string[],
+  onStreamDelta?: (accumulatedText: string) => void
 ): Promise<AgentQueryResult> => {
   try {
+    const wantsStream = Boolean(onStreamDelta);
     const res = await fetch('/api/gemini/agent', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(wantsStream ? { Accept: 'text/event-stream' } : {}),
+      },
       body: JSON.stringify({
         prompt,
         mode,
@@ -89,8 +98,67 @@ export const queryFinanceAgent = async (
         financialContext,
         activeSkills,
         activeConnectors,
+        explicitSkills,
+        explicitConnectors,
+        ...(wantsStream ? { stream: true } : {}),
       }),
     });
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (wantsStream && res.ok && contentType.includes('text/event-stream') && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let accumulated = '';
+      let donePayload: any = null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split('\n\n');
+        buffer = events.pop() || '';
+        for (const ev of events) {
+          const lines = ev.split('\n');
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue;
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr) continue;
+            try {
+              const evt = JSON.parse(jsonStr);
+              if (evt?.type === 'delta' && typeof evt.text === 'string') {
+                accumulated += evt.text;
+                onStreamDelta?.(accumulated);
+              } else if (evt?.type === 'done') {
+                donePayload = evt;
+              } else if (evt?.type === 'error') {
+                throw new Error(evt.error || FRIENDLY_AGENT_ERROR);
+              }
+            } catch (parseErr: any) {
+              if (parseErr?.message && parseErr.message !== 'Unexpected end of JSON input') {
+                if (!String(parseErr.message).includes('JSON')) {
+                  throw parseErr;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const finalData = donePayload || (accumulated ? { text: accumulated } : null);
+      if (!finalData || !finalData.text) {
+        throw new Error(FRIENDLY_AGENT_ERROR);
+      }
+      return {
+        text: finalData.text,
+        groundingUrls: finalData.groundingUrls || [],
+        activatedTools: Array.isArray(finalData.activatedTools) ? finalData.activatedTools : [],
+        ledgerOperations: finalData.ledgerOperations || {},
+        charts: Array.isArray(finalData.charts) ? finalData.charts : [],
+        csvExport: finalData.csvExport || null,
+        pdfReport: finalData.pdfReport || null,
+      };
+    }
 
     const data = await res.json().catch(() => null);
     if (!res.ok) {
@@ -134,8 +202,8 @@ export const searchSkillsRegistry = async (
 
 export const inspectMcpConnector = async (payload: {
   endpointUrl: string;
-  transport: 'builtin' | 'http' | 'sse';
-  authType?: 'none' | 'bearer' | 'api_key';
+  transport: 'builtin' | 'oauth' | 'http' | 'sse';
+  authType?: 'none' | 'bearer' | 'api_key' | 'oauth';
   authToken?: string;
 }): Promise<McpInspectResult> => {
   try {
@@ -324,6 +392,41 @@ export const fetchDetectedRegion = async (
       region: data?.region === 'IN' ? 'IN' : 'INTL',
       countryCode: String(data?.countryCode || 'INTL'),
       source: String(data?.source || 'server'),
+    };
+  } catch {
+    return null;
+  }
+};
+
+export const fetchGeoCurrencyState = async (
+  tzHint?: string
+): Promise<{
+  countryCode: string;
+  countryName: string;
+  currencyCode: string;
+  currencySymbol: string;
+  usdToLocalRate: number;
+  rateSource: string;
+  updatedAt: string;
+  source: string;
+  region: PaymentRegion;
+} | null> => {
+  try {
+    const query = tzHint ? `?tz=${encodeURIComponent(tzHint)}` : '';
+    const res = await fetch(`/api/geo/currency${query}`);
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data?.currencyCode || !data?.currencySymbol) return null;
+    return {
+      countryCode: String(data.countryCode || 'US'),
+      countryName: String(data.countryName || 'United States'),
+      currencyCode: String(data.currencyCode || 'USD'),
+      currencySymbol: String(data.currencySymbol || '$'),
+      usdToLocalRate: Number(data.usdToLocalRate) || 1,
+      rateSource: String(data.rateSource || 'open.er-api.com'),
+      updatedAt: String(data.updatedAt || new Date().toISOString()),
+      source: String(data.source || 'server'),
+      region: data.region === 'IN' ? 'IN' : 'INTL',
     };
   } catch {
     return null;

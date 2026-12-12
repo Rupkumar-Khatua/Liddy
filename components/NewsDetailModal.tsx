@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { MarketNewsItem } from '../types';
 import { useFinMind } from '../context/FinMindContext';
 import { useTranslationSync } from '../services/localization';
+import { acquireBodyScrollLock } from '../utils/scrollLock';
 
 interface NewsDetailModalProps {
   news: MarketNewsItem | null;
@@ -18,11 +19,7 @@ export const NewsDetailModal: React.FC<NewsDetailModalProps> = ({ news, onClose 
   // Lock body scroll when modal is active
   useEffect(() => {
     if (news) {
-      const originalOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = originalOverflow;
-      };
+      return acquireBodyScrollLock();
     }
   }, [news]);
 

@@ -1,9 +1,11 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import QRCode from 'qrcode';
 import { Invoice, InvoicePaperFormat, InvoiceTemplateStyle } from '../types';
 import { useFinMind } from '../context/FinMindContext';
 import { UPIPaymentModal } from './UPIPaymentModal';
+import { PayPalPaymentModal } from './PayPalPaymentModal';
+import { generatePayPalBrandedQr, resolvePayPalCheckoutUrl } from '../utils/paypalQr';
 import {
   buildPrintableInvoiceHtml,
   PAPER_FORMAT_SPECS,
@@ -21,22 +23,35 @@ import {
   generateEmailReceiptPayload,
   triggerFileDownload,
 } from '../services/emailReceiptService';
+import { acquireBodyScrollLock } from '../utils/scrollLock';
+import {
+  useInvoicePaymentStatus,
+  InvoicePaymentStatusHook,
+} from '../hooks/useInvoicePaymentStatus';
 
 interface InvoiceDetailModalProps {
   invoice: Invoice | null;
   onClose: () => void;
   initialPreviewMode?: boolean;
+  paymentStatus?: InvoicePaymentStatusHook;
 }
 
 export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
   invoice,
   onClose,
   initialPreviewMode = false,
+  paymentStatus: externalPaymentStatus,
 }) => {
   const { markInvoicePaid, deleteInvoice, updateInvoice, payoutConfig, paymentRegion } = useFinMind();
+  const internalPaymentStatus = useInvoicePaymentStatus(invoice, {
+    autoFetchOrder: !externalPaymentStatus,
+  });
+  const paymentStatusHook = externalPaymentStatus || internalPaymentStatus;
+
   const [qrUrl, setQrUrl] = useState<string>('');
   const [copiedUri, setCopiedUri] = useState(false);
   const [isUpiOpen, setIsUpiOpen] = useState(false);
+  const [isPaypalModalOpen, setIsPaypalModalOpen] = useState(false);
   const [showManualSettle, setShowManualSettle] = useState(false);
   const [manualMethod, setManualMethod] = useState<'UPI' | 'PAYPAL' | 'CARD' | 'CASH'>('UPI');
   const [manualRef, setManualRef] = useState('');
@@ -54,13 +69,58 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
   const [emailStatus, setEmailStatus] = useState<string | null>(null);
   const [emailError, setEmailError] = useState<string | null>(null);
 
-  const effectiveRegion = paymentRegion;
+  const invCurrencyUpper = String(invoice?.currency || '').trim().toUpperCase();
+  const effectiveRegion = useMemo(() => {
+    if (!invoice) return paymentRegion;
+    if (invoice.paymentRegion === 'INTL') return 'INTL';
+    if (invCurrencyUpper && invCurrencyUpper !== '₹' && invCurrencyUpper !== 'INR') return 'INTL';
+    if (invoice.paymentRegion === 'IN') return 'IN';
+    return paymentRegion;
+  }, [invoice, invCurrencyUpper, paymentRegion]);
+
+  const cur = invoice ? invoice.currency || (effectiveRegion === 'IN' ? '₹' : '$') : '$';
+  const resolvedUpiId = invoice ? invoice.upiId?.trim() || payoutConfig.upiId?.trim() || '' : '';
+  const resolvedPaypalId = invoice
+    ? invoice.paypalId?.trim() || payoutConfig.paypalMerchantEmail?.trim() || ''
+    : '';
+  const resolvedPayee = invoice
+    ? invoice.payeeName?.trim() || invoice.senderName?.trim() || payoutConfig.payeeName || 'Billing Desk'
+    : 'Billing Desk';
+  const paypalCurrency = paymentStatusHook.paypalCurrency;
+
+  const paypalCheckoutUrl = useMemo(() => {
+    if (!invoice) return '';
+    return resolvePayPalCheckoutUrl({
+      approveUrl: paymentStatusHook.approveUrl,
+      orderId: paymentStatusHook.orderId,
+      paypalEnvironment: payoutConfig.paypalEnvironment,
+      paypalId: resolvedPaypalId,
+      amount: Number(invoice.grandTotal) || 0,
+      currencyCode: paypalCurrency,
+      invoiceNumber: invoice.invoiceNumber,
+    });
+  }, [
+    invoice,
+    paymentStatusHook.approveUrl,
+    paymentStatusHook.orderId,
+    payoutConfig.paypalEnvironment,
+    resolvedPaypalId,
+    paypalCurrency,
+  ]);
+
+  const lastResetInvoiceIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!invoice) return;
+    if (!invoice) {
+      lastResetInvoiceIdRef.current = null;
+      return;
+    }
+    if (lastResetInvoiceIdRef.current === invoice.id) return;
+    lastResetInvoiceIdRef.current = invoice.id;
+
     setShowManualSettle(false);
     setManualRef('');
-    setManualMethod(paymentRegion === 'IN' ? 'UPI' : 'PAYPAL');
+    setManualMethod(effectiveRegion === 'IN' ? 'UPI' : 'PAYPAL');
     setCopiedUri(false);
     setIsPreviewMode(initialPreviewMode);
     setPreviewTemplate(invoice.templateStyle || 'classic');
@@ -68,12 +128,32 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
     setRecipientEmail(invoice.clientEmail || '');
     setEmailStatus(null);
     setEmailError(null);
+    setIsPaypalModalOpen(false);
     setGmailConnected(hasGmailAccessToken());
     setGmailSender(getGmailTokenEmail() || '');
+  }, [invoice, initialPreviewMode, effectiveRegion]);
 
-    if (paymentRegion !== 'IN') {
+  useEffect(() => {
+    let active = true;
+    if (!invoice) {
       setQrUrl('');
       return;
+    }
+    if (effectiveRegion !== 'IN') {
+      if (!paypalCheckoutUrl) {
+        setQrUrl('');
+        return;
+      }
+      generatePayPalBrandedQr(paypalCheckoutUrl, 220)
+        .then((url) => {
+          if (active) setQrUrl(url);
+        })
+        .catch(() => {
+          if (active) setQrUrl('');
+        });
+      return () => {
+        active = false;
+      };
     }
 
     const activeUpi = invoice.upiId?.trim() || payoutConfig.upiId?.trim() || '';
@@ -85,42 +165,59 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
     const uri = `upi://pay?pa=${encodeURIComponent(activeUpi)}&pn=${encodeURIComponent(activePayee)}&am=${(Number(invoice.grandTotal) || 0).toFixed(2)}&tn=${encodeURIComponent(invoice.invoiceNumber)}&cu=INR`;
 
     QRCode.toDataURL(uri, { width: 180, margin: 1 })
-      .then((url) => setQrUrl(url))
-      .catch(() => setQrUrl(''));
-  }, [invoice, initialPreviewMode, payoutConfig.upiId, payoutConfig.payeeName, paymentRegion]);
+      .then((url) => {
+        if (active) setQrUrl(url);
+      })
+      .catch(() => {
+        if (active) setQrUrl('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    invoice?.id,
+    invoice?.grandTotal,
+    invoice?.invoiceNumber,
+    invoice?.upiId,
+    invoice?.payeeName,
+    invoice?.senderName,
+    effectiveRegion,
+    paypalCheckoutUrl,
+    payoutConfig.upiId,
+    payoutConfig.payeeName,
+  ]);
 
   useEffect(() => {
     if (!invoice) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prevOverflow;
-    };
+    return acquireBodyScrollLock();
   }, [invoice]);
 
   const printableHtml = useMemo(() => {
     if (!invoice) return '';
-    return buildPrintableInvoiceHtml(invoice, qrUrl, previewTemplate, previewPaper, paymentRegion);
-  }, [invoice, qrUrl, previewTemplate, previewPaper, paymentRegion]);
+    return buildPrintableInvoiceHtml(
+      {
+        ...invoice,
+        paypalId: resolvedPaypalId || invoice.paypalId,
+        payeeName: resolvedPayee || invoice.payeeName,
+      },
+      qrUrl,
+      previewTemplate,
+      previewPaper,
+      effectiveRegion,
+      paypalCheckoutUrl
+    );
+  }, [invoice, resolvedPaypalId, resolvedPayee, qrUrl, previewTemplate, previewPaper, effectiveRegion, paypalCheckoutUrl]);
 
   if (!invoice) return null;
 
-  const isPaid = invoice.paymentStatus === 'paid';
+  const isPaid = paymentStatusHook.isPaid;
   const isOverdue =
     !isPaid &&
     Boolean(invoice.dueDate) &&
     new Date(invoice.dueDate!).getTime() < new Date(new Date().toISOString().split('T')[0]).getTime();
 
-  const cur = invoice.currency || (effectiveRegion === 'IN' ? '₹' : '$');
-  const resolvedUpiId = invoice.upiId?.trim() || payoutConfig.upiId?.trim() || '';
-  const resolvedPaypalId = invoice.paypalId?.trim() || payoutConfig.paypalMerchantEmail?.trim() || '';
-  const resolvedPayee = invoice.payeeName?.trim() || invoice.senderName?.trim() || payoutConfig.payeeName || 'Billing Desk';
   const upiLink = resolvedUpiId
     ? `upi://pay?pa=${encodeURIComponent(resolvedUpiId)}&pn=${encodeURIComponent(resolvedPayee)}&am=${(Number(invoice.grandTotal) || 0).toFixed(2)}&tn=${encodeURIComponent(invoice.invoiceNumber)}&cu=INR`
-    : '';
-  const paypalCurrency = cur === '€' ? 'EUR' : cur === '£' ? 'GBP' : 'USD';
-  const paypalCheckoutUrl = resolvedPaypalId
-    ? `https://www.paypal.com/cgi-bin/webscr?cmd=_xclick&business=${encodeURIComponent(resolvedPaypalId)}&amount=${(Number(invoice.grandTotal) || 0).toFixed(2)}&currency_code=${paypalCurrency}&item_name=${encodeURIComponent(`Invoice ${invoice.invoiceNumber}`)}`
     : '';
 
   const handleCopyPaymentLink = (urlToCopy: string) => {
@@ -266,7 +363,7 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="bg-white dark:bg-[#121216] border border-neutral-200 dark:border-neutral-800 rounded-[28px] max-w-4xl w-full p-6 sm:p-8 shadow-2xl text-neutral-900 dark:text-neutral-100 my-auto space-y-6 animate-enter"
+        className="Minimalist bg-white dark:bg-[#121216] border border-neutral-200 dark:border-neutral-800 rounded-[28px] max-w-4xl w-full p-6 sm:p-8 shadow-2xl text-neutral-900 dark:text-neutral-100 my-auto space-y-6 animate-enter"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Header */}
@@ -295,7 +392,7 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="no-print flex flex-wrap items-center gap-2" data-non-essential="true">
             <button
               type="button"
               onClick={() => setIsPreviewMode((p) => !p)}
@@ -333,7 +430,10 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
         </div>
 
         {/* Design Template & Print Paper Format Strip */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/70 border border-neutral-200/70 dark:border-neutral-800">
+        <div
+          className="no-print grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/70 border border-neutral-200/70 dark:border-neutral-800"
+          data-non-essential="true"
+        >
           <div>
             <p className="text-[10px] font-mono uppercase tracking-wider text-neutral-500 mb-1.5">
               Invoice Design Theme
@@ -508,17 +608,25 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
                 </div>
               ) : (
                 <div className="p-4 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-900/60 flex items-center gap-4">
-                  <div className="w-12 h-12 rounded-xl bg-[#003087]/10 text-[#003087] dark:text-sky-400 font-extrabold text-sm flex items-center justify-center shrink-0">
-                    PP
+                  <div className="p-2 bg-white rounded-xl border border-neutral-200 shrink-0">
+                    {qrUrl ? (
+                      <img src={qrUrl} alt={`PayPal QR for ${invoice.invoiceNumber}`} className="w-24 h-24 object-contain" />
+                    ) : (
+                      <div className="w-24 h-24 flex items-center justify-center text-[10px] text-neutral-400 font-mono">QR</div>
+                    )}
                   </div>
                   <div className="space-y-1.5 text-xs min-w-0 flex-1">
-                    <p className="font-bold text-neutral-900 dark:text-white">PayPal Receiver Details</p>
+                    <p className="font-bold text-neutral-900 dark:text-white">PayPal Card &amp; QR Details</p>
                     <p className="font-mono text-[11px] text-neutral-600 dark:text-neutral-300 truncate">
-                      PayPal ID: {resolvedPaypalId || 'Not configured on invoice'}
+                      PayPal ID: {resolvedPaypalId || 'Configured via Admin'}
                     </p>
                     <p className="text-[11px] text-neutral-500 truncate">Payee: {resolvedPayee}</p>
-                    {paypalCheckoutUrl && (
-                      <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                    {paymentStatusHook.isPaid ? (
+                      <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 pt-0.5">
+                        ✓ Paid via PayPal{paymentStatusHook.captureRef ? ` (Ref: ${paymentStatusHook.captureRef})` : ''}
+                      </p>
+                    ) : paypalCheckoutUrl ? (
+                      <div className="no-print flex flex-wrap items-center gap-3 pt-0.5" data-non-essential="true">
                         <a
                           href={paypalCheckoutUrl}
                           target="_blank"
@@ -532,10 +640,10 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
                           onClick={() => handleCopyPaymentLink(paypalCheckoutUrl)}
                           className="text-xs font-semibold text-neutral-500 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
                         >
-                          {copiedUri ? '✓ Link Copied' : 'Copy Link'}
+                          {copiedUri ? '✓ Link Copied' : 'Copy Payment Link'}
                         </button>
                       </div>
-                    )}
+                    ) : null}
                   </div>
                 </div>
               )}
@@ -580,7 +688,10 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
         )}
 
         {/* Email Invoice Delivery Box (Gmail API + .EML) */}
-        <div className="p-4 rounded-2xl border border-neutral-200/80 dark:border-neutral-800 bg-neutral-50/60 dark:bg-neutral-900/50 space-y-3">
+        <div
+          className="no-print p-4 rounded-2xl border border-neutral-200/80 dark:border-neutral-800 bg-neutral-50/60 dark:bg-neutral-900/50 space-y-3"
+          data-non-essential="true"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-bold">Dispatch Invoice by Email</span>
             {gmailConnected && gmailSender && (
@@ -625,7 +736,8 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
         {!isPaid && showManualSettle && (
           <form
             onSubmit={handleConfirmManualSettle}
-            className="p-4 rounded-2xl border border-emerald-500/30 bg-emerald-500/5 space-y-3"
+            className="no-print p-4 rounded-2xl border border-emerald-500/30 bg-emerald-500/5 space-y-3"
+            data-non-essential="true"
           >
             <div className="flex items-center justify-between">
               <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300">
@@ -677,7 +789,10 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
         )}
 
         {/* Action Footer */}
-        <div className="pt-4 border-t border-neutral-200/80 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-3">
+        <div
+          className="no-print pt-4 border-t border-neutral-200/80 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-3"
+          data-non-essential="true"
+        >
           <button
             type="button"
             onClick={handleDelete}
@@ -706,13 +821,10 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
               ) : (
                 <button
                   type="button"
-                  onClick={() => {
-                    setManualMethod('PAYPAL');
-                    setShowManualSettle(true);
-                  }}
+                  onClick={() => setIsPaypalModalOpen(true)}
                   className="px-5 py-2.5 rounded-xl bg-[#003087] hover:bg-[#002569] text-white text-xs font-bold cursor-pointer whitespace-nowrap shadow-xs"
                 >
-                  Pay with PayPal &rarr;
+                  Pay using PayPal &rarr;
                 </button>
               )}
             </div>
@@ -736,6 +848,20 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
           onPaymentSuccess={(method, upiRef) => {
             markInvoicePaid(invoice.id, method, upiRef);
             setIsUpiOpen(false);
+            onClose();
+          }}
+        />
+      )}
+
+      {isPaypalModalOpen && (
+        <PayPalPaymentModal
+          isOpen={isPaypalModalOpen}
+          onClose={() => setIsPaypalModalOpen(false)}
+          invoice={invoice}
+          externalPaymentStatus={paymentStatusHook}
+          onPaymentSuccess={(method, refCode, ppOrderId) => {
+            markInvoicePaid(invoice.id, method, refCode, ppOrderId);
+            setIsPaypalModalOpen(false);
             onClose();
           }}
         />

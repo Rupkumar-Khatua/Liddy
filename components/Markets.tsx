@@ -224,6 +224,47 @@ const Markets: React.FC = () => {
     }
   };
 
+  const openStockBySymbolRef = useRef<(sym: string) => void>(() => {});
+  openStockBySymbolRef.current = (rawSymbol: string) => {
+    const query = String(rawSymbol || '').trim();
+    if (!query) return;
+    const upper = query.toUpperCase();
+    const lower = query.toLowerCase();
+    const list = data.listedCompanies || [];
+    const directMatch =
+      list.find((c) => c.ticker.toUpperCase() === upper) ||
+      list.find((c) => c.name.toLowerCase().includes(lower) || c.ticker.toLowerCase().includes(lower));
+    if (directMatch) {
+      setExchangeFilter('ALL');
+      setFallbackCompany(directMatch);
+      setSelectedTicker(directMatch.ticker);
+      return;
+    }
+    void handleDeepTickerLookup(query);
+  };
+
+  useEffect(() => {
+    const consumeStockOpen = (detail: any) => {
+      const sym = String(detail?.symbol || detail || '').trim();
+      if (!sym) return;
+      if ((window as any).__liddyPendingStockSymbol) {
+        delete (window as any).__liddyPendingStockSymbol;
+      }
+      openStockBySymbolRef.current(sym);
+    };
+
+    const pendingSym = (window as any).__liddyPendingStockSymbol;
+    if (pendingSym) {
+      consumeStockOpen({ symbol: pendingSym });
+    }
+
+    const onOpenStockView = (ev: Event) => {
+      consumeStockOpen((ev as CustomEvent)?.detail);
+    };
+    window.addEventListener('liddy:open-stock-view', onOpenStockView);
+    return () => window.removeEventListener('liddy:open-stock-view', onOpenStockView);
+  }, []);
+
   const handleNewsSearch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!newsSearchQuery.trim()) {

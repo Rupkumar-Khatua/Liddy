@@ -1,4 +1,4 @@
-import { AiSkillRecord, McpConnectorRecord, SkillsShCatalogItem } from '../types';
+import type { AiSkillRecord, McpConnectorRecord, SkillsShCatalogItem } from '../types.ts';
 
 export const CURATED_FINANCE_SKILLS: SkillsShCatalogItem[] = [
   {
@@ -222,145 +222,54 @@ export interface ConnectorCatalogTemplate {
   connectorId: string;
   name: string;
   slug: string;
-  providerType: 'builtin' | 'catalog';
+  providerType: 'oauth';
   category: string;
   description: string;
   endpointUrl: string;
-  transport: 'builtin' | 'http' | 'sse';
-  authType: 'none' | 'bearer' | 'api_key';
+  transport: 'oauth';
+  authType: 'oauth';
   toolsList: string[];
   defaultEnabled: boolean;
 }
 
 export const MCP_CONNECTOR_TEMPLATES: ConnectorCatalogTemplate[] = [
   {
-    connectorId: 'mcp_cat_google_drive',
+    connectorId: 'mcp_oauth_google_drive',
     name: 'Google Drive',
     slug: 'google-drive-mcp',
-    providerType: 'catalog',
-    category: 'Workspace',
-    description: 'Search vendor contracts, tax filings, bank PDFs, and quarterly statements stored in Google Drive.',
-    endpointUrl: 'https://mcp.google.com/drive',
-    transport: 'http',
-    authType: 'bearer',
-    toolsList: ['search_drive_files', 'read_pdf_document', 'list_folder_receipts'],
+    providerType: 'oauth',
+    category: 'Google Workspace',
+    description: 'Search vendor contracts, tax filings, bank PDFs, and quarterly statements stored in your Google Drive.',
+    endpointUrl: '',
+    transport: 'oauth',
+    authType: 'oauth',
+    toolsList: ['search_drive_files', 'list_recent_documents', 'read_statement_metadata'],
     defaultEnabled: false,
   },
   {
-    connectorId: 'mcp_cat_gmail',
+    connectorId: 'mcp_oauth_gmail',
     name: 'Gmail',
     slug: 'gmail-mcp',
-    providerType: 'catalog',
-    category: 'Workspace',
-    description: 'Fetch billing threads, remittance advices, and client invoice confirmations directly from Gmail.',
-    endpointUrl: 'https://mcp.google.com/gmail',
-    transport: 'http',
-    authType: 'bearer',
-    toolsList: ['search_billing_threads', 'read_invoice_attachment', 'draft_payment_followup'],
+    providerType: 'oauth',
+    category: 'Google Workspace',
+    description: 'Inspect recent billing threads, payment confirmations, and vendor invoices from your Gmail inbox.',
+    endpointUrl: '',
+    transport: 'oauth',
+    authType: 'oauth',
+    toolsList: ['search_billing_threads', 'read_invoice_subjects', 'verify_payment_receipts'],
     defaultEnabled: false,
   },
   {
-    connectorId: 'mcp_cat_google_sheets',
+    connectorId: 'mcp_oauth_google_sheets',
     name: 'Google Sheets',
     slug: 'google-sheets-mcp',
-    providerType: 'catalog',
-    category: 'Workspace',
-    description: 'Read financial models, budget trackers, and board KPI workbooks synced across Google Sheets.',
-    endpointUrl: 'https://mcp.google.com/sheets',
-    transport: 'http',
-    authType: 'bearer',
-    toolsList: ['read_sheet_range', 'append_ledger_rows', 'list_spreadsheet_tabs'],
-    defaultEnabled: false,
-  },
-  {
-    connectorId: 'mcp_cat_notion',
-    name: 'Notion',
-    slug: 'notion-mcp',
-    providerType: 'catalog',
-    category: 'Workspace',
-    description: 'Log CFO memos, monthly close checklists, and board briefing notes to your Notion workspace.',
-    endpointUrl: 'https://mcp.notion.com/mcp',
-    transport: 'http',
-    authType: 'bearer',
-    toolsList: ['search_finance_pages', 'append_cfo_memo', 'query_close_database'],
-    defaultEnabled: false,
-  },
-  {
-    connectorId: 'mcp_cat_slack',
-    name: 'Slack',
-    slug: 'slack-mcp',
-    providerType: 'catalog',
-    category: 'Workspace',
-    description: 'Monitor finance approval channels and summarize vendor spend requests from Slack.',
-    endpointUrl: 'https://mcp.slack.com/mcp',
-    transport: 'http',
-    authType: 'bearer',
-    toolsList: ['read_finance_channel', 'post_spend_summary', 'list_approval_requests'],
-    defaultEnabled: false,
-  },
-  {
-    connectorId: 'mcp_cat_github',
-    name: 'GitHub',
-    slug: 'github-mcp',
-    providerType: 'catalog',
-    category: 'Workspace',
-    description: 'Inspect engineering cloud infrastructure usage, release milestones, and FinOps issue trackers.',
-    endpointUrl: 'https://api.githubcopilot.com/mcp/',
-    transport: 'http',
-    authType: 'bearer',
-    toolsList: ['list_billing_issues', 'read_finops_reports', 'search_repositories'],
-    defaultEnabled: false,
-  },
-  {
-    connectorId: 'mcp_cat_plaid',
-    name: 'Plaid Open Banking',
-    slug: 'plaid-mcp',
-    providerType: 'catalog',
-    category: 'Banking',
-    description: 'Aggregate checking balances, corporate card liabilities, and bank feeds through Plaid MCP.',
-    endpointUrl: 'https://mcp.plaid.com/mcp',
-    transport: 'sse',
-    authType: 'api_key',
-    toolsList: ['get_account_balances', 'sync_bank_transactions', 'fetch_liabilities'],
-    defaultEnabled: false,
-  },
-  {
-    connectorId: 'mcp_cat_stripe',
-    name: 'Stripe Treasury',
-    slug: 'stripe-mcp',
-    providerType: 'catalog',
-    category: 'Banking',
-    description: 'Inspect MRR, payout settlements, refund velocity, and subscription churn metrics from Stripe.',
-    endpointUrl: 'https://mcp.stripe.com',
-    transport: 'http',
-    authType: 'bearer',
-    toolsList: ['list_charges', 'get_balance_transactions', 'list_subscriptions'],
-    defaultEnabled: false,
-  },
-  {
-    connectorId: 'mcp_cat_quickbooks',
-    name: 'QuickBooks Online',
-    slug: 'quickbooks-mcp',
-    providerType: 'catalog',
-    category: 'Accounting',
-    description: 'Query P&L statements, balance sheets, chart of accounts, and open vendor bills in QuickBooks.',
-    endpointUrl: 'https://mcp.quickbooks.com/mcp',
-    transport: 'http',
-    authType: 'bearer',
-    toolsList: ['query_profit_and_loss', 'list_vendor_bills', 'get_chart_of_accounts'],
-    defaultEnabled: false,
-  },
-  {
-    connectorId: 'mcp_cat_xero',
-    name: 'Xero Accounting',
-    slug: 'xero-mcp',
-    providerType: 'catalog',
-    category: 'Accounting',
-    description: 'Connect Xero ledgers, bank reconciliations, and tax returns through standard JSON-RPC MCP.',
-    endpointUrl: 'https://mcp.xero.com/mcp',
-    transport: 'http',
-    authType: 'bearer',
-    toolsList: ['list_bank_transactions', 'get_trial_balance', 'list_overdue_invoices'],
+    providerType: 'oauth',
+    category: 'Google Workspace',
+    description: 'Reference financial models, budget trackers, and board KPI spreadsheets stored in Google Sheets.',
+    endpointUrl: '',
+    transport: 'oauth',
+    authType: 'oauth',
+    toolsList: ['list_spreadsheets', 'read_budget_titles', 'sync_kpi_workbooks'],
     defaultEnabled: false,
   },
 ];

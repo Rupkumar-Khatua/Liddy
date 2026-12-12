@@ -18,86 +18,92 @@ declare global {
 export const AdSlot: React.FC<AdSlotProps> = ({
   placementId,
   slotId,
-  onNavigateWindow,
   compact = false,
 }) => {
-  const { showAds, logAnalyticsEvent } = useFinMind();
+  const { showAds, adsenseConfig, logAnalyticsEvent } = useFinMind();
   const hasLoggedRef = useRef(false);
-  const adsenseClient = (import.meta as any).env?.VITE_ADSENSE_CLIENT_ID as string | undefined;
+  const pushedSlotRef = useRef<string | null>(null);
+
+  const clientId = String(
+    adsenseConfig.clientId || (import.meta as any).env?.VITE_ADSENSE_CLIENT_ID || ''
+  ).trim();
+  const targetSlotId = String(
+    slotId ||
+      (placementId.startsWith('landing')
+        ? adsenseConfig.landingSlotId
+        : adsenseConfig.workspaceSlotId) ||
+      ''
+  ).trim();
+  const autoAdsEnabled = Boolean(adsenseConfig.autoAds);
+  const canLoadScript = Boolean(
+    showAds &&
+      adsenseConfig.enabled &&
+      /^ca-pub-\d{10,20}$/.test(clientId) &&
+      (targetSlotId || autoAdsEnabled)
+  );
+  const canRenderUnit = Boolean(canLoadScript && /^\d{6,20}$/.test(targetSlotId));
 
   useEffect(() => {
-    if (!showAds || hasLoggedRef.current) return;
-    hasLoggedRef.current = true;
-    logAnalyticsEvent('ad_impression', placementId, adsenseClient ? 'adsense' : 'sponsor_card', 0.02);
-  }, [showAds, placementId, adsenseClient, logAnalyticsEvent]);
-
-  useEffect(() => {
-    if (!showAds || !adsenseClient || !slotId) return;
+    if (!canLoadScript) return;
     const scriptId = 'liddy-adsense-script';
-    if (!document.getElementById(scriptId)) {
+    const expectedSrc = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${encodeURIComponent(clientId)}`;
+    const existing = document.getElementById(scriptId) as HTMLScriptElement | null;
+
+    if (!existing) {
       const script = document.createElement('script');
       script.id = scriptId;
       script.async = true;
       script.crossOrigin = 'anonymous';
-      script.src = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${encodeURIComponent(adsenseClient)}`;
+      script.src = expectedSrc;
       document.head.appendChild(script);
+    } else if (existing.src !== expectedSrc) {
+      existing.src = expectedSrc;
     }
+  }, [canLoadScript, clientId]);
+
+  useEffect(() => {
+    if (!canRenderUnit) return;
+    const slotKey = `${clientId}:${targetSlotId}:${placementId}`;
+    if (pushedSlotRef.current === slotKey) return;
+    pushedSlotRef.current = slotKey;
     try {
       (window.adsbygoogle = window.adsbygoogle || []).push({});
-    } catch {}
-  }, [showAds, adsenseClient, slotId]);
+    } catch {
+      // AdSense script initializes queue asynchronously once loaded
+    }
 
-  if (!showAds) {
+    if (!hasLoggedRef.current) {
+      hasLoggedRef.current = true;
+      logAnalyticsEvent('ad_impression', placementId, 'google_adsense', 0.02);
+    }
+  }, [canRenderUnit, clientId, targetSlotId, placementId, logAnalyticsEvent]);
+
+  if (!canRenderUnit) {
     return null;
   }
 
   return (
     <aside
-      aria-label="Sponsored placement"
-      className={`w-full rounded-2xl border border-neutral-200/80 dark:border-neutral-800/80 bg-white/75 dark:bg-neutral-900/75 px-5 ${
-        compact ? 'py-3.5 min-h-[84px]' : 'py-4 min-h-[104px]'
-      } flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors`}
+      aria-label="Google AdSense placement"
+      className={`w-full rounded-2xl border border-[#E5E5E5] dark:border-neutral-800/80 bg-white/85 dark:bg-neutral-900/75 px-5 ${
+        compact ? 'py-3 min-h-[80px]' : 'py-4 min-h-[100px]'
+      } transition-colors`}
     >
-      {adsenseClient && slotId ? (
-        <div className="w-full overflow-hidden">
-          <p className="text-[10px] font-mono uppercase tracking-wider text-neutral-400 mb-1">
-            Sponsored
-          </p>
-          <ins
-            className="adsbygoogle block"
-            style={{ display: 'block', minHeight: compact ? '60px' : '80px' }}
-            data-ad-client={adsenseClient}
-            data-ad-slot={slotId}
-            data-ad-format="auto"
-            data-full-width-responsive="true"
-          />
+      <div className="w-full overflow-hidden">
+        <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-neutral-400 mb-1.5">
+          <span>Advertisement</span>
+          <span>Google AdSense</span>
         </div>
-      ) : (
-        <>
-          <div className="space-y-1">
-            <div className="flex items-center gap-2.5 text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
-              <span className="uppercase tracking-wider font-semibold">Liddy Pro</span>
-              <span>·</span>
-              <span>Ad-Free Workspace + Email Receipts</span>
-            </div>
-            <p className="text-sm font-semibold text-neutral-900 dark:text-white">
-              Unlock unlimited multi-format invoices, instant Gmail receipt delivery and an ad-free daily workspace.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-3 shrink-0">
-            {onNavigateWindow && (
-              <button
-                type="button"
-                onClick={() => onNavigateWindow('pricing')}
-                className="px-4 py-2 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 text-xs font-bold hover:opacity-90 transition-opacity cursor-pointer"
-              >
-                Upgrade to Pro &rarr;
-              </button>
-            )}
-          </div>
-        </>
-      )}
+        <ins
+          key={`${clientId}-${targetSlotId}-${placementId}`}
+          className="adsbygoogle block"
+          style={{ display: 'block', minHeight: compact ? '60px' : '84px' }}
+          data-ad-client={clientId}
+          data-ad-slot={targetSlotId}
+          data-ad-format="auto"
+          data-full-width-responsive="true"
+        />
+      </div>
     </aside>
   );
 };

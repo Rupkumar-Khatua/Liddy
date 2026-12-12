@@ -37,26 +37,32 @@
             "offers": [
               {
                 "@type": "Offer",
-                "name": "Starter Free",
+                "name": "Starter",
                 "price": "0",
                 "priceCurrency": "USD"
               },
               {
                 "@type": "Offer",
-                "name": "1-Day Unlimited Pass",
-                "price": "2",
+                "name": "Plus",
+                "price": "15",
                 "priceCurrency": "USD"
               },
               {
                 "@type": "Offer",
-                "name": "Pro Monthly",
-                "price": "9",
+                "name": "Growth",
+                "price": "39",
                 "priceCurrency": "USD"
               },
               {
                 "@type": "Offer",
-                "name": "Pro Yearly",
-                "price": "20",
+                "name": "Apex",
+                "price": "119",
+                "priceCurrency": "USD"
+              },
+              {
+                "@type": "Offer",
+                "name": "Enterprise",
+                "price": "999",
                 "priceCurrency": "USD"
               }
             ],
@@ -91,10 +97,10 @@
               },
               {
                 "@type": "Question",
-                "name": "What is included in Starter Free vs paid plans?",
+                "name": "What is included in Starter vs paid plans?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Starter Free keeps your Dashboard, daily expense tracking and stock portfolio open forever plus 5 free tries across AI and Studio tools. Unlock unlimited access via the 1-Day Pass, Monthly or Yearly regional plans."
+                  "text": "Starter keeps your Dashboard, daily expense tracking and stock portfolio open forever plus 5 free tries across AI and Studio tools. Unlock unlimited access via Plus ($15/mo), Growth ($39/3mo), Apex ($119/yr), or Enterprise ($999 one-time)."
                 }
               }
             ]
@@ -402,6 +408,278 @@
         background: linear-gradient(135deg, #4285F4 0%, #9B72CB 35%, #D96570 70%, #34A853 100%);
         animation: none !important;
         box-shadow: 0 10px 28px -10px rgba(66, 133, 244, 0.28);
+      }
+
+      /* Synchronized Circular Radial Theme Reveal Wipe */
+      html.theme-wiping *,
+      html.theme-wiping *::before,
+      html.theme-wiping *::after {
+        transition: none !important;
+      }
+
+      ::view-transition-old(root),
+      ::view-transition-new(root) {
+        animation: none;
+        mix-blend-mode: normal;
+      }
+
+      ::view-transition-old(root) {
+        z-index: 1;
+      }
+
+      ::view-transition-new(root) {
+        z-index: 9999;
+        animation: theme-radial-reveal 500ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+        will-change: clip-path;
+      }
+
+      @keyframes theme-radial-reveal {
+        from {
+          clip-path: circle(0px at var(--theme-x, 50vw) var(--theme-y, 50vh));
+        }
+        to {
+          clip-path: circle(var(--theme-radius, 150vmax) at var(--theme-x, 50vw) var(--theme-y, 50vh));
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        ::view-transition-new(root) {
+          animation-duration: 1ms !important;
+        }
+      }
+
+      /* Floating Voice Orb Dock (Stacked Opacity Cross-Fade: Idle Pearl-White <-> Active Electric-Blue) */
+      @keyframes voice-dock-breathe {
+        0%, 100% {
+          transform: scale(1) translateZ(0);
+        }
+        50% {
+          transform: scale(1.04) translateZ(0);
+        }
+      }
+
+      @keyframes voice-dock-ring-rotate {
+        0% {
+          transform: rotate(0deg) scale(1);
+        }
+        50% {
+          transform: rotate(180deg) scale(1.05);
+        }
+        100% {
+          transform: rotate(360deg) scale(1);
+        }
+      }
+
+      @keyframes voice-dock-core-pulse {
+        0%, 100% {
+          opacity: 0.78;
+          transform: scale(0.95);
+        }
+        50% {
+          opacity: 1;
+          transform: scale(1.08);
+        }
+      }
+
+      .voice-dock-orb {
+        position: relative;
+        width: 62px;
+        height: 62px;
+        border-radius: 9999px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        background: transparent;
+        transform: scale(calc(1 + var(--voice-level, 0) * 0.18)) translateZ(0);
+        transition: transform 90ms cubic-bezier(0.22, 1, 0.36, 1), filter 180ms ease;
+        will-change: transform;
+      }
+
+      .voice-dock-orb:hover {
+        filter: brightness(1.06);
+      }
+
+      .voice-dock-orb:active {
+        transform: scale(0.94) translateZ(0);
+      }
+
+      .voice-dock-orb__shell {
+        position: absolute;
+        inset: 0;
+        border-radius: 9999px;
+        pointer-events: none;
+        transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1), transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+        will-change: opacity, transform;
+      }
+
+      .voice-dock-orb__shell--idle {
+        opacity: 1;
+        transform: scale(1);
+        background: radial-gradient(circle at 32% 28%, #FFFFFF 0%, #F8FAFC 45%, #DCE6F2 82%, #94A3B8 100%);
+        border: 1.5px solid rgba(255, 255, 255, 0.94);
+        box-shadow:
+          0 12px 28px -6px rgba(15, 23, 42, 0.34),
+          0 0 24px rgba(255, 255, 255, 0.58),
+          inset 0 -6px 14px rgba(148, 163, 184, 0.36),
+          inset 0 6px 12px rgba(255, 255, 255, 0.95);
+        animation: voice-dock-breathe 3.6s ease-in-out infinite;
+      }
+
+      .voice-dock-orb__shell--active {
+        opacity: 0;
+        transform: scale(0.94);
+        background: radial-gradient(circle at 30% 26%, #F0F9FF 0%, #7DD3FC 28%, #2563EB 66%, #1D4ED8 100%);
+        border: 1.5px solid rgba(147, 197, 253, 0.96);
+        box-shadow:
+          0 14px 36px -6px rgba(37, 99, 235, 0.72),
+          0 0 38px rgba(56, 189, 248, 0.78),
+          inset 0 -8px 16px rgba(30, 58, 138, 0.56),
+          inset 0 6px 14px rgba(224, 242, 254, 0.95);
+      }
+
+      .voice-dock-orb--active .voice-dock-orb__shell--idle {
+        opacity: 0;
+        transform: scale(1.04);
+      }
+
+      .voice-dock-orb--active .voice-dock-orb__shell--active {
+        opacity: 1;
+        transform: scale(1);
+      }
+
+      .voice-dock-orb__halo {
+        position: absolute;
+        inset: -7px;
+        border-radius: 9999px;
+        pointer-events: none;
+        transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+        will-change: opacity, transform;
+      }
+
+      .voice-dock-orb__halo--idle {
+        opacity: 0.72;
+        animation: voice-dock-ring-rotate 4.5s linear infinite;
+        background: conic-gradient(
+          from 0deg,
+          rgba(255, 255, 255, 0.9),
+          rgba(226, 232, 240, 0.12),
+          rgba(255, 255, 255, 0.75),
+          rgba(226, 232, 240, 0.1)
+        );
+        -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 1.5px));
+        mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 1.5px));
+      }
+
+      .voice-dock-orb__halo--active {
+        opacity: 0;
+        animation: voice-dock-ring-rotate 3.8s linear infinite;
+        background: conic-gradient(
+          from 0deg,
+          #FFFFFF,
+          #38BDF8,
+          #2563EB,
+          rgba(56, 189, 248, 0.18),
+          #FFFFFF
+        );
+        -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
+        mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
+      }
+
+      .voice-dock-orb--active .voice-dock-orb__halo--idle {
+        opacity: 0;
+      }
+
+      .voice-dock-orb--active .voice-dock-orb__halo--active {
+        opacity: 1;
+      }
+
+      .voice-dock-orb__core {
+        position: absolute;
+        width: 42px;
+        height: 42px;
+        border-radius: 9999px;
+        pointer-events: none;
+        transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms ease-out;
+        will-change: opacity, transform;
+      }
+
+      .voice-dock-orb__core--idle {
+        opacity: 1;
+        animation: voice-dock-core-pulse 2.6s ease-in-out infinite;
+        background: radial-gradient(circle at 38% 34%, #FFFFFF 0%, rgba(248, 250, 252, 0.94) 55%, rgba(203, 213, 225, 0.32) 100%);
+        box-shadow: 0 0 14px rgba(255, 255, 255, 0.85);
+      }
+
+      .voice-dock-orb__core--active {
+        opacity: 0;
+        animation: voice-dock-core-pulse 2.4s ease-in-out infinite;
+        background: radial-gradient(circle at 36% 32%, #FFFFFF 0%, #BAE6FD 36%, #3B82F6 74%, rgba(37, 99, 235, 0.45) 100%);
+        box-shadow: 0 0 20px rgba(125, 211, 252, 0.98);
+      }
+
+      .voice-dock-orb--active .voice-dock-orb__core--idle {
+        opacity: 0;
+      }
+
+      .voice-dock-orb--active .voice-dock-orb__core--active {
+        opacity: 1;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .voice-dock-orb__shell--idle,
+        .voice-dock-orb__halo--idle,
+        .voice-dock-orb__halo--active,
+        .voice-dock-orb__core--idle,
+        .voice-dock-orb__core--active {
+          animation: none !important;
+        }
+      }
+
+      /* High-Contrast Minimalist Invoice Print Mode */
+      .Minimalist {
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+
+      @media print {
+        body {
+          background: #FFFFFF !important;
+          color: #000000 !important;
+        }
+        .no-print,
+        [data-non-essential="true"],
+        .Minimalist .no-print,
+        .Minimalist [data-non-essential="true"],
+        .Minimalist button,
+        .Minimalist input,
+        .Minimalist select,
+        .Minimalist textarea {
+          display: none !important;
+        }
+        .Minimalist {
+          position: static !important;
+          max-width: 100% !important;
+          width: 100% !important;
+          margin: 0 !important;
+          padding: 0 !important;
+          border: none !important;
+          border-radius: 0 !important;
+          box-shadow: none !important;
+          background: #FFFFFF !important;
+          color: #000000 !important;
+        }
+        .Minimalist * {
+          background-color: transparent !important;
+          color: #000000 !important;
+          border-color: #111111 !important;
+          box-shadow: none !important;
+        }
+        .Minimalist th,
+        .Minimalist td {
+          border-color: #000000 !important;
+          color: #000000 !important;
+        }
       }
     </style>
     <script type="text/javascript">

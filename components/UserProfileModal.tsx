@@ -4,6 +4,7 @@ import { useFinMind } from '../context/FinMindContext';
 import { logout } from '../firebase';
 
 import { WindowId } from '../types';
+import { acquireBodyScrollLock } from '../utils/scrollLock';
 
 interface UserProfileModalProps {
   isOpen: boolean;
@@ -42,11 +43,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   // Lock body scroll only when modal overlay is rendered
   useEffect(() => {
     if (isOpen && !isFullScreen) {
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = '';
-        document.documentElement.style.overflow = '';
-      };
+      return acquireBodyScrollLock();
     }
   }, [isOpen, isFullScreen]);
 
@@ -160,7 +157,11 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                   {isGuest ? 'LOCAL SESSION' : 'CLOUD SYNCED'}
                 </span>
                 <span className="px-2.5 py-0.5 rounded-md text-[10px] font-mono font-bold bg-indigo-100 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300">
-                  {planTier === 'day' ? '1-DAY PASS' : `${planTier.toUpperCase()} PLAN`}
+                  {planTier === 'enterprise'
+                    ? 'ENTERPRISE LIFETIME'
+                    : planTier === 'pro'
+                    ? 'PRO PLAN'
+                    : 'FREE PLAN'}
                 </span>
               </div>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 font-mono mt-0.5">
@@ -332,13 +333,13 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
               <div>
                 <h5 className="text-xs font-bold text-neutral-900 dark:text-white">Plan &amp; Billing</h5>
                 <p className="text-[11px] text-neutral-500 dark:text-neutral-400 mt-0.5">
-                  {planTier === 'day'
-                    ? planExpiresAt
-                      ? `1-Day Pass active until ${new Date(planExpiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-                      : '1-Day Unlimited Pass active'
+                  {planTier === 'enterprise'
+                    ? 'Enterprise perpetual license active'
                     : planTier === 'pro'
-                    ? 'Liddy Pro unlimited active'
-                    : `Free plan · ${freeTriesRemaining} AI/Studio tries left`}
+                    ? planExpiresAt
+                      ? `Paid membership active until ${new Date(planExpiresAt).toLocaleDateString()}`
+                      : 'Plus / Apex unlimited active'
+                    : `Starter plan · ${freeTriesRemaining} AI/Studio tries left`}
                 </p>
               </div>
               <button

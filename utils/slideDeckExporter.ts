@@ -1,6 +1,7 @@
 import PptxGenJS from 'pptxgenjs';
 import { SlideFontStyle, SlideItem, SlideTheme } from '../types';
 import { triggerFileDownload } from '../services/emailReceiptService';
+import { cleanReportLine } from './textClean';
 
 export interface SlideThemePalette {
   label: string;
@@ -32,7 +33,7 @@ function hexToPdfRgb(hex: string): string {
 }
 
 function sanitizePdfAscii(raw: unknown): string {
-  return String(raw ?? '')
+  return cleanReportLine(raw)
     .replace(/₹/g, 'INR ')
     .replace(/€/g, 'EUR ')
     .replace(/£/g, 'GBP ')
@@ -43,6 +44,7 @@ function sanitizePdfAscii(raw: unknown): string {
     .replace(/→/g, '->')
     .replace(/[“”]/g, '"')
     .replace(/[‘’]/g, "'")
+    .replace(/\*/g, '')
     .replace(/[^\x20-\x7E]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -101,6 +103,7 @@ function encodeAsciiBytes(text: string): Uint8Array {
 
 /**
  * Generates a 16:9 landscape (960 x 540 pt) PDF presentation respecting theme colors, typography, metrics, and charts.
+ * Unbranded and watermark-free for Paid/Admin users and the first 5 free runs; watermarked only on post-limit free previews.
  */
 export function buildSlidesPdfBlob(
   slides: SlideItem[],
@@ -108,12 +111,15 @@ export function buildSlidesPdfBlob(
   defaultTheme: SlideTheme,
   defaultFontStyle: SlideFontStyle,
   themeMap: Record<SlideTheme, SlideThemePalette>,
-  authorName = 'Workspace Member'
+  authorName = 'Executive Brief',
+  options?: { watermarked?: boolean }
 ): Blob {
+  const watermarked = Boolean(options?.watermarked);
   const pageWidth = 960;
   const pageHeight = 540;
   const safeSlides = slides.length > 0 ? slides : [];
   const pageStreams: string[] = [];
+  const cleanBoardTitle = cleanReportLine(boardTitle || 'Financial Presentation') || 'Financial Presentation';
 
   safeSlides.forEach((slide, idx) => {
     const ops: string[] = [];
@@ -150,26 +156,21 @@ export function buildSlidesPdfBlob(
       ops.push(`BT\n/${fKey} ${size} Tf\n${rgb} rg\n1 0 0 1 ${x.toFixed(2)} ${y.toFixed(2)} Tm\n(${safe}) Tj\nET`);
     };
 
-    // Slide full background
     drawRect(0, 0, pageWidth, pageHeight, bgRgb);
-    // Subtle top accent hairline
     drawRect(0, pageHeight - 5, pageWidth, 5, accentRgb);
 
-    // Top Header Row
     const marginX = 48;
-    const kicker = sanitizePdfAscii(boardTitle || 'Financial Presentation').slice(0, 56).toUpperCase();
+    const kicker = sanitizePdfAscii(cleanBoardTitle).slice(0, 56).toUpperCase();
     const counter = `${String(idx + 1).padStart(2, '0')} / ${String(safeSlides.length).padStart(2, '0')}`;
     drawText(marginX, pageHeight - 36, kicker, 9.5, 'F6', accentRgb);
     drawText(pageWidth - marginX - 48, pageHeight - 36, counter, 9.5, 'F5', mutedRgb);
 
-    // Check right side panel needs
     const bars = Array.isArray(slide.chartBars) && slide.chartBars.length > 0 ? slide.chartBars.slice(0, 5) : [];
     const hasSidePanel = Boolean(slide.metricHighlight) || bars.length > 0;
     const leftAreaWidth = hasSidePanel ? 570 : pageWidth - marginX * 2;
     const sideX = marginX + leftAreaWidth + 28;
     const sideW = pageWidth - marginX - sideX;
 
-    // Slide Title
     let cursorY = pageHeight - 78;
     const titleLines = wrapText(slide.title || 'Untitled Slide', hasSidePanel ? 38 : 58).slice(0, 2);
     for (const line of titleLines) {
@@ -177,7 +178,6 @@ export function buildSlidesPdfBlob(
       cursorY -= 30;
     }
 
-    // Slide Subtitle
     if (slide.subtitle) {
       const subLines = wrapText(slide.subtitle, hasSidePanel ? 62 : 90).slice(0, 2);
       for (const sLine of subLines) {
@@ -188,8 +188,7 @@ export function buildSlidesPdfBlob(
 
     cursorY -= 16;
 
-    // Bullet Cards inside left/main content area
-    const bullets = (slide.bullets || []).filter(Boolean).slice(0, 6);
+    const bullets = (slide.bullets || []).map((b) => cleanReportLine(b)).filter(Boolean).slice(0, 6);
     const cols = bullets.length >= 4 && !hasSidePanel ? 2 : 1;
     const cardGap = 12;
     const cardW = cols === 2 ? (leftAreaWidth - cardGap) / 2 : leftAreaWidth;
@@ -217,7 +216,6 @@ export function buildSlidesPdfBlob(
       }
     });
 
-    // Right Side Panels (Metric Highlight + Quantitative Bars)
     if (hasSidePanel && sideW > 140) {
       let sideCursorY = pageHeight - 78;
 
@@ -253,20 +251,26 @@ export function buildSlidesPdfBlob(
       }
     }
 
-    // Slide Footer
+    if (watermarked) {
+      ops.push(
+        `q\n0.82 0.85 0.91 rg\nBT\n/F2 36 Tf\n0.866 0.5 -0.5 0.866 240.00 185.00 Tm\n(PREVIEW - UPGRADE FOR CLEAN EXPORT) Tj\nET\nQ`
+      );
+    }
+
     drawLine(marginX, 46, pageWidth - marginX, 46, borderRgb, 0.7);
-    drawText(marginX, 26, sanitizePdfAscii(authorName).slice(0, 40), 9, 'F1', mutedRgb);
-    const metaRight = `${sanitizePdfAscii(theme.label)} - Liddy Vision Studio`;
+    const footerLeft = sanitizePdfAscii(authorName).slice(0, 40);
+    if (footerLeft) {
+      drawText(marginX, 26, footerLeft, 9, 'F1', mutedRgb);
+    }
+    const metaRight = watermarked
+      ? 'PREVIEW WATERMARK - FREE 5-RUN LIMIT REACHED'
+      : sanitizePdfAscii(theme.label);
     drawText(pageWidth - marginX - metaRight.length * 4.8, 26, metaRight, 9, 'F5', mutedRgb);
 
     pageStreams.push(ops.join('\n'));
   });
 
   const pageCount = pageStreams.length;
-  // Objects:
-  // 1: Catalog, 2: Pages
-  // 3..8: Type1 Fonts F1..F6
-  // Pages start at 9
   const objects: string[] = [];
   const pageObjIds: number[] = [];
   for (let i = 0; i < pageCount; i++) {
@@ -323,9 +327,10 @@ export function exportSlidesAsPdf(
   defaultTheme: SlideTheme,
   defaultFontStyle: SlideFontStyle,
   themeMap: Record<SlideTheme, SlideThemePalette>,
-  authorName = 'Workspace Member'
+  authorName = 'Executive Brief',
+  options?: { watermarked?: boolean }
 ): void {
-  const blob = buildSlidesPdfBlob(slides, boardTitle, defaultTheme, defaultFontStyle, themeMap, authorName);
+  const blob = buildSlidesPdfBlob(slides, boardTitle, defaultTheme, defaultFontStyle, themeMap, authorName, options);
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -345,13 +350,15 @@ export async function exportSlidesAsPptx(
   defaultTheme: SlideTheme,
   defaultFontStyle: SlideFontStyle,
   themeMap: Record<SlideTheme, SlideThemePalette>,
-  authorName = 'Workspace Member'
+  authorName = 'Executive Brief',
+  options?: { watermarked?: boolean }
 ): Promise<void> {
+  const watermarked = Boolean(options?.watermarked);
+  const cleanBoardTitle = cleanReportLine(boardTitle || 'Financial Presentation') || 'Financial Presentation';
   const pptx = new PptxGenJS();
-  pptx.layout = 'LAYOUT_16x9'; // 10.0 x 5.625 inches
-  pptx.title = boardTitle || 'Financial Presentation';
-  pptx.author = authorName || 'Liddy Workspace';
-  pptx.company = 'Liddy Vision Studio';
+  pptx.layout = 'LAYOUT_16x9';
+  pptx.title = cleanBoardTitle;
+  if (authorName) pptx.author = cleanReportLine(authorName);
 
   slides.forEach((s, idx) => {
     const theme = themeMap[s.theme || defaultTheme] || themeMap.ivory;
@@ -373,7 +380,6 @@ export async function exportSlidesAsPptx(
     const pSlide = pptx.addSlide();
     pSlide.background = { color: bgHex };
 
-    // Top thin accent bar
     pSlide.addShape(pptx.ShapeType.rect, {
       x: 0,
       y: 0,
@@ -383,8 +389,7 @@ export async function exportSlidesAsPptx(
       line: { color: accentHex, width: 0 },
     });
 
-    // Kicker + Counter
-    pSlide.addText((boardTitle || 'Presentation').toUpperCase(), {
+    pSlide.addText(cleanBoardTitle.toUpperCase(), {
       x: 0.55,
       y: 0.22,
       w: 6.5,
@@ -410,8 +415,7 @@ export async function exportSlidesAsPptx(
     const hasSidePanel = Boolean(s.metricHighlight) || bars.length > 0;
     const mainW = hasSidePanel ? 5.95 : 8.9;
 
-    // Slide Title & Subtitle
-    pSlide.addText(s.title || 'Untitled Slide', {
+    pSlide.addText(cleanReportLine(s.title || 'Untitled Slide'), {
       x: 0.55,
       y: 0.55,
       w: mainW,
@@ -424,7 +428,7 @@ export async function exportSlidesAsPptx(
     });
 
     if (s.subtitle) {
-      pSlide.addText(s.subtitle, {
+      pSlide.addText(cleanReportLine(s.subtitle), {
         x: 0.55,
         y: 1.18,
         w: mainW,
@@ -436,8 +440,7 @@ export async function exportSlidesAsPptx(
       });
     }
 
-    // Bullet cards
-    const bullets = (s.bullets || []).filter(Boolean).slice(0, 5);
+    const bullets = (s.bullets || []).map((b) => cleanReportLine(b)).filter(Boolean).slice(0, 5);
     let cardY = s.subtitle ? 1.68 : 1.38;
     const cardH = bullets.length > 3 ? 0.68 : 0.86;
     const cardGap = 0.12;
@@ -476,7 +479,6 @@ export async function exportSlidesAsPptx(
       cardY += cardH + cardGap;
     });
 
-    // Right side Metric Highlight + Chart
     if (hasSidePanel) {
       const sideX = 6.75;
       const sideW = 2.7;
@@ -502,7 +504,7 @@ export async function exportSlidesAsPptx(
           bold: true,
           color: mutedHex,
         });
-        pSlide.addText(s.metricHighlight, {
+        pSlide.addText(cleanReportLine(s.metricHighlight), {
           x: sideX + 0.18,
           y: sideY + 0.42,
           w: sideW - 0.36,
@@ -523,7 +525,7 @@ export async function exportSlidesAsPptx(
             [
               {
                 name: 'Value',
-                labels: bars.map((b) => String(b.label || 'Item').slice(0, 18)),
+                labels: bars.map((b) => cleanReportLine(b.label || 'Item').slice(0, 18)),
                 values: bars.map((b) => Number(b.value) || 0),
               },
             ],
@@ -549,7 +551,6 @@ export async function exportSlidesAsPptx(
       }
     }
 
-    // Footer line & metadata
     pSlide.addShape(pptx.ShapeType.line, {
       x: 0.55,
       y: 5.15,
@@ -557,51 +558,63 @@ export async function exportSlidesAsPptx(
       h: 0,
       line: { color: borderHex, width: 0.75 },
     });
-    pSlide.addText(authorName || 'Workspace Member', {
-      x: 0.55,
-      y: 5.22,
-      w: 4.5,
-      h: 0.24,
-      fontFace,
-      fontSize: 8.5,
-      color: mutedHex,
-    });
-    pSlide.addText(`${theme.label} · Liddy Vision Studio`, {
-      x: 5.4,
-      y: 5.22,
-      w: 4.05,
-      h: 0.24,
-      fontFace: 'Courier New',
-      fontSize: 8.5,
-      align: 'right',
-      color: mutedHex,
-    });
+    if (authorName) {
+      pSlide.addText(cleanReportLine(authorName), {
+        x: 0.55,
+        y: 5.22,
+        w: 4.5,
+        h: 0.24,
+        fontFace,
+        fontSize: 8.5,
+        color: mutedHex,
+      });
+    }
+    pSlide.addText(
+      watermarked
+        ? 'Preview Watermark · Free 5-Run Limit Reached · Upgrade for Clean Export'
+        : theme.label,
+      {
+        x: 4.8,
+        y: 5.22,
+        w: 4.65,
+        h: 0.24,
+        fontFace: 'Courier New',
+        fontSize: 8.5,
+        align: 'right',
+        color: mutedHex,
+      }
+    );
   });
 
-  await pptx.writeFile({ fileName: `${sanitizeSafeFileName(boardTitle)}-presentation.pptx` });
+  await pptx.writeFile({ fileName: `${sanitizeSafeFileName(cleanBoardTitle)}-presentation.pptx` });
 }
 
-export function exportSlidesAsMarkdown(slides: SlideItem[], boardTitle: string): void {
+export function exportSlidesAsMarkdown(
+  slides: SlideItem[],
+  boardTitle: string,
+  options?: { watermarked?: boolean }
+): void {
+  const watermarked = Boolean(options?.watermarked);
+  const cleanBoardTitle = cleanReportLine(boardTitle || 'Financial Presentation') || 'Financial Presentation';
   const lines: string[] = [
-    `# ${boardTitle || 'Financial Presentation'}`,
-    `_Exported ${new Date().toLocaleDateString()} via Liddy Vision Studio_`,
+    cleanBoardTitle,
+    ...(watermarked ? ['Preview Watermark: Free 5-Run Limit Reached - Upgrade for Clean Exports'] : []),
     '',
   ];
 
   slides.forEach((s, idx) => {
-    lines.push(`## Slide ${idx + 1}: ${s.title || 'Untitled Slide'}`);
-    if (s.subtitle) lines.push(`> ${s.subtitle}`);
-    if (s.metricHighlight) lines.push(`**Key Metric:** \`${s.metricHighlight}\``);
+    lines.push(`Slide ${idx + 1}: ${cleanReportLine(s.title || 'Untitled Slide')}`);
+    if (s.subtitle) lines.push(cleanReportLine(s.subtitle));
+    if (s.metricHighlight) lines.push(`Key Metric: ${cleanReportLine(s.metricHighlight)}`);
     lines.push('');
-    (s.bullets || []).filter(Boolean).forEach((b) => {
+    (s.bullets || []).map((b) => cleanReportLine(b)).filter(Boolean).forEach((b) => {
       lines.push(`- ${b}`);
     });
     if (Array.isArray(s.chartBars) && s.chartBars.length > 0) {
       lines.push('');
-      lines.push('| Metric | Value |');
-      lines.push('| --- | --- |');
+      lines.push('Breakdown:');
       s.chartBars.forEach((bar) => {
-        lines.push(`| ${bar.label} | ${bar.value}${bar.unit || ''} |`);
+        lines.push(`- ${cleanReportLine(bar.label)}: ${bar.value}${cleanReportLine(bar.unit || '')}`);
       });
     }
     lines.push('');
@@ -609,7 +622,7 @@ export function exportSlidesAsMarkdown(slides: SlideItem[], boardTitle: string):
 
   triggerFileDownload(
     lines.join('\n'),
-    `${sanitizeSafeFileName(boardTitle)}-presentation.md`,
+    `${sanitizeSafeFileName(cleanBoardTitle)}-presentation.md`,
     'text/markdown'
   );
 }
@@ -620,17 +633,24 @@ export function exportSlidesAsJson(
   defaultTheme: SlideTheme,
   defaultFontStyle: SlideFontStyle
 ): void {
+  const cleanBoardTitle = cleanReportLine(boardTitle || 'Financial Presentation') || 'Financial Presentation';
   const payload = {
-    title: boardTitle || 'Financial Presentation',
+    title: cleanBoardTitle,
     exportedAt: new Date().toISOString(),
     theme: defaultTheme,
     fontStyle: defaultFontStyle,
     slideCount: slides.length,
-    slides,
+    slides: slides.map((s) => ({
+      ...s,
+      title: cleanReportLine(s.title),
+      subtitle: s.subtitle ? cleanReportLine(s.subtitle) : undefined,
+      metricHighlight: s.metricHighlight ? cleanReportLine(s.metricHighlight) : undefined,
+      bullets: (s.bullets || []).map((b) => cleanReportLine(b)).filter(Boolean),
+    })),
   };
   triggerFileDownload(
     JSON.stringify(payload, null, 2),
-    `${sanitizeSafeFileName(boardTitle)}-presentation.json`,
+    `${sanitizeSafeFileName(cleanBoardTitle)}-presentation.json`,
     'application/json'
   );
 }

@@ -13,6 +13,8 @@ import {
   exportSlidesAsJson,
 } from '../utils/slideDeckExporter';
 import { useFinMind } from '../context/FinMindContext';
+import { acquireBodyScrollLock } from '../utils/scrollLock';
+import { cleanReportLine } from '../utils/textClean';
 import {
   MindMapNode,
   MindMapShape,
@@ -37,23 +39,29 @@ type VisionStudioTab = 'mindmap' | 'slides' | 'room' | 'visuals';
 const VISION_TABS: VisionStudioTab[] = ['mindmap', 'slides', 'room', 'visuals'];
 
 function isTouchInsideNoSwipeZone(target: EventTarget | null): boolean {
-  let el = target as HTMLElement | null;
+  let el: Element | null =
+    target instanceof Element ? target : (target as Node | null)?.parentElement || null;
   while (el) {
+    const tag = (el.tagName || '').toUpperCase();
     if (
-      el.dataset?.noSwipe === 'true' ||
-      el.tagName === 'INPUT' ||
-      el.tagName === 'TEXTAREA' ||
-      el.tagName === 'SELECT' ||
-      el.getAttribute('role') === 'slider'
+      el.getAttribute?.('data-no-swipe') === 'true' ||
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      el.getAttribute?.('role') === 'slider'
     ) {
       return true;
     }
-    const style = window.getComputedStyle(el);
-    if (
-      (style.overflowX === 'auto' || style.overflowX === 'scroll') &&
-      el.scrollWidth > el.clientWidth + 8
-    ) {
-      return true;
+    try {
+      const style = window.getComputedStyle(el);
+      if (
+        (style.overflowX === 'auto' || style.overflowX === 'scroll') &&
+        el.scrollWidth > el.clientWidth + 8
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore non-stylable nodes in restricted environments
     }
     el = el.parentElement;
   }
@@ -611,6 +619,7 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
     addGoal,
     deleteGoal,
     trackEngagement,
+    consumeFeatureRun,
     currentUser,
     saveIdeationBoard,
     loadIdeationBoards,
@@ -632,6 +641,8 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
   // Per-tab progressive disclosure flags (hide canvas/export/delete until user generates or loads)
   const [hasMapOutput, setHasMapOutput] = useState(false);
   const [hasSlidesOutput, setHasSlidesOutput] = useState(false);
+  const [isMapWatermarked, setIsMapWatermarked] = useState(false);
+  const [isSlidesWatermarked, setIsSlidesWatermarked] = useState(false);
 
   // Per-tab Export Menus
   const [mapExportMenuOpen, setMapExportMenuOpen] = useState(false);
@@ -696,11 +707,15 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
 
   useEffect(() => {
     if (!isMapFullscreen) return;
+    const releaseScrollLock = acquireBodyScrollLock();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setIsMapFullscreen(false);
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      releaseScrollLock();
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [isMapFullscreen]);
 
   const handleVisionTouchStart = (e: React.TouchEvent) => {
@@ -850,7 +865,11 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
   }, []);
 
   useEffect(() => {
-    loadIdeationBoards().then((list) => setSavedBoards(list));
+    loadIdeationBoards()
+      .then((list) => {
+        setSavedBoards(Array.isArray(list) ? list : []);
+      })
+      .catch(() => setSavedBoards([]));
   }, [loadIdeationBoards]);
 
   useEffect(() => {
@@ -1404,6 +1423,10 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
   const handleToggleMic = async () => {
     setMediaError(null);
     if (!localStreamRef.current || localStreamRef.current.getAudioTracks().length === 0) {
+      if (!navigator?.mediaDevices?.getUserMedia) {
+        setMediaError('Microphone access is unavailable in this browser tab context.');
+        return;
+      }
       try {
         const audioConstraint: boolean | MediaTrackConstraints = selectedAudioDeviceId
           ? { deviceId: { exact: selectedAudioDeviceId } }
@@ -1433,6 +1456,10 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
     setSelectedAudioDeviceId(deviceId);
     setDeviceMenuOpen(null);
     if (!micOn && (!localStreamRef.current || localStreamRef.current.getAudioTracks().length === 0)) return;
+    if (!navigator?.mediaDevices?.getUserMedia) {
+      setMediaError('Microphone device switching is unavailable in this browser tab context.');
+      return;
+    }
     try {
       const nextAudio = await navigator.mediaDevices.getUserMedia({
         audio: deviceId ? { deviceId: { exact: deviceId } } : true,
@@ -1457,6 +1484,10 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
   const handleToggleCamera = async () => {
     setMediaError(null);
     if (!localStreamRef.current || localStreamRef.current.getVideoTracks().length === 0) {
+      if (!navigator?.mediaDevices?.getUserMedia) {
+        setMediaError('Camera access is unavailable in this browser tab context.');
+        return;
+      }
       try {
         const videoConstraint: MediaTrackConstraints = {
           width: { ideal: 1280 },
@@ -1503,6 +1534,10 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
 
     const hasExistingCam = camOn || Boolean(localStreamRef.current?.getVideoTracks().length);
     if (!hasExistingCam) return;
+    if (!navigator?.mediaDevices?.getUserMedia) {
+      setMediaError('Camera access is unavailable in this browser tab context.');
+      return;
+    }
 
     try {
       // Release active camera hardware BEFORE opening the rear/front sensor (critical for iOS & Android)
@@ -1574,6 +1609,10 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
     }
 
     if (!camOn && (!localStreamRef.current || localStreamRef.current.getVideoTracks().length === 0)) return;
+    if (!navigator?.mediaDevices?.getUserMedia) {
+      setMediaError('Camera device switching is unavailable in this browser tab context.');
+      return;
+    }
     try {
       // Stop existing camera track first so mobile OS camera lock is released
       if (localStreamRef.current) {
@@ -1621,6 +1660,11 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
       broadcastMediaState(micOn, camOn, false);
       refreshLocalPreview();
       await renegotiateAllPeers();
+      return;
+    }
+
+    if (!navigator?.mediaDevices?.getDisplayMedia) {
+      setMediaError('Screen sharing is not supported in this browser tab context.');
       return;
     }
 
@@ -1755,29 +1799,39 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
     }
   };
 
-  const handleGenerateMindMap = async () => {
-    if (!mapPrompt.trim()) return;
-    if (!trackEngagement('Mind Map Studio')) return;
+  const handleGenerateMindMap = async (overrideTopic?: string) => {
+    const cleanTopic = String(overrideTopic ?? mapPrompt).trim();
+    if (!cleanTopic) return;
+    if (overrideTopic) setMapPrompt(cleanTopic);
+    const run = consumeFeatureRun('Mind Map Studio');
+    if (!run.allowed) return;
+    setIsMapWatermarked(run.watermarked);
     setGeneratingMap(true);
     setMapError(null);
     try {
       const resp = await fetch('/api/gemini/vision-mindmap', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ topic: mapPrompt.trim() }),
+        body: JSON.stringify({ topic: cleanTopic }),
       });
       const data = await resp.json();
       if (!resp.ok || !Array.isArray(data.nodes)) {
         throw new Error(data.error || 'Could not generate mind map right now.');
       }
-      if (data.title) setBoardTitle(data.title);
-      setNodes(data.nodes);
-      setSelectedNodeId(data.nodes[0]?.id || '');
+      if (data.title) setBoardTitle(cleanReportLine(data.title) || data.title);
+      const cleanedNodes: MindMapNode[] = data.nodes.map((n: MindMapNode) => ({
+        ...n,
+        label: cleanReportLine(n.label) || n.label,
+        notes: n.notes ? cleanReportLine(n.notes) : n.notes,
+        metricTag: n.metricTag ? cleanReportLine(n.metricTag) : n.metricTag,
+      }));
+      setNodes(cleanedNodes);
+      setSelectedNodeId(cleanedNodes[0]?.id || '');
       setInlineEditingNodeId(null);
       setHoveredNodeId(null);
       setHasMapOutput(true);
-      broadcastNodes(data.nodes);
-      logAnalyticsEvent('vision_collab', 'vision', `ai_mindmap:${mapPrompt.slice(0, 40)}`);
+      broadcastNodes(cleanedNodes);
+      logAnalyticsEvent('vision_collab', 'vision', `ai_mindmap:${cleanTopic.slice(0, 40)}`);
       showToast('Created visual mind map.');
     } catch (err: any) {
       setMapError(err?.message || 'Unable to generate mind map right now.');
@@ -1808,55 +1862,191 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
     setIsSlideConfigOpen(true);
   };
 
-  const handleGenerateSlides = async (overrideCount?: number) => {
-    const cleanTopic = slidePrompt.trim();
+  const handleGenerateSlides = async (
+    overrideCount?: number,
+    overrideTopic?: string,
+    overrideTheme?: SlideTheme
+  ) => {
+    const cleanTopic = String(overrideTopic ?? slidePrompt).trim();
     if (!cleanTopic) {
       setSlideError('Enter a financial topic before generating slides.');
       return;
     }
-    if (!trackEngagement('Slide Deck Creator')) return;
+    if (overrideTopic) setSlidePrompt(cleanTopic);
+    const resolvedTheme = overrideTheme || deckTheme;
+    if (overrideTheme) setDeckTheme(overrideTheme);
+    const run = consumeFeatureRun('Slide Deck Creator');
+    if (!run.allowed) return;
+    setIsSlidesWatermarked(run.watermarked);
     const requestedCount = Math.max(4, Math.min(15, Number(overrideCount ?? slideCount) || 6));
+    if (overrideCount) setSlideCount(requestedCount);
     setGeneratingSlides(true);
     setSlideError(null);
+    const normalizeClientSlide = (s: SlideItem): SlideItem => ({
+      ...s,
+      title: cleanReportLine(s.title) || s.title,
+      subtitle: s.subtitle ? cleanReportLine(s.subtitle) : s.subtitle,
+      bullets: (s.bullets || []).map((b) => cleanReportLine(b)).filter(Boolean),
+      metricHighlight: s.metricHighlight ? cleanReportLine(s.metricHighlight) : s.metricHighlight,
+      chartBars: Array.isArray(s.chartBars)
+        ? s.chartBars.map((bar) => ({ ...bar, label: cleanReportLine(bar.label) || bar.label }))
+        : s.chartBars,
+      theme: s.theme || resolvedTheme,
+      fontStyle: s.fontStyle || slideFontStyle,
+      contentStyle: s.contentStyle || slideContentStyle,
+      graphicsStyle: s.graphicsStyle || slideGraphicsStyle,
+    });
+
     try {
       const resp = await fetch('/api/gemini/vision-slides', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
         body: JSON.stringify({
           topic: cleanTopic,
-          theme: deckTheme,
+          theme: resolvedTheme,
           slideCount: requestedCount,
           fontStyle: slideFontStyle,
           contentStyle: slideContentStyle,
           graphicsStyle: slideGraphicsStyle,
           audience: deckAudience,
+          stream: true,
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok || !Array.isArray(data.slides)) {
-        throw new Error(data.error || 'Could not generate slides right now.');
+
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      let finalDeckSlides: SlideItem[] = [];
+
+      if (resp.ok && contentType.includes('text/event-stream') && resp.body) {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        const collected: SlideItem[] = [];
+        let activatedDeck = false;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const events = buffer.split('\n\n');
+          buffer = events.pop() || '';
+          for (const ev of events) {
+            for (const line of ev.split('\n')) {
+              if (!line.startsWith('data:')) continue;
+              const jsonStr = line.slice(5).trim();
+              if (!jsonStr) continue;
+              try {
+                const evt = JSON.parse(jsonStr);
+                if (evt?.type === 'title' && evt.title) {
+                  setBoardTitle(cleanReportLine(evt.title) || evt.title);
+                } else if (evt?.type === 'slide' && evt.slide) {
+                  const normalized = normalizeClientSlide(evt.slide);
+                  const idx = Number.isInteger(evt.index) ? evt.index : collected.length;
+                  collected[idx] = normalized;
+                  const liveSlice = collected.filter(Boolean).slice(0, requestedCount);
+                  setSlides(liveSlice);
+                  if (!activatedDeck && liveSlice.length > 0) {
+                    activatedDeck = true;
+                    setActiveSlideId(liveSlice[0].id || '');
+                    setHasSlidesOutput(true);
+                    setIsSlideConfigOpen(false);
+                  }
+                } else if (evt?.type === 'done' && evt.deck) {
+                  if (evt.deck.title) {
+                    setBoardTitle(cleanReportLine(evt.deck.title) || evt.deck.title);
+                  }
+                  if (Array.isArray(evt.deck.slides)) {
+                    finalDeckSlides = evt.deck.slides.slice(0, requestedCount).map(normalizeClientSlide);
+                  }
+                }
+              } catch {}
+            }
+          }
+        }
+        if (finalDeckSlides.length === 0) {
+          finalDeckSlides = collected.filter(Boolean).slice(0, requestedCount);
+        }
+      } else {
+        const data = await resp.json();
+        if (!resp.ok || !Array.isArray(data.slides)) {
+          throw new Error(data.error || 'Could not generate slides right now.');
+        }
+        if (data.title) setBoardTitle(cleanReportLine(data.title) || data.title);
+        finalDeckSlides = data.slides.slice(0, requestedCount).map(normalizeClientSlide);
       }
-      if (data.title) setBoardTitle(data.title);
-      const themed: SlideItem[] = data.slides.slice(0, requestedCount).map((s: SlideItem) => ({
-        ...s,
-        theme: s.theme || deckTheme,
-        fontStyle: s.fontStyle || slideFontStyle,
-        contentStyle: s.contentStyle || slideContentStyle,
-        graphicsStyle: s.graphicsStyle || slideGraphicsStyle,
-      }));
-      setSlides(themed);
-      setActiveSlideId(themed[0]?.id || '');
+
+      if (finalDeckSlides.length === 0) {
+        throw new Error('Could not generate slides right now.');
+      }
+
+      setSlides(finalDeckSlides);
+      setActiveSlideId((prev) =>
+        finalDeckSlides.some((s) => s.id === prev) ? prev : finalDeckSlides[0]?.id || ''
+      );
       setHasSlidesOutput(true);
       setIsSlideConfigOpen(false);
-      broadcastSlides(themed);
-      logAnalyticsEvent('vision_collab', 'vision', `ai_slides:${themed.length}:${cleanTopic.slice(0, 40)}`);
-      showToast(`Generated ${themed.length} financial slides.`);
+      broadcastSlides(finalDeckSlides);
+      logAnalyticsEvent('vision_collab', 'vision', `ai_slides:${finalDeckSlides.length}:${cleanTopic.slice(0, 40)}`);
+      showToast(`Generated ${finalDeckSlides.length} financial slides.`);
     } catch (err: any) {
       setSlideError(err?.message || 'Unable to generate presentation slides right now.');
     } finally {
       setGeneratingSlides(false);
     }
   };
+
+  const voiceVisionHandlersRef = useRef({
+    generateMap: handleGenerateMindMap,
+    generateSlides: handleGenerateSlides,
+  });
+  voiceVisionHandlersRef.current = {
+    generateMap: handleGenerateMindMap,
+    generateSlides: handleGenerateSlides,
+  };
+
+  const lastConsumedVisionCmdIdRef = useRef<string>('');
+
+  useEffect(() => {
+    const consumeVisionCommand = (detail: any) => {
+      if (!detail) return;
+      const cmdId = String(detail.id || '');
+      if (cmdId && lastConsumedVisionCmdIdRef.current === cmdId) return;
+      if (cmdId) lastConsumedVisionCmdIdRef.current = cmdId;
+      if ((window as any).__liddyPendingVoiceVisionCommand?.id === cmdId) {
+        delete (window as any).__liddyPendingVoiceVisionCommand;
+      }
+
+      const action = String(detail.action || '').toLowerCase();
+      if (action === 'mindmap') {
+        setActiveTab('mindmap');
+        const topic = String(detail.topic || '').trim();
+        if (topic) {
+          void voiceVisionHandlersRef.current.generateMap(topic);
+        }
+      } else if (action === 'slides') {
+        setActiveTab('slides');
+        const topic = String(detail.topic || '').trim();
+        const count = detail.slideCount ? Number(detail.slideCount) : undefined;
+        const theme = detail.theme as SlideTheme | undefined;
+        if (topic) {
+          void voiceVisionHandlersRef.current.generateSlides(count, topic, theme);
+        }
+      }
+    };
+
+    const pending = (window as any).__liddyPendingVoiceVisionCommand;
+    if (pending) {
+      consumeVisionCommand(pending);
+    }
+
+    const onVoiceVisionCommand = (ev: Event) => {
+      consumeVisionCommand((ev as CustomEvent)?.detail);
+    };
+    window.addEventListener('liddy:voice-vision-command', onVoiceVisionCommand);
+    return () => window.removeEventListener('liddy:voice-vision-command', onVoiceVisionCommand);
+  }, []);
 
   // ================= BOARD MANAGEMENT (SAVE, LOAD & DELETE) =================
   const handleSaveBoard = async () => {
@@ -1940,12 +2130,12 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
   };
 
   // ================= PER-TAB ISOLATED EXPORTS (.html ONLY) =================
-  const buildSlidesDocumentHtml = () => {
+  const buildSlidesDocumentHtml = (watermarked = isSlidesWatermarked) => {
     const slidesHtml = slides
       .map((s, idx) => {
         const t = SLIDE_THEMES[s.theme || deckTheme] || SLIDE_THEMES.ivory;
         const fontSpec = SLIDE_FONTS[s.fontStyle || slideFontStyle] || SLIDE_FONTS.swiss_sans;
-        const bullets = (s.bullets || []).filter(Boolean);
+        const bullets = (s.bullets || []).map((b) => cleanReportLine(b)).filter(Boolean);
         const bars = Array.isArray(s.chartBars) && s.chartBars.length > 0 ? s.chartBars.slice(0, 5) : [];
         const maxBarVal = Math.max(1, ...bars.map((b) => Number(b.value) || 0));
         const chartHtml = bars.length
@@ -1956,7 +2146,7 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
                   .map((bar) => {
                     const pct = Math.max(12, Math.min(100, Math.round(((Number(bar.value) || 0) / maxBarVal) * 100)));
                     return `<div class="bar-row">
-                      <div class="bar-meta"><span>${escapeHtmlText(bar.label)}</span><span style="color:${t.accentHex}">${escapeHtmlText(String(bar.value))}${escapeHtmlText(bar.unit || '')}</span></div>
+                      <div class="bar-meta"><span>${escapeHtmlText(cleanReportLine(bar.label) || bar.label)}</span><span style="color:${t.accentHex}">${escapeHtmlText(String(bar.value))}${escapeHtmlText(bar.unit || '')}</span></div>
                       <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${t.accentHex}"></div></div>
                     </div>`;
                   })
@@ -1966,14 +2156,15 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
           : '';
         return `
           <section class="deck-slide${idx === 0 ? ' is-active' : ''}" data-index="${idx}" style="background:${t.bgHex};color:${t.textHex};border-color:${t.borderHex};font-family:${fontSpec.cssFamily}">
+            ${watermarked ? `<div class="preview-watermark" aria-hidden="true">PREVIEW</div>` : ''}
             <div class="slide-head">
-              <span class="slide-kicker" style="color:${t.accentHex}">${escapeHtmlText(boardTitle)}</span>
+              <span class="slide-kicker" style="color:${t.accentHex}">${escapeHtmlText(cleanReportLine(boardTitle) || 'Financial Presentation')}</span>
               <span class="slide-count" style="color:${t.mutedHex}">${String(idx + 1).padStart(2, '0')} / ${String(slides.length).padStart(2, '0')}</span>
             </div>
             <div class="slide-main">
               <div class="slide-copy">
-                <h2>${escapeHtmlText(s.title || 'Untitled Slide')}</h2>
-                ${s.subtitle ? `<p class="slide-subtitle" style="color:${t.mutedHex}">${escapeHtmlText(s.subtitle)}</p>` : ''}
+                <h2>${escapeHtmlText(cleanReportLine(s.title) || 'Untitled Slide')}</h2>
+                ${s.subtitle && cleanReportLine(s.subtitle) ? `<p class="slide-subtitle" style="color:${t.mutedHex}">${escapeHtmlText(cleanReportLine(s.subtitle))}</p>` : ''}
                 <div class="card-grid">
                   ${bullets
                     .map(
@@ -1988,10 +2179,10 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
               </div>
               <div class="side-panels">
                 ${
-                  s.metricHighlight
+                  s.metricHighlight && cleanReportLine(s.metricHighlight)
                     ? `<aside class="metric-panel" style="background:${t.cardHex};border-color:${t.borderHex}">
                         <span class="metric-label" style="color:${t.mutedHex}">Key Figure</span>
-                        <div class="metric-value" style="color:${t.accentHex}">${escapeHtmlText(s.metricHighlight)}</div>
+                        <div class="metric-value" style="color:${t.accentHex}">${escapeHtmlText(cleanReportLine(s.metricHighlight))}</div>
                       </aside>`
                     : ''
                 }
@@ -1999,7 +2190,7 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
               </div>
             </div>
             <div class="slide-foot" style="color:${t.mutedHex};border-color:${t.borderHex}">
-              <span>${escapeHtmlText(currentUser?.displayName || collabName || 'Workspace Member')}</span>
+              <span>${escapeHtmlText(currentUser?.displayName || collabName || 'Executive Deck')}</span>
               <span>${escapeHtmlText(t.label)} · ${escapeHtmlText(fontSpec.label)}</span>
             </div>
           </section>`;
@@ -2011,7 +2202,7 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtmlText(boardTitle || 'Financial Presentation')} — Interactive HTML Deck</title>
+  <title>${escapeHtmlText(cleanReportLine(boardTitle) || 'Financial Presentation')}</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -2029,6 +2220,8 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
     .deck-viewport { width: 100%; max-width: 1080px; }
     .deck-slide {
       display: none;
+      position: relative;
+      overflow: hidden;
       width: 100%;
       aspect-ratio: 16 / 9;
       min-height: 460px;
@@ -2040,8 +2233,23 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
       box-shadow: 0 20px 50px rgba(0, 0, 0, 0.06);
     }
     .deck-slide.is-active { display: flex; }
-    .slide-head { display: flex; justify-content: space-between; align-items: center; font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; font-weight: 700; }
-    .slide-main { display: grid; grid-template-columns: 1fr; gap: 24px; margin: auto 0; align-items: center; }
+    .preview-watermark {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 64px;
+      font-weight: 900;
+      letter-spacing: 0.35em;
+      color: rgba(120, 130, 150, 0.14);
+      transform: rotate(-22deg);
+      pointer-events: none;
+      user-select: none;
+      z-index: 0;
+    }
+    .slide-head { position: relative; z-index: 1; display: flex; justify-content: space-between; align-items: center; font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; font-weight: 700; }
+    .slide-main { position: relative; z-index: 1; display: grid; grid-template-columns: 1fr; gap: 24px; margin: auto 0; align-items: center; }
     @media (min-width: 780px) { .slide-main { grid-template-columns: 1fr auto; } }
     h2 { font-size: clamp(24px, 3.2vw, 38px); line-height: 1.12; letter-spacing: -0.025em; margin: 0 0 10px; font-weight: 800; }
     .slide-subtitle { font-size: 15px; line-height: 1.5; margin: 0 0 22px; max-width: 680px; }
@@ -2059,7 +2267,7 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
     .bar-meta { display: flex; justify-content: space-between; font-size: 11px; font-weight: 600; margin-bottom: 3px; }
     .bar-track { width: 100%; height: 6px; border-radius: 999px; background: rgba(120,120,140,0.16); overflow: hidden; }
     .bar-fill { height: 100%; border-radius: 999px; }
-    .slide-foot { display: flex; justify-content: space-between; font-size: 11px; padding-top: 14px; border-top: 1px solid #E5E5E5; }
+    .slide-foot { position: relative; z-index: 1; display: flex; justify-content: space-between; font-size: 11px; padding-top: 14px; border-top: 1px solid #E5E5E5; }
     .controls {
       position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
       display: flex; align-items: center; gap: 12px;
@@ -2120,7 +2328,7 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
   const handleDownloadSlidesHtml = () => {
     setSlideExportMenuOpen(false);
     const safeName = (boardTitle || 'presentation').replace(/[^a-zA-Z0-9_-]/g, '-');
-    triggerFileDownload(buildSlidesDocumentHtml(), `${safeName}-presentation.html`, 'text/html');
+    triggerFileDownload(buildSlidesDocumentHtml(isSlidesWatermarked), `${safeName}-presentation.html`, 'text/html');
     logAnalyticsEvent('vision_collab', 'vision', `export_html:${slides.length}_slides`);
     showToast('Downloaded interactive HTML presentation (.html).');
   };
@@ -2133,7 +2341,8 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
       deckTheme,
       slideFontStyle,
       SLIDE_THEMES,
-      currentUser?.displayName || collabName || 'Workspace Member'
+      currentUser?.displayName || collabName || 'Workspace Member',
+      { watermarked: isSlidesWatermarked }
     );
     logAnalyticsEvent('vision_collab', 'vision', `export_pdf:${slides.length}_slides`);
     showToast('Downloaded widescreen PDF deck (.pdf).');
@@ -2149,7 +2358,8 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
         deckTheme,
         slideFontStyle,
         SLIDE_THEMES,
-        currentUser?.displayName || collabName || 'Workspace Member'
+        currentUser?.displayName || collabName || 'Workspace Member',
+        { watermarked: isSlidesWatermarked }
       );
       logAnalyticsEvent('vision_collab', 'vision', `export_pptx:${slides.length}_slides`);
       showToast('Downloaded PowerPoint deck (.pptx).');
@@ -2162,7 +2372,7 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
 
   const handleDownloadSlidesMarkdown = () => {
     setSlideExportMenuOpen(false);
-    exportSlidesAsMarkdown(slides, boardTitle);
+    exportSlidesAsMarkdown(slides, boardTitle, { watermarked: isSlidesWatermarked });
     logAnalyticsEvent('vision_collab', 'vision', `export_md:${slides.length}_slides`);
     showToast('Downloaded presentation outline (.md).');
   };
@@ -2201,9 +2411,9 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
     const nodesSvg = nodes
       .map((node) => {
         const accent = NODE_COLORS[node.color]?.accentHex || '#4F46E5';
-        const title = escapeHtmlText((node.label || '').slice(0, 34));
-        const note = escapeHtmlText((node.notes || '').slice(0, 56));
-        const tag = escapeHtmlText((node.metricTag || node.shape || 'Node').slice(0, 18));
+        const title = escapeHtmlText((cleanReportLine(node.label) || '').slice(0, 34));
+        const note = escapeHtmlText((cleanReportLine(node.notes) || '').slice(0, 56));
+        const tag = escapeHtmlText((cleanReportLine(node.metricTag) || node.shape || 'Node').slice(0, 18));
         return `
         <g transform="translate(${node.x - minX}, ${node.y - minY})">
           <rect x="0" y="0" width="224" height="94" rx="14" fill="#FFFFFF" stroke="${accent}" stroke-width="2" />
@@ -2215,11 +2425,16 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
       })
       .join('\n');
 
+    const watermarkSvg = isMapWatermarked
+      ? `<text x="${width - 24}" y="${height - 18}" text-anchor="end" font-family="monospace" font-size="12" font-weight="700" fill="#94A3B8" opacity="0.65">PREVIEW</text>`
+      : '';
+
     const svgDoc = `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
   <rect width="100%" height="100%" fill="#F8FAFC" />
   ${edgesSvg}
   ${nodesSvg}
+  ${watermarkSvg}
 </svg>`;
     const safeName = (boardTitle || 'mind-map').replace(/[^a-zA-Z0-9_-]/g, '-');
     triggerFileDownload(svgDoc, `${safeName}-mindmap.svg`, 'image/svg+xml');
@@ -2230,11 +2445,11 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
   const handleExportMindMapMarkdown = () => {
     setMapExportMenuOpen(false);
     const mdLines: string[] = [
-      `# ${boardTitle || 'Mind Map'}`,
+      cleanReportLine(boardTitle) || 'Mind Map',
       `Exported: ${new Date().toLocaleString()}`,
       '',
       ...nodes.map(
-        (n) => `- **${n.label}**${n.metricTag ? ` [${n.metricTag}]` : ''}${n.notes ? ` — ${n.notes}` : ''}`
+        (n) => `- ${cleanReportLine(n.label)}${n.metricTag ? ` [${cleanReportLine(n.metricTag)}]` : ''}${n.notes ? ` — ${cleanReportLine(n.notes)}` : ''}`
       ),
     ];
     const safeName = (boardTitle || 'mind-map').replace(/[^a-zA-Z0-9_-]/g, '-');
@@ -2273,7 +2488,8 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
 
   // ================= MIND MAP INTERACTION (UNBOUNDED AUTO-EXPANDING GRAPH + PAN + FIT) =================
   const handleNodePointerDown = (e: React.PointerEvent, node: MindMapNode) => {
-    if ((e.target as HTMLElement).closest('input, textarea, select, button')) return;
+    const targetEl = e.target instanceof Element ? e.target : (e.target as Node | null)?.parentElement;
+    if (targetEl?.closest?.('input, textarea, select, button')) return;
     e.stopPropagation();
     try {
       (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
@@ -2555,7 +2771,8 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
       visualInputRef.current?.focus();
       return;
     }
-    if (!trackEngagement('Concept Visual Render')) return;
+    const visualRun = consumeFeatureRun('Concept Visual Render');
+    if (!visualRun.allowed) return;
 
     stopVisualPolling();
     if (activeJobIdRef.current) {
@@ -4898,7 +5115,10 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
                                 <div className="flex items-center justify-between text-[10px] font-mono text-neutral-400">
                                   <span className="font-bold text-sky-300">{m.senderName}</span>
                                   <span>
-                                    {new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                    {(() => {
+                                      const d = new Date(m.createdAt);
+                                      return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                                    })()}
                                   </span>
                                 </div>
                                 <p className="text-xs text-neutral-100 leading-snug break-words">{m.text}</p>
@@ -5089,7 +5309,10 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
                                     {n.kind} &bull; {n.author}
                                   </span>
                                   <span>
-                                    {new Date(n.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                    {(() => {
+                                      const d = new Date(n.createdAt);
+                                      return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                                    })()}
                                   </span>
                                 </div>
                                 <p className="text-xs text-neutral-200">{n.text}</p>

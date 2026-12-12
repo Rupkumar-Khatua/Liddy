@@ -73,11 +73,9 @@ const getFeatureStripItems = (paymentRegion: 'IN' | 'INTL'): Array<{
     {
       num: '07',
       windowId: 'pricing',
-      title: isIndia ? 'India Access Plans' : 'Global Access Plans',
-      meta: isIndia ? '₹49 · ₹149 · ₹999' : '$2 · $9 · $20',
-      summary: isIndia
-        ? 'Free dashboard with 5 AI tries, ₹49 Day Pass, ₹149/mo or ₹999/yr via instant UPI.'
-        : 'Free dashboard with 5 AI tries, $2 Day Pass, $9/mo or $20/yr via PayPal.',
+      title: 'USD Plans & Lifetime Access',
+      meta: '$15 · $39 · $119 · $999',
+      summary: 'Starter free dashboard with 5 AI tries, Plus ($15/mo), Growth ($39/3mo), Apex ($119/yr — 34% off) or Enterprise ($999) via PayPal.',
       accentGradient: 'from-violet-500 to-purple-500',
     },
   ];
@@ -401,16 +399,14 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onNavigateWindow }) =>
           <div className="lg:col-span-7 rounded-3xl bg-neutral-950 text-white border border-white/10 p-7 flex flex-col justify-between gap-6">
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs font-mono text-sky-400">
-                <span>{isIndia ? 'India UPI Billing' : 'International PayPal Billing'}</span>
+                <span>USD Checkout · Cancel Anytime</span>
                 <span>Current Plan: {planTier.toUpperCase()}</span>
               </div>
               <h3 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
-                Free Daily Workspace. Flexible Day Pass, Monthly or Yearly Pro.
+                Free Daily Workspace. Flexible Monthly, Annual Savings or Lifetime Ownership.
               </h3>
               <p className="text-sm text-neutral-300 leading-relaxed">
-                {isIndia
-                  ? 'Starter Free keeps your Dashboard, daily expense log and stock portfolio open forever plus 5 free tries across AI & Studio tools. Unlock unlimited access anytime with ₹49 Day Pass, ₹149/mo or ₹999/yr via instant UPI.'
-                  : 'Starter Free keeps your Dashboard, daily expense log and stock portfolio open forever plus 5 free tries across AI & Studio tools. Unlock unlimited access anytime with $2 Day Pass, $9/mo or $20/yr via PayPal.'}
+                Starter keeps your Dashboard, daily expense log and stock portfolio open forever plus 5 free tries across AI &amp; Studio tools. Upgrade anytime with Plus ($15/mo), Growth ($39/3mo), Apex ($119/yr — save 34%), or Enterprise ($999 one-time) via PayPal.
               </p>
             </div>
 
@@ -419,9 +415,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onNavigateWindow }) =>
                 <p className="font-mono text-sky-400">Verified Checkout</p>
                 <p className="font-bold text-sm mt-1">Instant Invoice via Gmail</p>
                 <p className="text-neutral-400 mt-1">
-                  {isIndia
-                    ? 'Every confirmed UPI order delivers a formatted invoice receipt.'
-                    : 'Every confirmed PayPal order delivers a formatted invoice receipt.'}
+                  Every confirmed PayPal USD order delivers a formatted tax &amp; billing invoice receipt.
                 </p>
               </div>
               <div className="p-4 rounded-2xl bg-white/5 border border-white/10">

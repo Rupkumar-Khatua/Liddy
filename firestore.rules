@@ -63,7 +63,7 @@ service cloud.firestore {
         && data.currencyPlacement in ['before', 'after']
         && (!('themeMode' in data) || data.themeMode in ['system', 'light', 'dark'])
         && (!('currentLanguage' in data) || (data.currentLanguage is string && data.currentLanguage.size() >= 2 && data.currentLanguage.size() <= 16))
-        && (!('planTier' in data) || data.planTier in ['free', 'day', 'pro', 'team'])
+        && (!('planTier' in data) || data.planTier in ['free', 'pro', 'enterprise'])
         && (!('planExpiresAt' in data) || (data.planExpiresAt is string && data.planExpiresAt.size() <= 64))
         && (!('adFree' in data) || data.adFree is bool)
         && (!('organizationId' in data) || (data.organizationId is string && data.organizationId.size() <= 128))
@@ -89,7 +89,7 @@ service cloud.firestore {
 
     function isValidInvoice(data, userId) {
       return data.keys().hasAll(['userId', 'invoiceNumber', 'date', 'clientName', 'industry', 'items', 'subtotal', 'taxTotal', 'discountTotal', 'grandTotal', 'currency', 'paymentStatus', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'invoiceNumber', 'date', 'dueDate', 'senderName', 'senderDetails', 'senderTaxId', 'clientName', 'clientDetails', 'clientEmail', 'clientTaxId', 'industry', 'templateStyle', 'paperFormat', 'items', 'subtotal', 'taxTotal', 'discountTotal', 'grandTotal', 'currency', 'notes', 'upiId', 'payeeName', 'paypalId', 'paymentRegion', 'paymentStatus', 'paidAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'invoiceNumber', 'date', 'dueDate', 'senderName', 'senderDetails', 'senderTaxId', 'clientName', 'clientDetails', 'clientEmail', 'clientTaxId', 'industry', 'templateStyle', 'paperFormat', 'items', 'subtotal', 'taxTotal', 'discountTotal', 'grandTotal', 'currency', 'notes', 'upiId', 'payeeName', 'paypalId', 'paypalOrderId', 'paymentRegion', 'paymentStatus', 'paidAt', 'createdAt', 'updatedAt'])
         && data.userId is string && data.userId == userId && data.userId == request.auth.uid
         && data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 64
         && data.date is string && data.date.size() >= 4 && data.date.size() <= 32
@@ -115,6 +115,7 @@ service cloud.firestore {
         && (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 120))
         && (!('payeeName' in data) || (data.payeeName is string && data.payeeName.size() <= 120))
         && (!('paypalId' in data) || (data.paypalId is string && data.paypalId.size() <= 254))
+        && (!('paypalOrderId' in data) || (data.paypalOrderId is string && data.paypalOrderId.size() <= 120))
         && (!('paymentRegion' in data) || data.paymentRegion in ['IN', 'INTL'])
         && data.paymentStatus in ['unpaid', 'paid', 'pending']
         && (!('paidAt' in data) || (data.paidAt is string && data.paidAt.size() <= 64))
@@ -177,21 +178,25 @@ service cloud.firestore {
 
     function isValidGatewayPayment(data, paymentId) {
       return data.keys().hasAll(['paymentId', 'userId', 'planTier', 'billingCycle', 'region', 'currency', 'amount', 'amountUsdEquivalent', 'paymentRail', 'connector', 'status', 'referenceCode', 'createdAt'])
-        && data.keys().hasOnly(['paymentId', 'userId', 'userEmail', 'userName', 'planTier', 'billingCycle', 'region', 'currency', 'amount', 'amountUsdEquivalent', 'paymentRail', 'connector', 'status', 'referenceCode', 'createdAt'])
+        && data.keys().hasOnly(['paymentId', 'userId', 'userEmail', 'userName', 'planTier', 'billingCycle', 'region', 'currency', 'amount', 'amountUsdEquivalent', 'paymentRail', 'connector', 'status', 'referenceCode', 'utrReference', 'promoCodeUsed', 'reviewedBy', 'reviewedAt', 'createdAt'])
         && data.paymentId is string && data.paymentId == paymentId && isValidId(data.paymentId)
-        && data.userId is string && data.userId == request.auth.uid && isValidId(data.userId)
+        && data.userId is string && (data.userId == request.auth.uid || isAdmin()) && isValidId(data.userId)
         && (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 254))
         && (!('userName' in data) || (data.userName is string && data.userName.size() <= 120))
-        && data.planTier in ['free', 'day', 'pro', 'team']
-        && data.billingCycle in ['daily', 'monthly', 'annual']
+        && data.planTier in ['free', 'pro', 'enterprise']
+        && data.billingCycle in ['monthly', 'quarterly', 'annual', 'lifetime']
         && data.region in ['IN', 'INTL']
         && data.currency in ['INR', 'USD', 'EUR', 'GBP']
         && (data.amount is int || data.amount is float) && data.amount >= 0 && data.amount <= 10000000
         && (data.amountUsdEquivalent is int || data.amountUsdEquivalent is float) && data.amountUsdEquivalent >= 0 && data.amountUsdEquivalent <= 1000000
-        && data.paymentRail in ['UPI_QR', 'UPI_ID', 'PAYPAL', 'CARD', 'WALLET']
+        && data.paymentRail in ['DIRECT_UPI', 'PROMO_KEY', 'UPI_QR', 'UPI_ID', 'RAZORPAY_UPI', 'PAYPAL', 'CARD', 'WALLET']
         && data.connector is string && data.connector.size() >= 1 && data.connector.size() <= 80
-        && data.status in ['succeeded', 'processing', 'requires_action', 'failed']
+        && data.status in ['succeeded', 'processing', 'requires_action', 'pending_review', 'rejected', 'failed']
         && data.referenceCode is string && data.referenceCode.size() >= 1 && data.referenceCode.size() <= 120
+        && (!('utrReference' in data) || (data.utrReference is string && data.utrReference.size() <= 64))
+        && (!('promoCodeUsed' in data) || (data.promoCodeUsed is string && data.promoCodeUsed.size() <= 64))
+        && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 128))
+        && (!('reviewedAt' in data) || data.reviewedAt is timestamp)
         && data.createdAt is timestamp;
     }
 
@@ -232,8 +237,9 @@ service cloud.firestore {
 
     function isValidPlatformPayoutPrivate(data) {
       return data.keys().hasAll(['payeeName', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['upiId', 'payeeName', 'bankName', 'accountHolder', 'accountNumber', 'ifscCode', 'paypalEnabled', 'paypalEnvironment', 'paypalClientId', 'paypalClientSecret', 'paypalMerchantEmail', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['upiId', 'directUpiEnabled', 'payeeName', 'bankName', 'accountHolder', 'accountNumber', 'ifscCode', 'paypalEnabled', 'paypalEnvironment', 'paypalClientId', 'paypalClientSecret', 'paypalMerchantEmail', 'razorpayEnabled', 'razorpayEnvironment', 'razorpayKeyId', 'razorpayKeySecret', 'razorpayWebhookSecret', 'updatedBy', 'updatedAt'])
         && (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 120))
+        && (!('directUpiEnabled' in data) || data.directUpiEnabled is bool)
         && data.payeeName is string && data.payeeName.size() >= 1 && data.payeeName.size() <= 120
         && (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 120))
         && (!('accountHolder' in data) || (data.accountHolder is string && data.accountHolder.size() <= 120))
@@ -244,14 +250,20 @@ service cloud.firestore {
         && (!('paypalClientId' in data) || (data.paypalClientId is string && data.paypalClientId.size() <= 200))
         && (!('paypalClientSecret' in data) || (data.paypalClientSecret is string && data.paypalClientSecret.size() <= 200))
         && (!('paypalMerchantEmail' in data) || (data.paypalMerchantEmail is string && data.paypalMerchantEmail.size() <= 254))
+        && (!('razorpayEnabled' in data) || data.razorpayEnabled is bool)
+        && (!('razorpayEnvironment' in data) || data.razorpayEnvironment in ['test', 'live'])
+        && (!('razorpayKeyId' in data) || (data.razorpayKeyId is string && data.razorpayKeyId.size() <= 200))
+        && (!('razorpayKeySecret' in data) || (data.razorpayKeySecret is string && data.razorpayKeySecret.size() <= 200))
+        && (!('razorpayWebhookSecret' in data) || (data.razorpayWebhookSecret is string && data.razorpayWebhookSecret.size() <= 200))
         && data.updatedBy is string && data.updatedBy == request.auth.uid
         && data.updatedAt is timestamp;
     }
 
     function isValidPlatformPayoutPublic(data) {
       return data.keys().hasAll(['payeeName', 'hasPayoutConfigured', 'updatedAt'])
-        && data.keys().hasOnly(['upiId', 'payeeName', 'bankName', 'accountNumberLast4', 'paypalEnabled', 'paypalEnvironment', 'paypalClientId', 'paypalMerchantEmail', 'hasPaypalConfigured', 'hasPayoutConfigured', 'updatedAt'])
+        && data.keys().hasOnly(['upiId', 'directUpiEnabled', 'payeeName', 'bankName', 'accountNumberLast4', 'paypalEnabled', 'paypalEnvironment', 'paypalClientId', 'paypalMerchantEmail', 'hasPaypalConfigured', 'razorpayEnabled', 'razorpayEnvironment', 'razorpayKeyId', 'hasRazorpayConfigured', 'hasPayoutConfigured', 'updatedAt'])
         && (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 120))
+        && (!('directUpiEnabled' in data) || data.directUpiEnabled is bool)
         && data.payeeName is string && data.payeeName.size() >= 1 && data.payeeName.size() <= 120
         && (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 120))
         && (!('accountNumberLast4' in data) || (data.accountNumberLast4 is string && data.accountNumberLast4.size() <= 8))
@@ -260,7 +272,105 @@ service cloud.firestore {
         && (!('paypalClientId' in data) || (data.paypalClientId is string && data.paypalClientId.size() <= 200))
         && (!('paypalMerchantEmail' in data) || (data.paypalMerchantEmail is string && data.paypalMerchantEmail.size() <= 254))
         && (!('hasPaypalConfigured' in data) || data.hasPaypalConfigured is bool)
+        && (!('razorpayEnabled' in data) || data.razorpayEnabled is bool)
+        && (!('razorpayEnvironment' in data) || data.razorpayEnvironment in ['test', 'live'])
+        && (!('razorpayKeyId' in data) || (data.razorpayKeyId is string && data.razorpayKeyId.size() <= 200))
+        && (!('hasRazorpayConfigured' in data) || data.hasRazorpayConfigured is bool)
         && data.hasPayoutConfigured is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformNotificationsPrivate(data) {
+      return data.keys().hasAll(['emailProvider', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['emailProvider', 'resendApiKey', 'smtpHost', 'smtpPort', 'smtpSecure', 'smtpUser', 'smtpPass', 'emailFrom', 'ntfyEnabled', 'ntfyServerUrl', 'ntfyTopic', 'telegramEnabled', 'telegramBotToken', 'telegramChatId', 'updatedBy', 'updatedAt'])
+        && data.emailProvider in ['none', 'gmail_smtp', 'smtp', 'resend']
+        && (!('resendApiKey' in data) || (data.resendApiKey is string && data.resendApiKey.size() <= 250))
+        && (!('smtpHost' in data) || (data.smtpHost is string && data.smtpHost.size() <= 200))
+        && (!('smtpPort' in data) || (data.smtpPort is number && data.smtpPort >= 0 && data.smtpPort <= 65535))
+        && (!('smtpSecure' in data) || data.smtpSecure is bool)
+        && (!('smtpUser' in data) || (data.smtpUser is string && data.smtpUser.size() <= 254))
+        && (!('smtpPass' in data) || (data.smtpPass is string && data.smtpPass.size() <= 250))
+        && (!('emailFrom' in data) || (data.emailFrom is string && data.emailFrom.size() <= 254))
+        && (!('ntfyEnabled' in data) || data.ntfyEnabled is bool)
+        && (!('ntfyServerUrl' in data) || (data.ntfyServerUrl is string && data.ntfyServerUrl.size() <= 254))
+        && (!('ntfyTopic' in data) || (data.ntfyTopic is string && data.ntfyTopic.size() <= 128))
+        && (!('telegramEnabled' in data) || data.telegramEnabled is bool)
+        && (!('telegramBotToken' in data) || (data.telegramBotToken is string && data.telegramBotToken.size() <= 200))
+        && (!('telegramChatId' in data) || (data.telegramChatId is string && data.telegramChatId.size() <= 120))
+        && data.updatedBy is string && data.updatedBy == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformNotificationsPublic(data) {
+      return data.keys().hasAll(['emailProvider', 'hasEmailConfigured', 'updatedAt'])
+        && data.keys().hasOnly(['emailProvider', 'hasEmailConfigured', 'hasResendConfigured', 'hasSmtpConfigured', 'emailFrom', 'ntfyEnabled', 'hasNtfyConfigured', 'telegramEnabled', 'hasTelegramConfigured', 'updatedAt'])
+        && data.emailProvider in ['none', 'gmail_smtp', 'smtp', 'resend']
+        && data.hasEmailConfigured is bool
+        && (!('hasResendConfigured' in data) || data.hasResendConfigured is bool)
+        && (!('hasSmtpConfigured' in data) || data.hasSmtpConfigured is bool)
+        && (!('emailFrom' in data) || (data.emailFrom is string && data.emailFrom.size() <= 254))
+        && (!('ntfyEnabled' in data) || data.ntfyEnabled is bool)
+        && (!('hasNtfyConfigured' in data) || data.hasNtfyConfigured is bool)
+        && (!('telegramEnabled' in data) || data.telegramEnabled is bool)
+        && (!('hasTelegramConfigured' in data) || data.hasTelegramConfigured is bool)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformAiRuntimePrivate(data) {
+      return data.keys().hasAll(['preferredProvider', 'ollamaEnabled', 'ollamaBaseUrl', 'ollamaModel', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['preferredProvider', 'ollamaEnabled', 'ollamaBaseUrl', 'ollamaModel', 'ollamaVisionModel', 'updatedBy', 'updatedAt'])
+        && data.preferredProvider in ['auto', 'gemini', 'ollama', 'groq', 'openrouter']
+        && data.ollamaEnabled is bool
+        && data.ollamaBaseUrl is string && data.ollamaBaseUrl.size() <= 256
+        && data.ollamaModel is string && data.ollamaModel.size() >= 1 && data.ollamaModel.size() <= 120
+        && (!('ollamaVisionModel' in data) || (data.ollamaVisionModel is string && data.ollamaVisionModel.size() <= 120))
+        && data.updatedBy is string && data.updatedBy == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformAiRuntimePublic(data) {
+      return data.keys().hasAll(['preferredProvider', 'ollamaEnabled', 'ollamaModel', 'updatedAt'])
+        && data.keys().hasOnly(['preferredProvider', 'ollamaEnabled', 'ollamaModel', 'updatedAt'])
+        && data.preferredProvider in ['auto', 'gemini', 'ollama', 'groq', 'openrouter']
+        && data.ollamaEnabled is bool
+        && data.ollamaModel is string && data.ollamaModel.size() >= 1 && data.ollamaModel.size() <= 120
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPromoKey(data, codeId) {
+      return data.keys().hasAll(['code', 'planTier', 'billingCycle', 'maxUses', 'usedCount', 'active', 'createdAt'])
+        && data.keys().hasOnly(['code', 'planTier', 'billingCycle', 'maxUses', 'usedCount', 'active', 'note', 'createdBy', 'createdAt'])
+        && data.code is string && data.code == codeId && isValidId(data.code)
+        && data.planTier in ['pro', 'enterprise']
+        && data.billingCycle in ['monthly', 'quarterly', 'annual', 'lifetime']
+        && (data.maxUses is int || data.maxUses is float) && data.maxUses >= 1 && data.maxUses <= 10000
+        && (data.usedCount is int || data.usedCount is float) && data.usedCount >= 0 && data.usedCount <= 10000
+        && data.active is bool
+        && (!('note' in data) || (data.note is string && data.note.size() <= 200))
+        && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 128))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPlatformAdSensePrivate(data) {
+      return data.keys().hasAll(['enabled', 'autoAds', 'clientId', 'landingSlotId', 'workspaceSlotId', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['enabled', 'autoAds', 'clientId', 'landingSlotId', 'workspaceSlotId', 'updatedBy', 'updatedAt'])
+        && data.enabled is bool
+        && data.autoAds is bool
+        && data.clientId is string && data.clientId.size() <= 64
+        && data.landingSlotId is string && data.landingSlotId.size() <= 64
+        && data.workspaceSlotId is string && data.workspaceSlotId.size() <= 64
+        && data.updatedBy is string && data.updatedBy == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformAdSensePublic(data) {
+      return data.keys().hasAll(['enabled', 'autoAds', 'clientId', 'landingSlotId', 'workspaceSlotId', 'updatedAt'])
+        && data.keys().hasOnly(['enabled', 'autoAds', 'clientId', 'landingSlotId', 'workspaceSlotId', 'updatedAt'])
+        && data.enabled is bool
+        && data.autoAds is bool
+        && data.clientId is string && data.clientId.size() <= 64
+        && data.landingSlotId is string && data.landingSlotId.size() <= 64
+        && data.workspaceSlotId is string && data.workspaceSlotId.size() <= 64
         && data.updatedAt is timestamp;
     }
 
@@ -341,18 +451,19 @@ service cloud.firestore {
 
     function isValidMcpConnector(data, userId, connectorId) {
       return data.keys().hasAll(['connectorId', 'userId', 'name', 'slug', 'providerType', 'category', 'transport', 'status', 'enabled', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['connectorId', 'userId', 'name', 'slug', 'providerType', 'category', 'description', 'endpointUrl', 'transport', 'authType', 'authCredentialMasked', 'toolsList', 'status', 'enabled', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['connectorId', 'userId', 'name', 'slug', 'providerType', 'category', 'description', 'endpointUrl', 'transport', 'authType', 'authCredentialMasked', 'accountEmail', 'toolsList', 'status', 'enabled', 'createdAt', 'updatedAt'])
         && data.connectorId is string && data.connectorId == connectorId && isValidId(data.connectorId)
         && data.userId is string && data.userId == userId && data.userId == request.auth.uid && isValidId(data.userId)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 120
-        && data.providerType in ['builtin', 'catalog', 'custom']
+        && data.providerType in ['builtin', 'oauth', 'catalog', 'custom']
         && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
         && (!('description' in data) || (data.description is string && data.description.size() <= 400))
         && (!('endpointUrl' in data) || (data.endpointUrl is string && data.endpointUrl.size() <= 512))
-        && data.transport in ['builtin', 'http', 'sse']
-        && (!('authType' in data) || data.authType in ['none', 'bearer', 'api_key'])
+        && data.transport in ['builtin', 'oauth', 'http', 'sse']
+        && (!('authType' in data) || data.authType in ['none', 'bearer', 'api_key', 'oauth'])
         && (!('authCredentialMasked' in data) || (data.authCredentialMasked is string && data.authCredentialMasked.size() <= 120))
+        && (!('accountEmail' in data) || (data.accountEmail is string && data.accountEmail.size() <= 254))
         && (!('toolsList' in data) || (data.toolsList is list && data.toolsList.size() <= 40 && (data.toolsList.size() == 0 || data.toolsList[0] is string)))
         && data.status in ['connected', 'disconnected', 'error']
         && data.enabled is bool
@@ -378,17 +489,31 @@ service cloud.firestore {
       allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
 
       match /preferences/{prefId} {
-        allow get: if isValidId(userId) && isValidId(prefId) && isOwner(userId);
-        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
-        allow create: if isValidId(userId) && isValidId(prefId) && isOwner(userId)
+        allow get: if isValidId(userId) && isValidId(prefId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isAdmin();
+        allow create: if isValidId(userId) && isValidId(prefId)
           && isValidUserPreferences(incoming(), userId)
           && incoming().updatedAt == request.time
+          && (
+            isAdmin() || (
+              isOwner(userId)
+              && (!('planTier' in incoming()) || incoming().planTier == 'free')
+              && (!('adFree' in incoming()) || incoming().adFree == false)
+              && !('planExpiresAt' in incoming())
+              && !('organizationId' in incoming())
+            )
+          )
           && isNotBlocked();
-        allow update: if isValidId(userId) && isValidId(prefId) && isOwner(userId)
+        allow update: if isValidId(userId) && isValidId(prefId)
           && isValidUserPreferences(incoming(), userId)
           && incoming().userId == existing().userId
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['watchlist', 'currencySymbol', 'currencyPlacement', 'themeMode', 'currentLanguage', 'planTier', 'planExpiresAt', 'adFree', 'organizationId', 'updatedAt'])
+          && (
+            isAdmin() || (
+              isOwner(userId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['watchlist', 'currencySymbol', 'currencyPlacement', 'themeMode', 'currentLanguage', 'updatedAt'])
+            )
+          )
           && isNotBlocked();
         allow delete: if isValidId(userId) && isValidId(prefId) && isOwner(userId);
       }
@@ -422,7 +547,7 @@ service cloud.firestore {
           && incoming().userId == existing().userId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['dueDate', 'senderName', 'senderDetails', 'senderTaxId', 'clientName', 'clientDetails', 'clientEmail', 'clientTaxId', 'templateStyle', 'paperFormat', 'items', 'subtotal', 'taxTotal', 'discountTotal', 'grandTotal', 'notes', 'upiId', 'payeeName', 'paypalId', 'paymentRegion', 'paymentStatus', 'paidAt', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['dueDate', 'senderName', 'senderDetails', 'senderTaxId', 'clientName', 'clientDetails', 'clientEmail', 'clientTaxId', 'templateStyle', 'paperFormat', 'items', 'subtotal', 'taxTotal', 'discountTotal', 'grandTotal', 'notes', 'upiId', 'payeeName', 'paypalId', 'paypalOrderId', 'paymentRegion', 'paymentStatus', 'paidAt', 'updatedAt']);
         allow delete: if isValidId(userId) && isValidId(invoiceId) && isOwner(userId);
       }
 
@@ -516,7 +641,7 @@ service cloud.firestore {
           && incoming().userId == existing().userId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'description', 'endpointUrl', 'transport', 'authType', 'authCredentialMasked', 'toolsList', 'status', 'enabled', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'description', 'endpointUrl', 'transport', 'authType', 'authCredentialMasked', 'accountEmail', 'toolsList', 'status', 'enabled', 'updatedAt'])
           && isNotBlocked();
         allow delete: if isValidId(userId) && isValidId(connectorId) && isOwner(userId);
       }
@@ -528,7 +653,14 @@ service cloud.firestore {
       allow list: if isAdmin() || (isSignedIn() && resource.data.ownerUserId == request.auth.uid);
       allow create: if isValidId(orgId) && isSignedIn()
         && isValidOrganization(incoming(), orgId)
-        && (isAdmin() || incoming().ownerUserId == request.auth.uid)
+        && (
+          isAdmin() || (
+            incoming().ownerUserId == request.auth.uid
+            && incoming().planTier == 'free'
+            && incoming().monthlyRevenueUsd == 0
+            && incoming().status in ['active', 'trial']
+          )
+        )
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(orgId) && isSignedIn()
@@ -551,14 +683,27 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // 7. Hyperswitch Payment Records (Owner Read/Create, Admin Audit)
+    // 7. Payment Records (Owner Read/Pending-Create Only; Admin & Server Handle Verified Captures)
     match /payments/{paymentId} {
       allow get: if isValidId(paymentId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
       allow create: if isValidId(paymentId) && isSignedIn()
         && isValidGatewayPayment(incoming(), paymentId)
-        && incoming().createdAt == request.time;
-      allow update, delete: if false;
+        && incoming().createdAt == request.time
+        && (
+          isAdmin() || (
+            incoming().userId == request.auth.uid
+            && incoming().status in ['pending_review', 'requires_action', 'processing']
+            && !('reviewedBy' in incoming())
+            && !('reviewedAt' in incoming())
+          )
+        );
+      allow update: if isValidId(paymentId) && isAdmin()
+        && isValidGatewayPayment(incoming(), paymentId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'reviewedAt'])
+        && incoming().reviewedBy == request.auth.uid
+        && incoming().reviewedAt == request.time;
+      allow delete: if false;
     }
 
     // 8. Vision Ideation Boards (Owner & Authenticated Workspace Sync)
@@ -625,7 +770,73 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // 12. Administrator User Access Control (Revoke Sessions & Block Accounts)
+    // 11B. Platform Email & SMS Notifications Configuration (Admin-Only Secrets + Signed-In Availability Flags)
+    match /platform_config/notifications {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidPlatformNotificationsPrivate(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    match /platform_config/notifications_public {
+      allow get: if isSignedIn();
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidPlatformNotificationsPublic(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    // 11C. Platform Free AI Runtime Routing Configuration
+    match /platform_config/ai_runtime {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidPlatformAiRuntimePrivate(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    match /platform_config/ai_runtime_public {
+      allow get: if isSignedIn();
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidPlatformAiRuntimePublic(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    // 11D. Platform Google AdSense Configuration (Admin Write + Public Slot IDs for Free Tier)
+    match /platform_config/adsense {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidPlatformAdSensePrivate(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    match /platform_config/adsense_public {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidPlatformAdSensePublic(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    // 12. Admin-Managed Free Promo Keys
+    match /promo_keys/{codeId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(codeId) && isAdmin()
+        && isValidPromoKey(incoming(), codeId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(codeId) && isAdmin()
+        && isValidPromoKey(incoming(), codeId)
+        && incoming().code == existing().code;
+      allow delete: if isValidId(codeId) && isAdmin();
+    }
+
+    // 13. Administrator User Access Control (Revoke Sessions & Block Accounts)
     match /user_access/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();

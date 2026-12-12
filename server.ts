@@ -1,14 +1,57 @@
 import express from 'express';
+import crypto from 'crypto';
+import dns from 'dns';
 import fs from 'fs';
 import http from 'http';
+import net from 'net';
+import nodemailer from 'nodemailer';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { GoogleGenAI, Type, Modality, ThinkingLevel, type LiveServerMessage, type FunctionDeclaration } from '@google/genai';
-import { CURATED_FINANCE_SKILLS, MCP_CONNECTOR_TEMPLATES } from './services/agentExtensionsData';
+import {
+  GoogleGenAI,
+  Type,
+  Modality,
+  ThinkingLevel,
+  Behavior,
+  InteractionStatus,
+  type LiveServerMessage,
+  type FunctionDeclaration,
+} from '@google/genai';
+import { CURATED_FINANCE_SKILLS } from './services/agentExtensionsData.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const DATA_DIR = path.join(process.cwd(), '.liddy_data');
+function ensureDataDir(): void {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    }
+  } catch (err) {
+    console.warn('[DataDir] Unable to initialize .liddy_data directory:', err);
+  }
+}
+
+function migrateRootJsonToDataDir(rootFileName: string, destFileName: string): string {
+  ensureDataDir();
+  const rootPath = path.join(process.cwd(), rootFileName);
+  const destPath = path.join(DATA_DIR, destFileName);
+  try {
+    if (fs.existsSync(rootPath)) {
+      if (!fs.existsSync(destPath)) {
+        fs.copyFileSync(rootPath, destPath);
+      }
+      fs.unlinkSync(rootPath);
+    }
+  } catch (err) {
+    console.warn(`[DataDir] Migration notice for ${rootFileName}:`, err);
+  }
+  return destPath;
+}
+
+ensureDataDir();
 
 function loadFirebaseWebApiKey(): string {
   try {
@@ -25,17 +68,305 @@ function loadFirebaseWebApiKey(): string {
 
 const FIREBASE_WEB_API_KEY = loadFirebaseWebApiKey();
 
+const UNSOLICITED_SERVER_BRAND_PATTERNS: RegExp[] = [
+  /Compiled automatically by Liddy AI CFO Agent/gi,
+  /Autonomous CFO Audit\s*&\s*Document Intelligence/gi,
+  /LIDDY AI CFO\s*[|—-]\s*FINANCIAL INTELLIGENCE BRIEF/gi,
+  /LIDDY AI CFO\s*[|—-]\s*CONTINUATION/gi,
+  /Liddy Financial Workspace\s*[|—-]\s*Confidential Executive Report/gi,
+  /\s*[·•-]\s*Liddy Vision Studio/gi,
+  /via Liddy Vision Studio/gi,
+  /Liddy Financial CSV Dashboard/gi,
+  /Liddy Executive Financial Report/gi,
+  /\bLiddy AI CFO\b/gi,
+  /\bLiddy Vision Studio\b/gi,
+];
+
+function stripUnsolicitedServerBranding(raw: unknown): string {
+  let out = String(raw ?? '');
+  for (const pat of UNSOLICITED_SERVER_BRAND_PATTERNS) {
+    out = out.replace(pat, '');
+  }
+  return out.replace(/\s{2,}/g, ' ').trim();
+}
+
+function sanitizeCleanLine(raw: unknown): string {
+  let text = stripUnsolicitedServerBranding(raw);
+  if (!text) return '';
+  text = text
+    .replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/^\s*[•·]+\s*/gm, '')
+    .replace(/^\s*\*+\s+/gm, '')
+    .replace(/```[a-zA-Z0-9_-]*\s*/g, '')
+    .replace(/```/g, '');
+  for (let i = 0; i < 3; i++) {
+    text = text
+      .replace(/\*{1,3}([^*\n]+?)\*{1,3}/g, '$1')
+      .replace(/_{2,3}([^_\n]+?)_{2,3}/g, '$1')
+      .replace(/`([^`\n]+?)`/g, '$1');
+  }
+  return text
+    .replace(/\*/g, '')
+    .replace(/^\s*[-_]{3,}\s*$/gm, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+function sanitizeGeneratedProse(raw: unknown): string {
+  const input = String(raw ?? '');
+  if (!input.trim()) return '';
+  const lines = input.split('\n');
+  let inCode = false;
+  const out: string[] = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith('```')) {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) {
+      out.push(rawLine);
+      continue;
+    }
+    if (trimmed.startsWith('|') && /^\|[\s:|-]+\|$/.test(trimmed)) {
+      out.push(trimmed);
+      continue;
+    }
+    if (/^[-*_]{3,}$/.test(trimmed)) {
+      continue;
+    }
+
+    let line = stripUnsolicitedServerBranding(rawLine);
+    const indent = line.match(/^\s*/)?.[0] || '';
+    const body = line.slice(indent.length);
+    const cleanInline = (s: string) => {
+      let t = s;
+      for (let i = 0; i < 3; i++) {
+        t = t.replace(/\*{1,3}([^*\n]+?)\*{1,3}/g, '$1');
+      }
+      return t.replace(/\*/g, '');
+    };
+
+    if (/^\*+\s+/.test(body)) {
+      line = `${indent}- ${cleanInline(body.replace(/^\*+\s+/, ''))}`;
+    } else if (/^[-•·]\s+/.test(body)) {
+      line = `${indent}- ${cleanInline(body.replace(/^[-•·]\s+/, ''))}`;
+    } else if (/^#{1,6}\s+/.test(body)) {
+      const m = body.match(/^#{1,6}\s+/)?.[0] || '';
+      line = `${m}${cleanInline(body.slice(m.length))}`;
+    } else {
+      line = cleanInline(line);
+    }
+    out.push(line);
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function maskSecret(val: unknown): string {
+  const s = String(val || '').trim();
+  if (!s) return '';
+  if (s.length <= 4) return '••••';
+  return `••••${s.slice(-4)}`;
+}
+
+function sanitizePublicError(err: unknown, fallback: string): string {
+  const raw = typeof err === 'string' ? err : (err as any)?.message ? String((err as any).message) : '';
+  if (!raw) return fallback;
+  const cleaned = raw
+    .split('\n')[0]
+    .replace(/AIza[0-9A-Za-z_-]{16,}/g, '[redacted-key]')
+    .replace(/\b(sk-|re_|hf_|pk_live_|rk_live_)[0-9A-Za-z_-]{8,}/g, '[redacted-token]')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [redacted]')
+    .replace(/[?&](key|token|secret|password)=[^&\s]+/gi, '?$1=[redacted]')
+    .trim();
+  return cleaned.slice(0, 240) || fallback;
+}
+
 const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
 const server = http.createServer(app);
 
-// Enable JSON payloads up to 25MB for document/image vision
-app.use(express.json({ limit: '25mb' }));
+const BLOCKED_ROOT_FILES = new Set([
+  '/server.ts',
+  '/package.json',
+  '/package-lock.json',
+  '/bun.lock',
+  '/tsconfig.json',
+  '/vite.config.ts',
+  '/vite-env.d.ts',
+  '/eslint.config.js',
+  '/firestore.rules',
+  '/firebase-applet-config.json',
+  '/firebase-blueprint.json',
+  '/metadata.json',
+  '/security.md',
+  '/readme.md',
+]);
 
-// Explicitly advertise hardware capability permissions on document & API responses
-app.use((_req, res, next) => {
+// Top-of-app security barrier: block dotfiles, internal config stores, and sensitive project files before any static/Vite middleware
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader('Permissions-Policy', 'microphone=*, camera=*, geolocation=*');
+  res.setHeader(
+    'Content-Security-Policy',
+    "base-uri 'self'; object-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; connect-src 'self' https: ws: wss:; frame-src 'self' https://*.paypal.com https://*.sandbox.paypal.com https://*.paypalobjects.com https://accounts.google.com https:; form-action 'self' https://*.paypal.com https://*.sandbox.paypal.com;"
+  );
+
+  let decodedPath = req.path || '/';
+  try {
+    decodedPath = decodeURIComponent(decodedPath);
+  } catch {
+    return res.status(400).json({ error: 'Malformed request path.' });
+  }
+  const normalized = decodedPath.replace(/\\/g, '/').toLowerCase();
+  const segments = normalized.split('/').filter(Boolean);
+
+  const isViteDevDepCache =
+    process.env.NODE_ENV !== 'production' &&
+    normalized.startsWith('/node_modules/.vite/') &&
+    !normalized.includes('..');
+
+  const isViteDevModuleImport =
+    process.env.NODE_ENV !== 'production' &&
+    (normalized === '/firebase-applet-config.json' || normalized === '/readme.md') &&
+    Object.prototype.hasOwnProperty.call(req.query || {}, 'import');
+
+  const hasHiddenSegment =
+    !isViteDevDepCache &&
+    segments.some((seg) => seg.startsWith('.') && seg !== '.well-known');
+  if (
+    hasHiddenSegment ||
+    normalized.includes('..') ||
+    normalized.startsWith('/.liddy_data') ||
+    normalized.startsWith('/skills/') ||
+    normalized === '/skills' ||
+    normalized.startsWith('/migrated_prompt_history') ||
+    (!isViteDevModuleImport && BLOCKED_ROOT_FILES.has(normalized))
+  ) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   next();
 });
+
+function isAllowedCorsOrigin(origin: string | undefined, hostHeader: string | undefined): boolean {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (hostHeader && parsed.host === hostHeader) return true;
+    const appUrl = process.env.APP_URL ? new URL(process.env.APP_URL).origin : '';
+    if (appUrl && origin === appUrl) return true;
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname === 'localhost' || hostname === '127.0.0.1') return true;
+    if (
+      hostname.endsWith('.run.app') ||
+      hostname.endsWith('.googleusercontent.com') ||
+      hostname.endsWith('.web.app') ||
+      hostname.endsWith('.firebaseapp.com') ||
+      hostname.endsWith('.google.com')
+    ) {
+      return parsed.protocol === 'https:';
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+app.use('/api', (req, res, next) => {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+  if (origin) {
+    if (!isAllowedCorsOrigin(origin, hostHeader)) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return res.status(403).json({ error: 'Cross-origin request rejected.' });
+      }
+    } else {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+  }
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+  next();
+});
+
+const rateLimitBuckets = new Map<string, number[]>();
+function resolveClientIp(req: express.Request): string {
+  const rawIp = req.ip || req.socket?.remoteAddress || 'unknown';
+  return String(rawIp).replace(/^::ffff:/, '').trim() || 'unknown';
+}
+
+function createIpRateLimiter(bucketName: string, maxRequests: number, windowMs: number) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const ip = resolveClientIp(req);
+    const key = `${bucketName}:${ip}`;
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const history = (rateLimitBuckets.get(key) || []).filter((ts) => ts > cutoff);
+    const oldest = history[0] || now;
+    const resetEpochSec = Math.ceil((oldest + windowMs) / 1000);
+    res.setHeader('X-RateLimit-Limit', String(maxRequests));
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, maxRequests - history.length - (history.length < maxRequests ? 1 : 0))));
+    res.setHeader('X-RateLimit-Reset', String(resetEpochSec));
+    if (history.length >= maxRequests) {
+      res.setHeader('Retry-After', String(Math.ceil(windowMs / 1000)));
+      return res.status(429).json({ error: 'Too many requests. Please slow down and try again shortly.' });
+    }
+    history.push(now);
+    rateLimitBuckets.set(key, history);
+    if (rateLimitBuckets.size > 4000) {
+      for (const [k, stamps] of rateLimitBuckets.entries()) {
+        if (!stamps.some((ts) => ts > cutoff)) rateLimitBuckets.delete(k);
+      }
+    }
+    next();
+  };
+}
+
+const apiRateLimiter = createIpRateLimiter('api_general', 180, 60_000);
+const strictAuthPaymentLimiter = createIpRateLimiter('api_strict', 30, 60_000);
+const adminRateLimiter = createIpRateLimiter('api_admin', 40, 60_000);
+const analyticsRateLimiter = createIpRateLimiter('api_analytics', 60, 60_000);
+const aiRateLimiter = createIpRateLimiter('api_ai', 40, 60_000);
+const expensiveAiRateLimiter = createIpRateLimiter('api_ai_heavy', 18, 60_000);
+
+app.use('/api', apiRateLimiter);
+app.use('/api/payments', strictAuthPaymentLimiter);
+app.use('/api/access', strictAuthPaymentLimiter);
+app.use('/api/ops', strictAuthPaymentLimiter);
+app.use('/api/admin', adminRateLimiter);
+app.use('/api/analytics', analyticsRateLimiter);
+app.use('/api/gemini', aiRateLimiter);
+app.use(
+  [
+    '/api/gemini/image-jobs',
+    '/api/gemini/generate-image',
+    '/api/gemini/edit-image',
+    '/api/gemini/tts',
+    '/api/gemini/voice-memo',
+    '/api/gemini/automation',
+  ],
+  expensiveAiRateLimiter
+);
+app.use('/api/mcp', aiRateLimiter);
+
+// Enable JSON payloads up to 25MB and preserve rawBody for webhook HMAC signature verification
+app.use(
+  express.json({
+    limit: '25mb',
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 
 // ==========================================
 // GEMINI CLIENT & QUOTA CIRCUIT BREAKER
@@ -43,20 +374,49 @@ app.use((_req, res, next) => {
 const PLATFORM_OWNER_EMAIL = 'rupk03793@gmail.com';
 const SERVER_BOOT_TIME = Date.now();
 
+let cachedMainAi: { key: string; client: GoogleGenAI } | null = null;
+let cachedLiveAi: { key: string; client: GoogleGenAI } | null = null;
+
 const getAiClient = () => {
   const apiKey = process.env.API_KEY || process.env.GEMINI_API_KEY || '';
   if (!apiKey) {
     console.warn('[Gemini Server] Warning: GEMINI_API_KEY / API_KEY is not configured.');
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-      timeout: 30000,
-    },
-  });
+  if (!cachedMainAi || cachedMainAi.key !== apiKey) {
+    cachedMainAi = {
+      key: apiKey,
+      client: new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+          timeout: 24000,
+        },
+      }),
+    };
+  }
+  return cachedMainAi.client;
+};
+
+// Live API (BidiGenerateContent) requires v1beta
+const getLiveAiClient = () => {
+  const apiKey = process.env.API_KEY || process.env.GEMINI_API_KEY || '';
+  if (!cachedLiveAi || cachedLiveAi.key !== apiKey) {
+    cachedLiveAi = {
+      key: apiKey,
+      client: new GoogleGenAI({
+        apiKey,
+        apiVersion: 'v1beta',
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      }),
+    };
+  }
+  return cachedLiveAi.client;
 };
 
 let quotaCooldownUntil = 0;
@@ -105,38 +465,83 @@ async function generateWithHydrogenFailover(
     timeoutMs?: number;
   }
 ) {
-  const timeoutMs = params.timeoutMs ?? 18000;
+  const timeoutMs = params.timeoutMs ?? 12000;
   const skipHydrogen = Date.now() < hydrogenCooldownUntil || Date.now() < hydrogenSlowUntil;
 
   if (!skipHydrogen) {
     try {
+      const hydrogenConfig: Record<string, any> = {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        ...(params.config || {}),
+        abortSignal: AbortSignal.timeout(timeoutMs),
+      };
       return await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: params.contents,
-        config: {
-          ...(params.config || {}),
-          abortSignal: AbortSignal.timeout(timeoutMs),
-        },
+        config: hydrogenConfig,
       });
     } catch (err: any) {
-      if (!isQuotaError(err) && !isDeadlineOrTimeoutError(err)) {
+      if (!isQuotaError(err) && !isDeadlineOrTimeoutError(err) && Number(err?.status || 0) !== 503) {
         throw err;
       }
       markHydrogenUnavailable(err);
-      console.warn('[Gemini Failover] gemini-4-hydrogen unavailable, retrying on gemini-3.1-flash-lite:', err?.message || err);
+      console.warn('[Gemini Failover] gemini-4-hydrogen unavailable, retrying on gemini-3.5-flash-lite:', err?.message || err);
     }
   }
 
   const liteConfig: Record<string, any> = {
     ...(params.config || {}),
-    abortSignal: AbortSignal.timeout(Math.max(timeoutMs, 18000)),
+    thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+    abortSignal: AbortSignal.timeout(Math.max(timeoutMs, 14000)),
   };
-  if (liteConfig.thinkingConfig) {
-    liteConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
-  }
 
   return await ai.models.generateContent({
-    model: 'gemini-3.1-flash-lite',
+    model: 'gemini-3.5-flash-lite',
+    contents: params.contents,
+    config: liteConfig,
+  });
+}
+
+async function generateStreamWithHydrogenFailover(
+  ai: GoogleGenAI,
+  params: {
+    contents: any;
+    config?: Record<string, any>;
+    timeoutMs?: number;
+  }
+) {
+  const timeoutMs = params.timeoutMs ?? 12000;
+  const skipHydrogen = Date.now() < hydrogenCooldownUntil || Date.now() < hydrogenSlowUntil;
+
+  if (!skipHydrogen) {
+    try {
+      const hydrogenConfig: Record<string, any> = {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        ...(params.config || {}),
+        abortSignal: AbortSignal.timeout(timeoutMs),
+      };
+      return await ai.models.generateContentStream({
+        model: 'gemini-4-hydrogen',
+        contents: params.contents,
+        config: hydrogenConfig,
+      });
+    } catch (err: any) {
+      if (!isQuotaError(err) && !isDeadlineOrTimeoutError(err) && Number(err?.status || 0) !== 503) {
+        throw err;
+      }
+      markHydrogenUnavailable(err);
+      console.warn('[Gemini Stream Failover] gemini-4-hydrogen unavailable, streaming on gemini-3.5-flash-lite:', err?.message || err);
+    }
+  }
+
+  const liteConfig: Record<string, any> = {
+    ...(params.config || {}),
+    thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+    abortSignal: AbortSignal.timeout(Math.max(timeoutMs, 15000)),
+  };
+
+  return await ai.models.generateContentStream({
+    model: 'gemini-3.5-flash-lite',
     contents: params.contents,
     config: liteConfig,
   });
@@ -212,6 +617,10 @@ function classifySubsystem(reqPath: string): ApiEndpointMetric['subsystem'] {
 
 const KNOWN_API_ENDPOINTS: Array<{ method: string; path: string; subsystem: ApiEndpointMetric['subsystem'] }> = [
   { method: 'GET', path: '/api/health', subsystem: 'Server' },
+  { method: 'GET', path: '/api/geo/currency', subsystem: 'Server' },
+  { method: 'GET', path: '/api/adsense/config/public', subsystem: 'Admin' },
+  { method: 'GET', path: '/api/adsense/config', subsystem: 'Admin' },
+  { method: 'POST', path: '/api/adsense/config', subsystem: 'Admin' },
   { method: 'GET', path: '/api/markets/snapshot', subsystem: 'Markets' },
   { method: 'POST', path: '/api/analytics/event', subsystem: 'Analytics' },
   { method: 'GET', path: '/api/analytics/summary', subsystem: 'Analytics' },
@@ -222,14 +631,16 @@ const KNOWN_API_ENDPOINTS: Array<{ method: string; path: string; subsystem: ApiE
   { method: 'POST', path: '/api/payments/payout-config', subsystem: 'Payments' },
   { method: 'GET', path: '/api/payments/methods', subsystem: 'Payments' },
   { method: 'POST', path: '/api/payments/create-intent', subsystem: 'Payments' },
-  { method: 'POST', path: '/api/payments/authorize-rail', subsystem: 'Payments' },
-  { method: 'POST', path: '/api/payments/email-otp/send', subsystem: 'Payments' },
-  { method: 'POST', path: '/api/payments/email-otp/verify', subsystem: 'Payments' },
-  { method: 'POST', path: '/api/payments/confirm', subsystem: 'Payments' },
   { method: 'POST', path: '/api/payments/paypal/create-order', subsystem: 'Payments' },
   { method: 'POST', path: '/api/payments/paypal/capture-order', subsystem: 'Payments' },
   { method: 'POST', path: '/api/payments/receipt-email', subsystem: 'Payments' },
   { method: 'GET', path: '/api/payments/history', subsystem: 'Payments' },
+  { method: 'GET', path: '/api/payments/my-history', subsystem: 'Payments' },
+  { method: 'GET', path: '/api/billing/entitlement', subsystem: 'Payments' },
+  { method: 'GET', path: '/api/notifications/config/public', subsystem: 'Mail' },
+  { method: 'GET', path: '/api/admin/notifications-config', subsystem: 'Admin' },
+  { method: 'POST', path: '/api/admin/notifications-config', subsystem: 'Admin' },
+  { method: 'POST', path: '/api/admin/notifications/test', subsystem: 'Admin' },
   { method: 'POST', path: '/api/gemini/vision-mindmap', subsystem: 'AI' },
   { method: 'POST', path: '/api/gemini/vision-slides', subsystem: 'AI' },
   { method: 'POST', path: '/api/gemini/generate-image', subsystem: 'AI' },
@@ -330,7 +741,7 @@ interface ServerUserAccessRecord {
   updatedAt: string;
 }
 
-const USER_ACCESS_FILE = path.join(process.cwd(), '.liddy_user_access.json');
+const USER_ACCESS_FILE = migrateRootJsonToDataDir('.liddy_user_access.json', 'user_access.json');
 const runtimeUserAccessMap = new Map<string, ServerUserAccessRecord>();
 
 function loadUserAccessStore() {
@@ -348,7 +759,8 @@ function loadUserAccessStore() {
 
 function saveUserAccessStore() {
   try {
-    fs.writeFileSync(USER_ACCESS_FILE, JSON.stringify(Array.from(runtimeUserAccessMap.values()), null, 2));
+    ensureDataDir();
+    fs.writeFileSync(USER_ACCESS_FILE, JSON.stringify(Array.from(runtimeUserAccessMap.values()), null, 2), { mode: 0o600 });
   } catch {}
 }
 
@@ -369,83 +781,120 @@ function findUserAccessRecord(uid?: string | null, email?: string | null): Serve
   return null;
 }
 
-function decodeFirebaseJwtClaims(idToken: string): { uid?: string; email?: string; iatMs?: number; authTimeMs?: number } | null {
+function extractJwtTimestamps(idToken: string): { iatMs?: number; authTimeMs?: number } {
   try {
     const parts = idToken.split('.');
-    if (parts.length !== 3) return null;
+    if (parts.length !== 3) return {};
     const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
     const json = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
-    const uid = typeof json.user_id === 'string' ? json.user_id : typeof json.sub === 'string' ? json.sub : undefined;
-    const email = typeof json.email === 'string' ? json.email.toLowerCase() : undefined;
-    const iatMs = typeof json.iat === 'number' ? json.iat * 1000 : undefined;
-    const authTimeMs = typeof json.auth_time === 'number' ? json.auth_time * 1000 : undefined;
-    return { uid, email, iatMs, authTimeMs };
+    return {
+      iatMs: typeof json.iat === 'number' ? json.iat * 1000 : undefined,
+      authTimeMs: typeof json.auth_time === 'number' ? json.auth_time * 1000 : undefined,
+    };
   } catch {
-    return null;
+    return {};
   }
 }
 
-async function verifyAdminRequest(req: express.Request): Promise<{ ok: boolean; uid?: string; email?: string; status?: number; error?: string }> {
+interface VerifiedFirebaseUserResult {
+  ok: boolean;
+  uid?: string;
+  email?: string;
+  emailVerified?: boolean;
+  authTimeMs?: number;
+  iatMs?: number;
+  status?: number;
+  error?: string;
+}
+
+const verifiedTokenCache = new Map<string, { data: VerifiedFirebaseUserResult; expiresAt: number }>();
+
+async function verifyFirebaseUserToken(req: express.Request): Promise<VerifiedFirebaseUserResult> {
   const authHeader = String(req.headers.authorization || '');
   const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!idToken) {
-    return { ok: false, status: 401, error: 'Missing admin Authorization Bearer token.' };
+    return { ok: false, status: 401, error: 'Missing Authorization Bearer token.' };
   }
   if (!FIREBASE_WEB_API_KEY) {
     return { ok: false, status: 503, error: 'Firebase identity configuration is missing on server.' };
+  }
+  const tokenHash = crypto.createHash('sha256').update(idToken).digest('hex');
+  const cached = verifiedTokenCache.get(tokenHash);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
   }
   try {
     const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ idToken }),
+      signal: AbortSignal.timeout(8000),
     });
     const data: any = await resp.json().catch(() => ({}));
     const user = data?.users?.[0];
     if (!resp.ok || !user?.localId) {
-      return { ok: false, status: 401, error: data?.error?.message || 'Invalid or expired admin session token.' };
+      return { ok: false, status: 401, error: data?.error?.message || 'Invalid or expired session token.' };
     }
-    const email = String(user.email || '').toLowerCase();
-    const verified = Boolean(user.emailVerified);
-    const accessRec = findUserAccessRecord(user.localId, email);
-    if (accessRec?.status === 'blocked' && email !== PLATFORM_OWNER_EMAIL) {
-      return { ok: false, status: 403, error: 'Your account has been blocked by the platform administrator.' };
+    const ts = extractJwtTimestamps(idToken);
+    const result: VerifiedFirebaseUserResult = {
+      ok: true,
+      uid: String(user.localId),
+      email: String(user.email || '').toLowerCase(),
+      emailVerified: Boolean(user.emailVerified),
+      authTimeMs: ts.authTimeMs,
+      iatMs: ts.iatMs,
+    };
+    verifiedTokenCache.set(tokenHash, { data: result, expiresAt: Date.now() + 60_000 });
+    if (verifiedTokenCache.size > 500) {
+      const firstKey = verifiedTokenCache.keys().next().value;
+      if (firstKey) verifiedTokenCache.delete(firstKey);
     }
-    if (email === PLATFORM_OWNER_EMAIL && verified) {
-      return { ok: true, uid: user.localId, email };
-    }
-    return { ok: false, status: 403, error: `Access denied for ${email || user.localId}. Owner verification required.` };
+    return result;
   } catch (err: any) {
-    return { ok: false, status: 502, error: err?.message || 'Failed to verify admin token.' };
+    return { ok: false, status: 502, error: err?.message || 'Failed to verify authentication token.' };
   }
 }
 
-// Enforce blocked/revoked user access + track all /api/* requests + enforce Admin maintenance switches
-app.use((req, res, next) => {
+async function verifyAdminRequest(req: express.Request): Promise<{ ok: boolean; uid?: string; email?: string; status?: number; error?: string }> {
+  const verified = await verifyFirebaseUserToken(req);
+  if (!verified.ok || !verified.uid) {
+    return { ok: false, status: verified.status || 401, error: verified.error || 'Missing admin Authorization Bearer token.' };
+  }
+  const email = verified.email || '';
+  const accessRec = findUserAccessRecord(verified.uid, email);
+  if (accessRec?.status === 'blocked' && email !== PLATFORM_OWNER_EMAIL) {
+    return { ok: false, status: 403, error: 'Your account has been blocked by the platform administrator.' };
+  }
+  if (email === PLATFORM_OWNER_EMAIL && verified.emailVerified) {
+    return { ok: true, uid: verified.uid, email };
+  }
+  return { ok: false, status: 403, error: `Access denied for ${email || verified.uid}. Owner verification required.` };
+}
+
+// Enforce verified blocked/revoked user access + track all /api/* requests + enforce Admin maintenance switches
+app.use(async (req, res, next) => {
   if (!req.path.startsWith('/api/')) return next();
 
   if (req.path !== '/api/access/status' && req.path !== '/api/health') {
     const authHeader = String(req.headers.authorization || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const claims = idToken ? decodeFirebaseJwtClaims(idToken) : null;
-    const reqUid = claims?.uid || String(req.headers['x-liddy-uid'] || '').trim() || undefined;
-    const reqEmail = claims?.email || String(req.headers['x-liddy-email'] || '').trim().toLowerCase() || undefined;
-
-    if ((reqUid || reqEmail) && reqEmail !== PLATFORM_OWNER_EMAIL) {
-      const accessRec = findUserAccessRecord(reqUid, reqEmail);
-      if (accessRec?.status === 'blocked') {
-        return res.status(403).json({
-          error: 'Your account has been blocked from using Liddy by an administrator.',
-          code: 'ACCOUNT_BLOCKED',
-        });
-      }
-      if (accessRec?.status === 'revoked') {
-        const tokenIssuedMs = claims?.authTimeMs || claims?.iatMs || 0;
-        if (!tokenIssuedMs || tokenIssuedMs < accessRec.revokedAfterMs) {
-          return res.status(401).json({
-            error: 'Your session was revoked by an administrator. Please sign in again.',
-            code: 'SESSION_REVOKED',
+    if (authHeader.startsWith('Bearer ') && authHeader.length > 16) {
+      const verified = await verifyFirebaseUserToken(req);
+      if (verified.ok && verified.uid && verified.email !== PLATFORM_OWNER_EMAIL) {
+        const accessRec = findUserAccessRecord(verified.uid, verified.email);
+        if (accessRec?.status === 'blocked') {
+          return res.status(403).json({
+            error: 'Your account has been blocked from using Liddy by an administrator.',
+            code: 'ACCOUNT_BLOCKED',
           });
+        }
+        if (accessRec?.status === 'revoked') {
+          const tokenIssuedMs = verified.authTimeMs || verified.iatMs || 0;
+          if (!tokenIssuedMs || tokenIssuedMs < accessRec.revokedAfterMs) {
+            return res.status(401).json({
+              error: 'Your session was revoked by an administrator. Please sign in again.',
+              code: 'SESSION_REVOKED',
+            });
+          }
         }
       }
     }
@@ -1731,7 +2180,7 @@ app.get('/api/markets/snapshot', async (req, res) => {
     const state = await refreshLiveMarketState(force);
     res.json(state);
   } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Failed to load live market snapshot' });
+    res.status(500).json({ error: sanitizePublicError(err, 'Failed to load live market snapshot') });
   }
 });
 
@@ -1824,20 +2273,28 @@ const VALID_ANALYTICS_TYPES = new Set([
   'vision_collab',
 ]);
 
-app.post('/api/analytics/event', (req, res) => {
+app.post('/api/analytics/event', async (req, res) => {
   try {
-    const { eventType, featureWindow, userId, organizationId, metadata, revenueImpactUsd } = req.body || {};
+    const { eventType, featureWindow, organizationId, metadata, revenueImpactUsd } = req.body || {};
     if (!eventType || !VALID_ANALYTICS_TYPES.has(String(eventType))) {
       return res.status(400).json({ error: 'Invalid eventType' });
+    }
+    const authHeader = String(req.headers.authorization || '');
+    let resolvedUserId = 'guest';
+    if (authHeader.startsWith('Bearer ')) {
+      const authUser = await verifyFirebaseUserToken(req);
+      if (authUser.ok && authUser.uid) {
+        resolvedUserId = authUser.uid;
+      }
     }
     const evt: RuntimeAnalyticsEvent = {
       id: `evt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       eventType: String(eventType),
       featureWindow: String(featureWindow || 'home').slice(0, 64),
-      userId: String(userId || 'guest').slice(0, 128),
+      userId: resolvedUserId.slice(0, 128),
       organizationId: organizationId ? String(organizationId).slice(0, 128) : undefined,
-      metadata: metadata ? String(metadata).slice(0, 300) : undefined,
-      revenueImpactUsd: Math.max(0, Number(revenueImpactUsd) || 0),
+      metadata: metadata ? sanitizePublicError(String(metadata), '').slice(0, 300) : undefined,
+      revenueImpactUsd: Math.max(0, Math.min(1_000_000, Number(revenueImpactUsd) || 0)),
       createdAt: new Date().toISOString(),
     };
     runtimeAnalyticsEvents.unshift(evt);
@@ -1846,11 +2303,15 @@ app.post('/api/analytics/event', (req, res) => {
     }
     res.status(201).json({ ok: true, event: evt });
   } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Failed to record analytics event' });
+    res.status(500).json({ error: sanitizePublicError(err, 'Failed to record analytics event') });
   }
 });
 
-app.get('/api/analytics/summary', (_req, res) => {
+app.get('/api/analytics/summary', async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status || 403).json({ error: authCheck.error });
+  }
   const featureCounts: Record<string, number> = {};
   const eventCounts: Record<string, number> = {};
   let adImpressions = 0;
@@ -1893,11 +2354,19 @@ app.get('/api/analytics/summary', (_req, res) => {
   });
 });
 
-app.get('/api/analytics/organizations', (_req, res) => {
+app.get('/api/analytics/organizations', async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status || 403).json({ error: authCheck.error });
+  }
   res.json({ organizations: runtimeOrganizations });
 });
 
-app.post('/api/analytics/organizations', (req, res) => {
+app.post('/api/analytics/organizations', async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status || 403).json({ error: authCheck.error });
+  }
   try {
     const body = req.body || {};
     const name = String(body.name || '').trim().slice(0, 160);
@@ -1913,7 +2382,7 @@ app.post('/api/analytics/organizations', (req, res) => {
       industry: String(body.industry || 'Solo Studio & Consulting').slice(0, 80),
       planTier,
       seatCount: Math.max(1, Number(body.seatCount) || 1),
-      monthlyRevenueUsd: Math.max(0, Number(body.monthlyRevenueUsd) ?? (planTier === 'pro' ? 9 : planTier === 'team' ? 20 : planTier === 'enterprise' ? 99 : 0)),
+      monthlyRevenueUsd: Math.max(0, Number(body.monthlyRevenueUsd) ?? (planTier === 'pro' ? 15 : planTier === 'team' ? 39 : planTier === 'enterprise' ? 999 : 0)),
       status: ['active', 'trial', 'paused', 'churned'].includes(body.status) ? body.status : 'active',
       ownerUserId: String(body.ownerUserId || 'admin').slice(0, 128),
       billingEmail: body.billingEmail ? String(body.billingEmail).slice(0, 254) : undefined,
@@ -1929,11 +2398,15 @@ app.post('/api/analytics/organizations', (req, res) => {
     }
     res.status(201).json({ organization: org });
   } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Failed to save organization' });
+    res.status(500).json({ error: sanitizePublicError(err, 'Failed to save organization') });
   }
 });
 
-app.patch('/api/analytics/organizations/:orgId', (req, res) => {
+app.patch('/api/analytics/organizations/:orgId', async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status || 403).json({ error: authCheck.error });
+  }
   const { orgId } = req.params;
   const idx = runtimeOrganizations.findIndex((o) => o.orgId === orgId);
   if (idx < 0) {
@@ -1955,7 +2428,11 @@ app.patch('/api/analytics/organizations/:orgId', (req, res) => {
   res.json({ organization: runtimeOrganizations[idx] });
 });
 
-app.delete('/api/analytics/organizations/:orgId', (req, res) => {
+app.delete('/api/analytics/organizations/:orgId', async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status || 403).json({ error: authCheck.error });
+  }
   const { orgId } = req.params;
   const idx = runtimeOrganizations.findIndex((o) => o.orgId === orgId);
   if (idx >= 0) {
@@ -1965,8 +2442,7 @@ app.delete('/api/analytics/organizations/:orgId', (req, res) => {
 });
 
 // ==========================================
-// JUSPAY HYPERSWITCH PAYMENT ORCHESTRATION (INDIA + GLOBAL)
-// Open-Source Gateway Integration: https://github.com/juspay/hyperswitch
+// PAYMENT GATEWAYS (PAYPAL USD ORDERS V2), ADSENSE & NOTIFICATIONS
 // ==========================================
 interface RuntimePayoutConfig {
   upiId: string;
@@ -1975,6 +2451,11 @@ interface RuntimePayoutConfig {
   accountHolder?: string;
   accountNumber?: string;
   ifscCode?: string;
+  razorpayEnabled?: boolean;
+  razorpayEnvironment?: 'test' | 'live';
+  razorpayKeyId?: string;
+  razorpayKeySecret?: string;
+  razorpayWebhookSecret?: string;
   paypalEnabled?: boolean;
   paypalEnvironment?: 'sandbox' | 'live';
   paypalClientId?: string;
@@ -1983,12 +2464,14 @@ interface RuntimePayoutConfig {
   updatedAt?: string;
 }
 
-const PAYOUT_CONFIG_FILE = path.join(process.cwd(), '.liddy_payout_config.json');
+const PAYOUT_CONFIG_FILE = migrateRootJsonToDataDir('.liddy_payout_config.json', 'payout_config.json');
 
 function loadInitialPayoutConfig(): RuntimePayoutConfig {
   try {
     if (fs.existsSync(PAYOUT_CONFIG_FILE)) {
       const raw = JSON.parse(fs.readFileSync(PAYOUT_CONFIG_FILE, 'utf8'));
+      const rpKeyId = raw?.razorpayKeyId ? String(raw.razorpayKeyId).trim().slice(0, 200) : '';
+      const rpSecret = raw?.razorpayKeySecret ? String(raw.razorpayKeySecret).trim().slice(0, 200) : '';
       return {
         upiId: String(raw?.upiId || '').trim().slice(0, 120),
         payeeName: String(raw?.payeeName || '').trim().slice(0, 120),
@@ -1996,6 +2479,11 @@ function loadInitialPayoutConfig(): RuntimePayoutConfig {
         accountHolder: raw?.accountHolder ? String(raw.accountHolder).trim().slice(0, 120) : '',
         accountNumber: raw?.accountNumber ? String(raw.accountNumber).trim().slice(0, 40) : '',
         ifscCode: raw?.ifscCode ? String(raw.ifscCode).trim().toUpperCase().slice(0, 32) : '',
+        razorpayEnabled: Boolean(raw?.razorpayEnabled ?? Boolean(rpKeyId && rpSecret)),
+        razorpayEnvironment: raw?.razorpayEnvironment === 'live' ? 'live' : 'test',
+        razorpayKeyId: rpKeyId,
+        razorpayKeySecret: rpSecret,
+        razorpayWebhookSecret: raw?.razorpayWebhookSecret ? String(raw.razorpayWebhookSecret).trim().slice(0, 200) : '',
         paypalEnabled: Boolean(raw?.paypalEnabled ?? Boolean(raw?.paypalClientId)),
         paypalEnvironment: raw?.paypalEnvironment === 'live' ? 'live' : 'sandbox',
         paypalClientId: raw?.paypalClientId ? String(raw.paypalClientId).trim().slice(0, 200) : '',
@@ -2012,6 +2500,11 @@ function loadInitialPayoutConfig(): RuntimePayoutConfig {
     accountHolder: '',
     accountNumber: '',
     ifscCode: '',
+    razorpayEnabled: false,
+    razorpayEnvironment: 'test',
+    razorpayKeyId: '',
+    razorpayKeySecret: '',
+    razorpayWebhookSecret: '',
     paypalEnabled: false,
     paypalEnvironment: 'sandbox',
     paypalClientId: '',
@@ -2022,12 +2515,158 @@ function loadInitialPayoutConfig(): RuntimePayoutConfig {
 
 let runtimePayoutConfig: RuntimePayoutConfig = loadInitialPayoutConfig();
 
+function getEffectivePayoutConfig(): RuntimePayoutConfig {
+  const rpKeyId = (runtimePayoutConfig.razorpayKeyId || process.env.RAZORPAY_KEY_ID || '').trim();
+  const rpSecret = (runtimePayoutConfig.razorpayKeySecret || process.env.RAZORPAY_KEY_SECRET || '').trim();
+  const rpWebhook = (runtimePayoutConfig.razorpayWebhookSecret || process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+  const rpEnv: 'test' | 'live' =
+    runtimePayoutConfig.razorpayKeyId
+      ? runtimePayoutConfig.razorpayEnvironment === 'live'
+        ? 'live'
+        : 'test'
+      : rpKeyId.startsWith('rzp_live_')
+      ? 'live'
+      : 'test';
+
+  const ppClientId = (runtimePayoutConfig.paypalClientId || process.env.PAYPAL_CLIENT_ID || '').trim();
+  const ppSecret = (runtimePayoutConfig.paypalClientSecret || process.env.PAYPAL_CLIENT_SECRET || '').trim();
+  const ppEnv: 'sandbox' | 'live' =
+    runtimePayoutConfig.paypalClientId
+      ? runtimePayoutConfig.paypalEnvironment === 'live'
+        ? 'live'
+        : 'sandbox'
+      : process.env.PAYPAL_ENV === 'live'
+      ? 'live'
+      : 'sandbox';
+
+  return {
+    ...runtimePayoutConfig,
+    razorpayKeyId: rpKeyId,
+    razorpayKeySecret: rpSecret,
+    razorpayWebhookSecret: rpWebhook,
+    razorpayEnvironment: rpEnv,
+    razorpayEnabled: Boolean(runtimePayoutConfig.razorpayEnabled || (rpKeyId && rpSecret)),
+    paypalClientId: ppClientId,
+    paypalClientSecret: ppSecret,
+    paypalEnvironment: ppEnv,
+    paypalEnabled: Boolean(runtimePayoutConfig.paypalEnabled || (ppClientId && ppSecret)),
+  };
+}
+
 function persistPayoutConfig(next: RuntimePayoutConfig) {
   runtimePayoutConfig = next;
   try {
-    fs.writeFileSync(PAYOUT_CONFIG_FILE, JSON.stringify(next, null, 2), 'utf8');
+    ensureDataDir();
+    fs.writeFileSync(PAYOUT_CONFIG_FILE, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
   } catch (err) {
     console.warn('[Payout Config] Could not write runtime payout config file:', err);
+  }
+}
+
+interface RuntimeNotificationsConfig {
+  emailProvider: 'none' | 'resend' | 'smtp';
+  resendApiKey: string;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpPass: string;
+  emailFrom: string;
+  updatedAt?: string;
+}
+
+const NOTIFICATIONS_CONFIG_FILE = migrateRootJsonToDataDir('.liddy_notifications_config.json', 'notifications_config.json');
+
+function loadInitialNotificationsConfig(): RuntimeNotificationsConfig {
+  try {
+    if (fs.existsSync(NOTIFICATIONS_CONFIG_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(NOTIFICATIONS_CONFIG_FILE, 'utf8'));
+      const provider = raw?.emailProvider === 'resend' || raw?.emailProvider === 'smtp' ? raw.emailProvider : 'none';
+      const portNum = Number(raw?.smtpPort);
+      return {
+        emailProvider: provider,
+        resendApiKey: String(raw?.resendApiKey || '').trim().slice(0, 250),
+        smtpHost: String(raw?.smtpHost || '').trim().slice(0, 200),
+        smtpPort: Number.isFinite(portNum) && portNum > 0 ? Math.min(65535, Math.round(portNum)) : 587,
+        smtpSecure: Boolean(raw?.smtpSecure),
+        smtpUser: String(raw?.smtpUser || '').trim().slice(0, 200),
+        smtpPass: String(raw?.smtpPass || '').trim().slice(0, 250),
+        emailFrom: String(raw?.emailFrom || '').trim().slice(0, 200),
+        updatedAt: raw?.updatedAt ? String(raw.updatedAt) : undefined,
+      };
+    }
+  } catch {}
+  return {
+    emailProvider: 'none',
+    resendApiKey: '',
+    smtpHost: '',
+    smtpPort: 587,
+    smtpSecure: false,
+    smtpUser: '',
+    smtpPass: '',
+    emailFrom: '',
+  };
+}
+
+let runtimeNotificationsConfig: RuntimeNotificationsConfig = loadInitialNotificationsConfig();
+
+function getEffectiveNotificationsConfig(): RuntimeNotificationsConfig {
+  const resendKey = (runtimeNotificationsConfig.resendApiKey || process.env.RESEND_API_KEY || '').trim();
+  const smtpHost = (runtimeNotificationsConfig.smtpHost || process.env.SMTP_HOST || '').trim();
+  const smtpPort = runtimeNotificationsConfig.smtpHost
+    ? runtimeNotificationsConfig.smtpPort
+    : Number(process.env.SMTP_PORT || 587) || 587;
+  const smtpSecure = runtimeNotificationsConfig.smtpHost
+    ? runtimeNotificationsConfig.smtpSecure
+    : process.env.SMTP_SECURE === 'true' || smtpPort === 465;
+  const smtpUser = (runtimeNotificationsConfig.smtpUser || process.env.SMTP_USER || '').trim();
+  const smtpPass = (runtimeNotificationsConfig.smtpPass || process.env.SMTP_PASS || '').trim();
+  const emailFrom = (
+    runtimeNotificationsConfig.emailFrom ||
+    process.env.RESEND_FROM_EMAIL ||
+    process.env.EMAIL_FROM ||
+    ''
+  ).trim();
+
+  let emailProvider: 'none' | 'resend' | 'smtp' = runtimeNotificationsConfig.emailProvider;
+  if (emailProvider === 'none') {
+    if (resendKey) emailProvider = 'resend';
+    else if (smtpHost && smtpUser && smtpPass) emailProvider = 'smtp';
+  }
+
+  return {
+    emailProvider,
+    resendApiKey: resendKey,
+    smtpHost,
+    smtpPort,
+    smtpSecure,
+    smtpUser,
+    smtpPass,
+    emailFrom,
+    updatedAt: runtimeNotificationsConfig.updatedAt,
+  };
+}
+
+function getPublicNotificationsConfig() {
+  const eff = getEffectiveNotificationsConfig();
+  const hasResendConfigured = Boolean(eff.resendApiKey);
+  const hasSmtpConfigured = Boolean(eff.smtpHost && eff.smtpUser && eff.smtpPass);
+  return {
+    emailProvider: eff.emailProvider,
+    hasResendConfigured,
+    hasSmtpConfigured,
+    emailFrom: eff.emailFrom || '',
+    updatedAt: eff.updatedAt,
+  };
+}
+
+function persistNotificationsConfig(next: RuntimeNotificationsConfig) {
+  runtimeNotificationsConfig = next;
+  try {
+    ensureDataDir();
+    fs.writeFileSync(NOTIFICATIONS_CONFIG_FILE, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
+  } catch (err) {
+    console.warn('[Notifications Config] Could not write notifications config file:', err);
   }
 }
 
@@ -2043,7 +2682,7 @@ interface RuntimeAiImageConfig {
   updatedAt?: string;
 }
 
-const AI_IMAGE_CONFIG_FILE = path.join(process.cwd(), '.liddy_ai_image_config.json');
+const AI_IMAGE_CONFIG_FILE = migrateRootJsonToDataDir('.liddy_ai_image_config.json', 'ai_image_config.json');
 
 function loadInitialAiImageConfig(): RuntimeAiImageConfig {
   try {
@@ -2080,7 +2719,8 @@ let runtimeAiImageConfig: RuntimeAiImageConfig = loadInitialAiImageConfig();
 function persistAiImageConfig(next: RuntimeAiImageConfig) {
   runtimeAiImageConfig = next;
   try {
-    fs.writeFileSync(AI_IMAGE_CONFIG_FILE, JSON.stringify(next, null, 2), 'utf8');
+    ensureDataDir();
+    fs.writeFileSync(AI_IMAGE_CONFIG_FILE, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
   } catch (err) {
     console.warn('[AI Image Config] Could not write runtime image config file:', err);
   }
@@ -2109,18 +2749,215 @@ function getPublicAiImageConfig() {
   };
 }
 
+// ==========================================
+// GOOGLE ADSENSE REAL MONETIZATION CONFIG STORE
+// ==========================================
+interface RuntimeAdSenseConfig {
+  enabled: boolean;
+  autoAds: boolean;
+  clientId: string;
+  landingSlotId: string;
+  workspaceSlotId: string;
+  updatedAt?: string;
+}
+
+const ADSENSE_CONFIG_FILE = path.join(DATA_DIR, 'adsense_config.json');
+
+function loadInitialAdSenseConfig(): RuntimeAdSenseConfig {
+  try {
+    if (fs.existsSync(ADSENSE_CONFIG_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(ADSENSE_CONFIG_FILE, 'utf8'));
+      return {
+        enabled: Boolean(raw?.enabled),
+        autoAds: Boolean(raw?.autoAds),
+        clientId: String(raw?.clientId || '').trim().slice(0, 64),
+        landingSlotId: String(raw?.landingSlotId || '').trim().slice(0, 40),
+        workspaceSlotId: String(raw?.workspaceSlotId || '').trim().slice(0, 40),
+        updatedAt: raw?.updatedAt ? String(raw.updatedAt) : undefined,
+      };
+    }
+  } catch {}
+  return {
+    enabled: false,
+    autoAds: false,
+    clientId: String(process.env.ADSENSE_CLIENT_ID || '').trim().slice(0, 64),
+    landingSlotId: String(process.env.ADSENSE_LANDING_SLOT_ID || '').trim().slice(0, 40),
+    workspaceSlotId: String(process.env.ADSENSE_WORKSPACE_SLOT_ID || '').trim().slice(0, 40),
+  };
+}
+
+let runtimeAdSenseConfig: RuntimeAdSenseConfig = loadInitialAdSenseConfig();
+
+function getEffectiveAdSenseConfig(): RuntimeAdSenseConfig {
+  const clientId = (runtimeAdSenseConfig.clientId || process.env.ADSENSE_CLIENT_ID || '').trim();
+  const landingSlotId = (runtimeAdSenseConfig.landingSlotId || process.env.ADSENSE_LANDING_SLOT_ID || '').trim();
+  const workspaceSlotId = (runtimeAdSenseConfig.workspaceSlotId || process.env.ADSENSE_WORKSPACE_SLOT_ID || '').trim();
+  return {
+    enabled: Boolean(runtimeAdSenseConfig.enabled && /^ca-pub-\d{10,20}$/.test(clientId)),
+    autoAds: Boolean(runtimeAdSenseConfig.autoAds),
+    clientId,
+    landingSlotId,
+    workspaceSlotId,
+    updatedAt: runtimeAdSenseConfig.updatedAt,
+  };
+}
+
+function persistAdSenseConfig(next: RuntimeAdSenseConfig) {
+  runtimeAdSenseConfig = next;
+  try {
+    ensureDataDir();
+    fs.writeFileSync(ADSENSE_CONFIG_FILE, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
+  } catch (err) {
+    console.warn('[AdSense Config] Could not persist AdSense config:', err);
+  }
+}
+
+app.get('/api/adsense/config/public', (_req, res) => {
+  res.json(getEffectiveAdSenseConfig());
+});
+
+app.get('/api/adsense/config', adminRateLimiter, async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status || 403).json({ error: authCheck.error });
+  }
+  res.json({ adsenseConfig: getEffectiveAdSenseConfig() });
+});
+
+app.post('/api/adsense/config', adminRateLimiter, async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status || 403).json({ error: authCheck.error });
+  }
+  const body = req.body || {};
+  const enabled = Boolean(body.enabled);
+  const autoAds = Boolean(body.autoAds);
+  const clientId = String(body.clientId || '').trim().slice(0, 64);
+  const landingSlotId = String(body.landingSlotId || '').trim().slice(0, 40);
+  const workspaceSlotId = String(body.workspaceSlotId || '').trim().slice(0, 40);
+
+  if (clientId && !/^ca-pub-\d{10,20}$/.test(clientId)) {
+    return res.status(400).json({ error: 'Publisher ID must match format ca-pub-XXXXXXXXXXXXXXXX.' });
+  }
+  if (landingSlotId && !/^\d{6,20}$/.test(landingSlotId)) {
+    return res.status(400).json({ error: 'Landing Ad Slot ID must be numeric (6–20 digits).' });
+  }
+  if (workspaceSlotId && !/^\d{6,20}$/.test(workspaceSlotId)) {
+    return res.status(400).json({ error: 'Workspace Ad Slot ID must be numeric (6–20 digits).' });
+  }
+  if (enabled && (!clientId || (!landingSlotId && !workspaceSlotId && !autoAds))) {
+    return res.status(400).json({ error: 'Provide a valid AdSense Publisher ID and at least one Slot ID or Auto Ads.' });
+  }
+
+  const saved: RuntimeAdSenseConfig = {
+    enabled,
+    autoAds,
+    clientId,
+    landingSlotId,
+    workspaceSlotId,
+    updatedAt: new Date().toISOString(),
+  };
+  persistAdSenseConfig(saved);
+  res.json({ ok: true, adsenseConfig: getEffectiveAdSenseConfig() });
+});
+
+// ==========================================
+// SERVER-VERIFIED ENTITLEMENTS STORE
+// ==========================================
+interface RuntimeEntitlementRecord {
+  userId: string;
+  userEmail?: string;
+  planTier: 'free' | 'pro' | 'enterprise';
+  billingCycle: 'monthly' | 'quarterly' | 'annual' | 'lifetime' | null;
+  adFree: boolean;
+  planExpiresAt: string | null;
+  grantedAt: string;
+  paymentId: string;
+}
+
+const ENTITLEMENTS_FILE = path.join(DATA_DIR, 'entitlements.json');
+const runtimeEntitlementsMap = new Map<string, RuntimeEntitlementRecord>();
+
+function loadEntitlementsStore() {
+  try {
+    if (fs.existsSync(ENTITLEMENTS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ENTITLEMENTS_FILE, 'utf8'));
+      if (Array.isArray(parsed)) {
+        parsed.forEach((rec: RuntimeEntitlementRecord) => {
+          if (rec?.userId) runtimeEntitlementsMap.set(rec.userId, rec);
+        });
+      }
+    }
+  } catch {}
+}
+
+function saveEntitlementsStore() {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(ENTITLEMENTS_FILE, JSON.stringify(Array.from(runtimeEntitlementsMap.values()), null, 2), { mode: 0o600 });
+  } catch {}
+}
+
+loadEntitlementsStore();
+
+function grantEntitlementForPayment(payment: RuntimePaymentRecord): RuntimeEntitlementRecord {
+  const durationDays =
+    payment.billingCycle === 'monthly'
+      ? 30
+      : payment.billingCycle === 'quarterly'
+      ? 90
+      : payment.billingCycle === 'annual'
+      ? 365
+      : null;
+  const planExpiresAt = durationDays ? new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000).toISOString() : null;
+  const rec: RuntimeEntitlementRecord = {
+    userId: payment.userId,
+    userEmail: payment.userEmail ? payment.userEmail.toLowerCase() : undefined,
+    planTier: payment.planTier === 'enterprise' ? 'enterprise' : 'pro',
+    billingCycle: payment.billingCycle,
+    adFree: true,
+    planExpiresAt,
+    grantedAt: new Date().toISOString(),
+    paymentId: payment.paymentId,
+  };
+  if (rec.userId && rec.userId !== 'guest') {
+    runtimeEntitlementsMap.set(rec.userId, rec);
+  }
+  if (rec.userEmail) {
+    runtimeEntitlementsMap.set(`email:${rec.userEmail}`, rec);
+  }
+  saveEntitlementsStore();
+  return rec;
+}
+
+function getVerifiedEntitlement(uid?: string | null, email?: string | null): RuntimeEntitlementRecord | null {
+  const now = Date.now();
+  const candidates: Array<RuntimeEntitlementRecord | undefined> = [
+    uid ? runtimeEntitlementsMap.get(uid) : undefined,
+    email ? runtimeEntitlementsMap.get(`email:${email.toLowerCase()}`) : undefined,
+  ];
+  for (const rec of candidates) {
+    if (!rec) continue;
+    if (rec.planExpiresAt && Date.parse(rec.planExpiresAt) <= now) {
+      continue;
+    }
+    return rec;
+  }
+  return null;
+}
+
 interface RuntimePaymentRecord {
   paymentId: string;
   userId: string;
   userEmail?: string;
   userName?: string;
-  planTier: 'free' | 'day' | 'pro';
-  billingCycle: 'daily' | 'monthly' | 'annual';
+  planTier: 'free' | 'pro' | 'enterprise';
+  billingCycle: 'monthly' | 'quarterly' | 'annual' | 'lifetime';
   region: 'IN' | 'INTL';
-  currency: 'INR' | 'USD' | 'EUR' | 'GBP';
+  currency: 'USD';
   amount: number;
   amountUsdEquivalent: number;
-  paymentRail: 'UPI_QR' | 'UPI_ID' | 'PAYPAL' | 'CARD' | 'WALLET';
+  paymentRail: 'PAYPAL';
   connector: string;
   status: 'succeeded' | 'processing' | 'requires_action' | 'failed';
   referenceCode: string;
@@ -2133,59 +2970,36 @@ interface RuntimePaymentIntentExtra {
   payeeName?: string;
   payeeUpiId?: string;
   payoutConfigured: boolean;
-  step1Verified: boolean;
-  maskedInstrument?: string;
+  razorpayOrderId?: string;
+  paypalOrderId?: string;
 }
 
 const runtimePaymentIntents = new Map<string, RuntimePaymentRecord & RuntimePaymentIntentExtra>();
 const runtimePaymentsLedger: RuntimePaymentRecord[] = [];
-const emailOtpChallenges = new Map<string, { email: string; code: string; expiresAt: number; attempts: number }>();
-const verifiedEmailOtpTokens = new Map<string, { email: string; expiresAt: number }>();
+const runtimeCapturedOrders = new Set<string>();
+const runtimeInvoiceOrders = new Map<
+  string,
+  {
+    orderId: string;
+    invoiceId: string;
+    invoiceNumber: string;
+    amount: number;
+    currency: string;
+    payeeEmail?: string;
+    description: string;
+    createdAt: string;
+  }
+>();
 
 const PLAN_RATES = {
-  day: { dailyUsd: 2, dailyInr: 49 },
-  pro: {
-    monthlyUsd: 9,
-    annualTotalUsd: 20,
-    monthlyInr: 149,
-    annualTotalInr: 999,
-  },
+  monthly: { cycle: 'monthly' as const, planTier: 'pro' as const, amountUsd: 15 },
+  quarterly: { cycle: 'quarterly' as const, planTier: 'pro' as const, amountUsd: 39 },
+  annual: { cycle: 'annual' as const, planTier: 'pro' as const, amountUsd: 119 },
+  lifetime: { cycle: 'lifetime' as const, planTier: 'enterprise' as const, amountUsd: 999 },
 };
 
-function passesLuhnCheck(cardDigits: string): boolean {
-  if (!/^\d{13,19}$/.test(cardDigits)) return false;
-  if (/^(\d)\1+$/.test(cardDigits)) return false;
-  let sum = 0;
-  let alt = false;
-  for (let i = cardDigits.length - 1; i >= 0; i--) {
-    let n = parseInt(cardDigits[i], 10);
-    if (alt) {
-      n *= 2;
-      if (n > 9) n -= 9;
-    }
-    sum += n;
-    alt = !alt;
-  }
-  return sum % 10 === 0;
-}
-
-function isValidExpiry(exp: string): boolean {
-  const match = String(exp || '').trim().match(/^(\d{2})\s*\/\s*(\d{2})$/);
-  if (!match) return false;
-  const month = parseInt(match[1], 10);
-  const year = 2000 + parseInt(match[2], 10);
-  if (month < 1 || month > 12) return false;
-  const now = new Date();
-  const currentYear = now.getFullYear();
-  const currentMonth = now.getMonth() + 1;
-  return year > currentYear || (year === currentYear && month >= currentMonth);
-}
-
-function isValidUtr(utr: string): boolean {
-  const clean = String(utr || '').trim();
-  if (!/^[A-Za-z0-9]{10,24}$/.test(clean)) return false;
-  if (/^([A-Za-z0-9])\1+$/.test(clean)) return false;
-  return true;
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
 }
 
 function escapeHtml(raw: unknown): string {
@@ -2314,34 +3128,76 @@ function buildFormattedInvoiceEmailPayload(input: {
   return { subject, htmlBody, emlContent, gmailRawBase64Url };
 }
 
-app.get('/api/payments/payout-config', async (req, res) => {
+function sanitizeAdminPayoutConfig(eff: RuntimePayoutConfig) {
+  const hasRazorpay = Boolean(eff.razorpayKeyId && eff.razorpayKeySecret);
+  const hasPaypal = Boolean(eff.paypalClientId && eff.paypalClientSecret);
+  const acct = eff.accountNumber || '';
+  return {
+    upiId: eff.upiId || '',
+    payeeName: eff.payeeName || '',
+    bankName: eff.bankName || '',
+    accountHolder: eff.accountHolder || '',
+    accountNumber: '',
+    accountNumberLast4: acct ? acct.slice(-4) : '',
+    hasAccountNumber: Boolean(acct),
+    ifscCode: eff.ifscCode || '',
+    razorpayEnabled: Boolean(eff.razorpayEnabled && hasRazorpay),
+    razorpayEnvironment: eff.razorpayEnvironment === 'live' ? 'live' : 'test',
+    razorpayKeyId: eff.razorpayKeyId || '',
+    razorpayKeySecret: '',
+    razorpayKeySecretMasked: maskSecret(eff.razorpayKeySecret),
+    razorpayWebhookSecret: '',
+    razorpayWebhookSecretMasked: maskSecret(eff.razorpayWebhookSecret),
+    hasRazorpayWebhookSecret: Boolean(eff.razorpayWebhookSecret),
+    hasRazorpayConfigured: hasRazorpay,
+    paypalEnabled: Boolean(eff.paypalEnabled && hasPaypal),
+    paypalEnvironment: eff.paypalEnvironment === 'live' ? 'live' : 'sandbox',
+    paypalClientId: eff.paypalClientId || '',
+    paypalClientSecret: '',
+    paypalClientSecretMasked: maskSecret(eff.paypalClientSecret),
+    paypalMerchantEmail: eff.paypalMerchantEmail || '',
+    hasPaypalConfigured: hasPaypal,
+    updatedAt: eff.updatedAt,
+  };
+}
+
+app.get('/api/payments/payout-config', adminRateLimiter, async (req, res) => {
   const authCheck = await verifyAdminRequest(req);
   if (!authCheck.ok) {
     return res.status(authCheck.status || 403).json({ error: authCheck.error });
   }
-  const hasPaypal = Boolean(runtimePayoutConfig.paypalClientId && runtimePayoutConfig.paypalClientSecret);
+  const eff = getEffectivePayoutConfig();
+  const hasRazorpay = Boolean(eff.razorpayKeyId && eff.razorpayKeySecret);
+  const hasPaypal = Boolean(eff.paypalClientId && eff.paypalClientSecret);
   res.json({
-    payoutConfig: runtimePayoutConfig,
-    hasPayoutConfigured: Boolean(runtimePayoutConfig.upiId || runtimePayoutConfig.accountNumber || hasPaypal),
+    payoutConfig: sanitizeAdminPayoutConfig(eff),
+    hasPayoutConfigured: Boolean(hasRazorpay || hasPaypal || eff.upiId || eff.accountNumber),
+    hasRazorpayConfigured: hasRazorpay,
     hasPaypalConfigured: hasPaypal,
   });
 });
 
 app.get('/api/payments/payout-config/public', (_req, res) => {
-  const acct = runtimePayoutConfig.accountNumber || '';
-  const hasPaypal = Boolean(runtimePayoutConfig.paypalClientId && runtimePayoutConfig.paypalClientSecret);
+  const eff = getEffectivePayoutConfig();
+  const acct = eff.accountNumber || '';
+  const hasRazorpay = Boolean(eff.razorpayKeyId && eff.razorpayKeySecret);
+  const hasPaypal = Boolean(eff.paypalClientId && eff.paypalClientSecret);
   res.json({
-    upiId: runtimePayoutConfig.upiId || '',
-    payeeName: runtimePayoutConfig.payeeName || '',
-    bankName: runtimePayoutConfig.bankName || '',
+    upiId: eff.upiId || '',
+    payeeName: eff.payeeName || '',
+    bankName: eff.bankName || '',
     accountNumberLast4: acct ? acct.slice(-4) : '',
-    paypalEnabled: Boolean(runtimePayoutConfig.paypalEnabled ?? hasPaypal),
-    paypalEnvironment: runtimePayoutConfig.paypalEnvironment === 'live' ? 'live' : 'sandbox',
-    paypalClientId: runtimePayoutConfig.paypalClientId || '',
-    paypalMerchantEmail: runtimePayoutConfig.paypalMerchantEmail || '',
+    razorpayEnabled: Boolean(eff.razorpayEnabled && hasRazorpay),
+    razorpayEnvironment: eff.razorpayEnvironment === 'live' ? 'live' : 'test',
+    razorpayKeyId: eff.razorpayKeyId || '',
+    hasRazorpayConfigured: hasRazorpay,
+    paypalEnabled: Boolean(eff.paypalEnabled && hasPaypal),
+    paypalEnvironment: eff.paypalEnvironment === 'live' ? 'live' : 'sandbox',
+    paypalClientId: eff.paypalClientId || '',
+    paypalMerchantEmail: eff.paypalMerchantEmail || '',
     hasPaypalConfigured: hasPaypal,
-    hasPayoutConfigured: Boolean(runtimePayoutConfig.upiId || runtimePayoutConfig.accountNumber || hasPaypal),
-    updatedAt: runtimePayoutConfig.updatedAt,
+    hasPayoutConfigured: Boolean(hasRazorpay || hasPaypal || eff.upiId || eff.accountNumber),
+    updatedAt: eff.updatedAt,
   });
 });
 
@@ -2352,15 +3208,41 @@ async function handleSaveAdminPayoutConfig(req: express.Request, res: express.Re
   }
   try {
     const body = req.body || {};
+    const existingEff = getEffectivePayoutConfig();
+    const resolveSecretInput = (incoming: unknown, existingVal: string | undefined, maxLen = 200): string => {
+      const clean = String(incoming || '').trim().slice(0, maxLen);
+      if (!clean || clean === '__KEEP_EXISTING__' || clean.startsWith('••••')) {
+        return String(existingVal || '').trim();
+      }
+      return clean;
+    };
+
     const upiId = String(body.upiId || '').trim().slice(0, 120);
     const payeeName = String(body.payeeName || '').trim().slice(0, 120);
     const bankName = String(body.bankName || '').trim().slice(0, 120);
     const accountHolder = String(body.accountHolder || '').trim().slice(0, 120);
-    const accountNumber = String(body.accountNumber || '').trim().slice(0, 40);
+    const accountNumber = body.clearAccountNumber
+      ? ''
+      : resolveSecretInput(body.accountNumber, existingEff.accountNumber, 40);
     const ifscCode = String(body.ifscCode || '').trim().toUpperCase().slice(0, 32);
 
+    const razorpayKeyId = String(body.razorpayKeyId || '').trim().slice(0, 200);
+    const razorpayKeySecret = body.clearRazorpaySecret
+      ? ''
+      : resolveSecretInput(body.razorpayKeySecret, existingEff.razorpayKeySecret, 200);
+    const razorpayWebhookSecret = body.clearRazorpayWebhookSecret
+      ? ''
+      : resolveSecretInput(body.razorpayWebhookSecret, existingEff.razorpayWebhookSecret, 200);
+    const razorpayEnvironment: 'test' | 'live' =
+      body.razorpayEnvironment === 'live' || razorpayKeyId.startsWith('rzp_live_') ? 'live' : 'test';
+    const razorpayEnabled = typeof body.razorpayEnabled === 'boolean'
+      ? body.razorpayEnabled
+      : Boolean(razorpayKeyId && razorpayKeySecret);
+
     const paypalClientId = String(body.paypalClientId || '').trim().slice(0, 200);
-    const paypalClientSecret = String(body.paypalClientSecret || '').trim().slice(0, 200);
+    const paypalClientSecret = body.clearPaypalSecret
+      ? ''
+      : resolveSecretInput(body.paypalClientSecret, existingEff.paypalClientSecret, 200);
     const paypalEnvironment: 'sandbox' | 'live' = body.paypalEnvironment === 'live' ? 'live' : 'sandbox';
     const paypalMerchantEmail = String(body.paypalMerchantEmail || '').trim().slice(0, 254);
     const paypalEnabled = typeof body.paypalEnabled === 'boolean'
@@ -2373,11 +3255,14 @@ async function handleSaveAdminPayoutConfig(req: express.Request, res: express.Re
     if (paypalMerchantEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(paypalMerchantEmail)) {
       return res.status(400).json({ error: 'Enter a valid PayPal merchant email address.' });
     }
+    if (razorpayEnabled && (!razorpayKeyId || !razorpayKeySecret)) {
+      return res.status(400).json({ error: 'Provide both your Razorpay Key ID and Key Secret to enable India UPI checkout.' });
+    }
     if (paypalEnabled && (!paypalClientId || !paypalClientSecret)) {
       return res.status(400).json({ error: 'Provide both your PayPal Client ID and PayPal Client Secret to enable PayPal checkout.' });
     }
-    if (!upiId && !accountNumber && !paypalClientId) {
-      return res.status(400).json({ error: 'Provide UPI, bank account or PayPal credentials to receive customer payments.' });
+    if (!razorpayKeyId && !paypalClientId && !upiId && !accountNumber) {
+      return res.status(400).json({ error: 'Provide Razorpay, PayPal, UPI, or bank credentials to receive customer payments.' });
     }
     if (!payeeName) {
       return res.status(400).json({ error: 'Enter a payee or business name.' });
@@ -2390,6 +3275,11 @@ async function handleSaveAdminPayoutConfig(req: express.Request, res: express.Re
       accountHolder,
       accountNumber,
       ifscCode,
+      razorpayEnabled,
+      razorpayEnvironment,
+      razorpayKeyId,
+      razorpayKeySecret,
+      razorpayWebhookSecret,
       paypalEnabled,
       paypalEnvironment,
       paypalClientId,
@@ -2398,27 +3288,281 @@ async function handleSaveAdminPayoutConfig(req: express.Request, res: express.Re
       updatedAt: new Date().toISOString(),
     };
     persistPayoutConfig(saved);
-    res.json({ ok: true, payoutConfig: saved });
+    res.json({ ok: true, payoutConfig: sanitizeAdminPayoutConfig(getEffectivePayoutConfig()) });
   } catch (err: any) {
-    recordFailure('error', 'Payments', 'POST /api/admin/payout-config', 500, err?.message || 'Unable to save payout details.');
-    res.status(500).json({ error: err?.message || 'Unable to save payout details.' });
+    const safeErr = sanitizePublicError(err, 'Unable to save payout details.');
+    recordFailure('error', 'Payments', 'POST /api/admin/payout-config', 500, safeErr);
+    res.status(500).json({ error: safeErr });
   }
 }
 
-app.post('/api/payments/payout-config', handleSaveAdminPayoutConfig);
+app.post('/api/payments/payout-config', adminRateLimiter, handleSaveAdminPayoutConfig);
 app.get('/api/admin/payout-config', async (req, res) => {
   const authCheck = await verifyAdminRequest(req);
   if (!authCheck.ok) {
     return res.status(authCheck.status || 403).json({ error: authCheck.error });
   }
-  const hasPaypal = Boolean(runtimePayoutConfig.paypalClientId && runtimePayoutConfig.paypalClientSecret);
+  const eff = getEffectivePayoutConfig();
+  const hasRazorpay = Boolean(eff.razorpayKeyId && eff.razorpayKeySecret);
+  const hasPaypal = Boolean(eff.paypalClientId && eff.paypalClientSecret);
   res.json({
-    payoutConfig: runtimePayoutConfig,
-    hasPayoutConfigured: Boolean(runtimePayoutConfig.upiId || runtimePayoutConfig.accountNumber || hasPaypal),
+    payoutConfig: sanitizeAdminPayoutConfig(eff),
+    hasPayoutConfigured: Boolean(hasRazorpay || hasPaypal || eff.upiId || eff.accountNumber),
+    hasRazorpayConfigured: hasRazorpay,
     hasPaypalConfigured: hasPaypal,
   });
 });
 app.post('/api/admin/payout-config', handleSaveAdminPayoutConfig);
+
+// ==========================================
+// REAL-TIME TRANSACTIONAL EMAIL NOTIFICATIONS
+// ==========================================
+interface ChannelDeliveryResult {
+  status: 'sent' | 'not_configured' | 'failed';
+  provider?: string;
+  messageId?: string;
+  detail?: string;
+}
+
+async function sendTransactionalEmail(input: {
+  to: string;
+  subject: string;
+  html: string;
+  text?: string;
+}): Promise<ChannelDeliveryResult> {
+  const cfg = getEffectiveNotificationsConfig();
+  const recipient = String(input.to || '').trim();
+  if (!isValidEmail(recipient)) {
+    return { status: 'failed', detail: 'Invalid recipient email address.' };
+  }
+
+  if (cfg.emailProvider === 'resend' || (cfg.emailProvider !== 'smtp' && cfg.resendApiKey)) {
+    if (!cfg.resendApiKey) {
+      return { status: 'not_configured', provider: 'resend', detail: 'Resend API key is not configured.' };
+    }
+    const fromAddr = cfg.emailFrom || 'Liddy Billing <onboarding@resend.dev>';
+    try {
+      const resp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.resendApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: fromAddr,
+          to: [recipient],
+          subject: input.subject,
+          html: input.html,
+          ...(input.text ? { text: input.text } : {}),
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const data: any = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.id) {
+        return {
+          status: 'failed',
+          provider: 'resend',
+          detail: data?.message || data?.error?.message || `Resend returned HTTP ${resp.status}`,
+        };
+      }
+      return {
+        status: 'sent',
+        provider: 'resend',
+        messageId: String(data.id),
+        detail: `Delivered via Resend (${data.id})`,
+      };
+    } catch (err: any) {
+      return {
+        status: 'failed',
+        provider: 'resend',
+        detail: err?.message || 'Network error calling Resend API.',
+      };
+    }
+  }
+
+  if (cfg.emailProvider === 'smtp' || (cfg.smtpHost && cfg.smtpUser && cfg.smtpPass)) {
+    if (!cfg.smtpHost || !cfg.smtpUser || !cfg.smtpPass) {
+      return { status: 'not_configured', provider: 'smtp', detail: 'SMTP host/user/password are incomplete.' };
+    }
+    try {
+      const transporter = nodemailer.createTransport({
+        host: cfg.smtpHost,
+        port: cfg.smtpPort || 587,
+        secure: Boolean(cfg.smtpSecure),
+        auth: {
+          user: cfg.smtpUser,
+          pass: cfg.smtpPass,
+        },
+      });
+      const info = await transporter.sendMail({
+        from: cfg.emailFrom || `Liddy Billing <${cfg.smtpUser}>`,
+        to: recipient,
+        subject: input.subject,
+        html: input.html,
+        ...(input.text ? { text: input.text } : {}),
+      });
+      return {
+        status: 'sent',
+        provider: 'smtp',
+        messageId: String(info?.messageId || ''),
+        detail: `Delivered via SMTP (${info?.messageId || cfg.smtpHost})`,
+      };
+    } catch (err: any) {
+      return {
+        status: 'failed',
+        provider: 'smtp',
+        detail: err?.message || 'SMTP delivery failed.',
+      };
+    }
+  }
+
+  return {
+    status: 'not_configured',
+    detail: 'No email delivery provider (Resend or SMTP) is configured in Admin.',
+  };
+}
+
+async function dispatchPostPaymentConfirmations(params: {
+  payment: RuntimePaymentRecord;
+  recipientEmail: string;
+  receiptPayload: ReturnType<typeof buildFormattedInvoiceEmailPayload>;
+}): Promise<{ email: ChannelDeliveryResult }> {
+  const planTitle = formatServerPlanTitle(params.payment.planTier, params.payment.billingCycle);
+  const summaryText = `Liddy Payment Confirmed: $${params.payment.amount} USD paid via PayPal for ${planTitle}. Ref: ${params.payment.referenceCode}. Thank you!`;
+
+  const emailRes = await sendTransactionalEmail({
+    to: params.recipientEmail,
+    subject: params.receiptPayload.subject,
+    html: params.receiptPayload.htmlBody,
+    text: summaryText,
+  });
+
+  return { email: emailRes };
+}
+
+function sanitizeAdminNotificationsConfig(eff: RuntimeNotificationsConfig) {
+  return {
+    ...getPublicNotificationsConfig(),
+    emailProvider: eff.emailProvider,
+    resendApiKey: '',
+    resendApiKeyMasked: maskSecret(eff.resendApiKey),
+    smtpHost: eff.smtpHost || '',
+    smtpPort: eff.smtpPort || 587,
+    smtpSecure: Boolean(eff.smtpSecure),
+    smtpUser: eff.smtpUser || '',
+    smtpPass: '',
+    smtpPassMasked: maskSecret(eff.smtpPass),
+    emailFrom: eff.emailFrom || '',
+    updatedAt: eff.updatedAt,
+  };
+}
+
+function sanitizeAdminAiImageConfig(cfg: RuntimeAiImageConfig) {
+  return {
+    ...getPublicAiImageConfig(),
+    aiHordeEnabled: cfg.aiHordeEnabled,
+    aiHordeApiKey: '',
+    aiHordeApiKeyMasked: maskSecret(cfg.aiHordeApiKey),
+    cloudflareEnabled: cfg.cloudflareEnabled,
+    cloudflareAccountId: cfg.cloudflareAccountId || '',
+    cloudflareApiToken: '',
+    cloudflareApiTokenMasked: maskSecret(cfg.cloudflareApiToken),
+    huggingfaceEnabled: cfg.huggingfaceEnabled,
+    huggingfaceToken: '',
+    huggingfaceTokenMasked: maskSecret(cfg.huggingfaceToken),
+    queueTimeoutSec: cfg.queueTimeoutSec,
+    updatedAt: cfg.updatedAt,
+  };
+}
+
+app.get('/api/notifications/config/public', (_req, res) => {
+  res.json(getPublicNotificationsConfig());
+});
+
+app.get('/api/admin/notifications-config', async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status || 403).json({ error: authCheck.error });
+  }
+  const eff = getEffectiveNotificationsConfig();
+  res.json({
+    notificationsConfig: sanitizeAdminNotificationsConfig(eff),
+  });
+});
+
+app.post('/api/admin/notifications-config', async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status || 403).json({ error: authCheck.error });
+  }
+  try {
+    const body = req.body || {};
+    const existingEff = getEffectiveNotificationsConfig();
+    const resolveNotifSecret = (incoming: unknown, existingVal: string): string => {
+      const clean = String(incoming || '').trim().slice(0, 250);
+      if (!clean || clean === '__KEEP_EXISTING__' || clean.startsWith('••••')) {
+        return String(existingVal || '').trim();
+      }
+      return clean;
+    };
+    const emailProvider =
+      body.emailProvider === 'resend' || body.emailProvider === 'smtp' ? body.emailProvider : 'none';
+    const resendApiKey = body.clearResendKey ? '' : resolveNotifSecret(body.resendApiKey, existingEff.resendApiKey);
+    const smtpHost = String(body.smtpHost || '').trim().slice(0, 200);
+    const smtpPort = Math.min(65535, Math.max(1, Number(body.smtpPort) || 587));
+    const smtpSecure = Boolean(body.smtpSecure);
+    const smtpUser = String(body.smtpUser || '').trim().slice(0, 200);
+    const smtpPass = body.clearSmtpPass ? '' : resolveNotifSecret(body.smtpPass, existingEff.smtpPass);
+    const emailFrom = String(body.emailFrom || '').trim().slice(0, 200);
+
+    if (emailProvider === 'resend' && !resendApiKey) {
+      return res.status(400).json({ error: 'Provide a Resend API Key to enable Resend email receipts.' });
+    }
+    if (emailProvider === 'smtp' && (!smtpHost || !smtpUser || !smtpPass)) {
+      return res.status(400).json({ error: 'Provide SMTP host, username, and password to enable SMTP email receipts.' });
+    }
+
+    const saved: RuntimeNotificationsConfig = {
+      emailProvider,
+      resendApiKey,
+      smtpHost,
+      smtpPort,
+      smtpSecure,
+      smtpUser,
+      smtpPass,
+      emailFrom,
+      updatedAt: new Date().toISOString(),
+    };
+    persistNotificationsConfig(saved);
+    const eff = getEffectiveNotificationsConfig();
+    res.json({
+      ok: true,
+      notificationsConfig: sanitizeAdminNotificationsConfig(eff),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: sanitizePublicError(err, 'Unable to save notifications settings.') });
+  }
+});
+
+app.post('/api/admin/notifications/test', async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status || 403).json({ error: authCheck.error });
+  }
+  const testEmail = String(req.body?.email || '').trim();
+  if (!testEmail) {
+    return res.status(400).json({ error: 'Enter a recipient email address to send a test receipt.' });
+  }
+
+  const emailResult: ChannelDeliveryResult = await sendTransactionalEmail({
+    to: testEmail,
+    subject: 'Liddy Admin Notification Test — Email Receipts Active',
+    html: '<p>Your <strong>Liddy Financial</strong> post-payment email confirmation pipeline is live and verified.</p>',
+    text: 'Your Liddy Financial post-payment email confirmation pipeline is live and verified.',
+  });
+
+  res.json({ ok: true, email: emailResult });
+});
 
 app.get('/api/ai/image-config/public', (_req, res) => {
   res.json(getPublicAiImageConfig());
@@ -2430,10 +3574,7 @@ app.get('/api/admin/ai-image-config', async (req, res) => {
     return res.status(authCheck.status || 403).json({ error: authCheck.error });
   }
   res.json({
-    aiImageConfig: {
-      ...runtimeAiImageConfig,
-      ...getPublicAiImageConfig(),
-    },
+    aiImageConfig: sanitizeAdminAiImageConfig(runtimeAiImageConfig),
   });
 });
 
@@ -2445,14 +3586,27 @@ app.post('/api/admin/ai-image-config', async (req, res) => {
   try {
     const body = req.body || {};
     const timeoutNum = Number(body.queueTimeoutSec);
+    const resolveImageSecret = (incoming: unknown, existingVal: string, maxLen = 250): string => {
+      const clean = String(incoming || '').trim().slice(0, maxLen);
+      if (!clean || clean === '__KEEP_EXISTING__' || clean.startsWith('••••')) {
+        return String(existingVal || '').trim();
+      }
+      return clean;
+    };
     const saved: RuntimeAiImageConfig = {
       aiHordeEnabled: body.aiHordeEnabled !== false,
-      aiHordeApiKey: String(body.aiHordeApiKey || '').trim().slice(0, 120),
+      aiHordeApiKey: body.clearAiHordeKey
+        ? ''
+        : resolveImageSecret(body.aiHordeApiKey, runtimeAiImageConfig.aiHordeApiKey, 120),
       cloudflareEnabled: Boolean(body.cloudflareEnabled),
       cloudflareAccountId: String(body.cloudflareAccountId || '').trim().slice(0, 120),
-      cloudflareApiToken: String(body.cloudflareApiToken || '').trim().slice(0, 250),
+      cloudflareApiToken: body.clearCloudflareToken
+        ? ''
+        : resolveImageSecret(body.cloudflareApiToken, runtimeAiImageConfig.cloudflareApiToken, 250),
       huggingfaceEnabled: Boolean(body.huggingfaceEnabled),
-      huggingfaceToken: String(body.huggingfaceToken || '').trim().slice(0, 250),
+      huggingfaceToken: body.clearHuggingfaceToken
+        ? ''
+        : resolveImageSecret(body.huggingfaceToken, runtimeAiImageConfig.huggingfaceToken, 250),
       queueTimeoutSec: Number.isFinite(timeoutNum) ? Math.min(90, Math.max(15, Math.round(timeoutNum))) : 45,
       updatedAt: new Date().toISOString(),
     };
@@ -2465,14 +3619,12 @@ app.post('/api/admin/ai-image-config', async (req, res) => {
     persistAiImageConfig(saved);
     res.json({
       ok: true,
-      aiImageConfig: {
-        ...saved,
-        ...getPublicAiImageConfig(),
-      },
+      aiImageConfig: sanitizeAdminAiImageConfig(saved),
     });
   } catch (err: any) {
-    recordFailure('error', 'AI', 'POST /api/admin/ai-image-config', 500, err?.message || 'Unable to save image engine configuration.');
-    res.status(500).json({ error: err?.message || 'Unable to save image engine configuration.' });
+    const safeErr = sanitizePublicError(err, 'Unable to save image engine configuration.');
+    recordFailure('error', 'AI', 'POST /api/admin/ai-image-config', 500, safeErr);
+    res.status(500).json({ error: safeErr });
   }
 });
 
@@ -2558,169 +3710,350 @@ app.post('/api/admin/ai-image-probe', async (req, res) => {
   res.json(results);
 });
 
-app.get('/api/geo/region', async (req, res) => {
+const COUNTRY_TO_CURRENCY: Record<string, { code: string; symbol: string; name: string }> = {
+  US: { code: 'USD', symbol: '$', name: 'US Dollar' },
+  IN: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
+  GB: { code: 'GBP', symbol: '£', name: 'British Pound' },
+  UK: { code: 'GBP', symbol: '£', name: 'British Pound' },
+  DE: { code: 'EUR', symbol: '€', name: 'Euro' },
+  FR: { code: 'EUR', symbol: '€', name: 'Euro' },
+  IT: { code: 'EUR', symbol: '€', name: 'Euro' },
+  ES: { code: 'EUR', symbol: '€', name: 'Euro' },
+  NL: { code: 'EUR', symbol: '€', name: 'Euro' },
+  BE: { code: 'EUR', symbol: '€', name: 'Euro' },
+  AT: { code: 'EUR', symbol: '€', name: 'Euro' },
+  IE: { code: 'EUR', symbol: '€', name: 'Euro' },
+  PT: { code: 'EUR', symbol: '€', name: 'Euro' },
+  FI: { code: 'EUR', symbol: '€', name: 'Euro' },
+  GR: { code: 'EUR', symbol: '€', name: 'Euro' },
+  JP: { code: 'JPY', symbol: '¥', name: 'Japanese Yen' },
+  CN: { code: 'CNY', symbol: 'CN¥', name: 'Chinese Yuan' },
+  HK: { code: 'HKD', symbol: 'HK$', name: 'Hong Kong Dollar' },
+  SG: { code: 'SGD', symbol: 'S$', name: 'Singapore Dollar' },
+  AU: { code: 'AUD', symbol: 'A$', name: 'Australian Dollar' },
+  CA: { code: 'CAD', symbol: 'CA$', name: 'Canadian Dollar' },
+  CH: { code: 'CHF', symbol: 'CHF ', name: 'Swiss Franc' },
+  AE: { code: 'AED', symbol: 'AED ', name: 'UAE Dirham' },
+  SA: { code: 'SAR', symbol: 'SAR ', name: 'Saudi Riyal' },
+  BR: { code: 'BRL', symbol: 'R$', name: 'Brazilian Real' },
+  MX: { code: 'MXN', symbol: 'MX$', name: 'Mexican Peso' },
+  KR: { code: 'KRW', symbol: '₩', name: 'South Korean Won' },
+  SE: { code: 'SEK', symbol: 'SEK ', name: 'Swedish Krona' },
+  NO: { code: 'NOK', symbol: 'NOK ', name: 'Norwegian Krone' },
+  DK: { code: 'DKK', symbol: 'DKK ', name: 'Danish Krone' },
+  NZ: { code: 'NZD', symbol: 'NZ$', name: 'New Zealand Dollar' },
+  ZA: { code: 'ZAR', symbol: 'R ', name: 'South African Rand' },
+  ID: { code: 'IDR', symbol: 'Rp ', name: 'Indonesian Rupiah' },
+  MY: { code: 'MYR', symbol: 'RM ', name: 'Malaysian Ringgit' },
+  TH: { code: 'THB', symbol: '฿', name: 'Thai Baht' },
+  PH: { code: 'PHP', symbol: '₱', name: 'Philippine Peso' },
+  PL: { code: 'PLN', symbol: 'zł', name: 'Polish Zloty' },
+  TR: { code: 'TRY', symbol: '₺', name: 'Turkish Lira' },
+  IL: { code: 'ILS', symbol: '₪', name: 'Israeli Shekel' },
+  NG: { code: 'NGN', symbol: '₦', name: 'Nigerian Naira' },
+};
+
+const TZ_TO_COUNTRY: Record<string, string> = {
+  'Asia/Kolkata': 'IN',
+  'Asia/Calcutta': 'IN',
+  'Asia/Delhi': 'IN',
+  'Europe/London': 'GB',
+  'Europe/Berlin': 'DE',
+  'Europe/Paris': 'FR',
+  'Europe/Madrid': 'ES',
+  'Europe/Rome': 'IT',
+  'Europe/Amsterdam': 'NL',
+  'Europe/Zurich': 'CH',
+  'Asia/Tokyo': 'JP',
+  'Asia/Singapore': 'SG',
+  'Asia/Hong_Kong': 'HK',
+  'Asia/Dubai': 'AE',
+  'Asia/Seoul': 'KR',
+  'Australia/Sydney': 'AU',
+  'Australia/Melbourne': 'AU',
+  'America/Toronto': 'CA',
+  'America/Vancouver': 'CA',
+  'America/Sao_Paulo': 'BR',
+  'America/Mexico_City': 'MX',
+};
+
+let fxRatesCache: {
+  rates: Record<string, number>;
+  source: string;
+  updatedAt: string;
+  expiresAt: number;
+} | null = null;
+
+async function fetchLiveUsdFxRates(): Promise<{ rates: Record<string, number>; source: string; updatedAt: string }> {
+  if (fxRatesCache && fxRatesCache.expiresAt > Date.now()) {
+    return {
+      rates: fxRatesCache.rates,
+      source: fxRatesCache.source,
+      updatedAt: fxRatesCache.updatedAt,
+    };
+  }
   try {
-    const headerCandidates = [
-      req.headers['cf-ipcountry'],
-      req.headers['x-vercel-ip-country'],
-      req.headers['x-appengine-country'],
-      req.headers['x-country-code'],
-      req.headers['x-geo-country'],
-      req.headers['x-client-country'],
-    ];
-    for (const raw of headerCandidates) {
-      const code = String(raw || '').trim().toUpperCase();
-      if (/^[A-Z]{2}$/.test(code) && code !== 'XX' && code !== 'T1') {
-        return res.json({
-          region: code === 'IN' ? 'IN' : 'INTL',
-          countryCode: code,
-          source: 'header',
-        });
+    const resp = await fetch('https://open.er-api.com/v6/latest/USD', {
+      signal: AbortSignal.timeout(4500),
+    });
+    if (resp.ok) {
+      const json: any = await resp.json().catch(() => null);
+      if (json?.rates && typeof json.rates === 'object' && Number(json.rates.EUR || json.rates.INR) > 0) {
+        const updatedAt = json.time_last_update_utc
+          ? new Date(json.time_last_update_utc).toISOString()
+          : new Date().toISOString();
+        fxRatesCache = {
+          rates: { USD: 1, ...json.rates },
+          source: 'open.er-api.com',
+          updatedAt,
+          expiresAt: Date.now() + 20 * 60 * 1000,
+        };
+        return { rates: fxRatesCache.rates, source: fxRatesCache.source, updatedAt };
       }
     }
+  } catch {}
 
-    const tzHint = String(req.query.tz || '').trim();
-    const forwardedFor = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    const rawIp = forwardedFor || req.socket?.remoteAddress || '';
-    const cleanIp = rawIp.replace(/^::ffff:/, '').trim();
-    const isPrivateIp =
-      !cleanIp ||
-      cleanIp === '::1' ||
-      cleanIp === '127.0.0.1' ||
-      cleanIp.startsWith('10.') ||
-      cleanIp.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(cleanIp);
-
-    if (!isPrivateIp) {
-      try {
-        const ipResp = await fetch(`https://ipapi.co/${encodeURIComponent(cleanIp)}/country/`, {
-          signal: AbortSignal.timeout(1200),
-        });
-        if (ipResp.ok) {
-          const code = (await ipResp.text()).trim().toUpperCase();
-          if (/^[A-Z]{2}$/.test(code)) {
-            return res.json({
-              region: code === 'IN' ? 'IN' : 'INTL',
-              countryCode: code,
-              source: 'ip',
-            });
-          }
-        }
-      } catch {}
+  try {
+    const resp2 = await fetch('https://api.frankfurter.app/latest?from=USD', {
+      signal: AbortSignal.timeout(4500),
+    });
+    if (resp2.ok) {
+      const json2: any = await resp2.json().catch(() => null);
+      if (json2?.rates && typeof json2.rates === 'object') {
+        const updatedAt = new Date().toISOString();
+        fxRatesCache = {
+          rates: { USD: 1, ...json2.rates },
+          source: 'api.frankfurter.app',
+          updatedAt,
+          expiresAt: Date.now() + 20 * 60 * 1000,
+        };
+        return { rates: fxRatesCache.rates, source: fxRatesCache.source, updatedAt };
+      }
     }
+  } catch {}
 
-    const tzIsIndia =
-      tzHint.includes('Kolkata') ||
-      tzHint.includes('Calcutta') ||
-      tzHint === 'Asia/Delhi' ||
-      tzHint === 'IST';
+  if (fxRatesCache) {
+    return {
+      rates: fxRatesCache.rates,
+      source: fxRatesCache.source,
+      updatedAt: fxRatesCache.updatedAt,
+    };
+  }
+  return {
+    rates: { USD: 1 },
+    source: 'unavailable',
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function resolveVisitorCountry(req: express.Request): Promise<{ countryCode: string; countryName: string; source: string }> {
+  const headerCandidates = [
+    req.headers['cf-ipcountry'],
+    req.headers['x-vercel-ip-country'],
+    req.headers['x-appengine-country'],
+    req.headers['x-country-code'],
+    req.headers['x-geo-country'],
+    req.headers['x-client-country'],
+  ];
+  for (const raw of headerCandidates) {
+    const code = String(raw || '').trim().toUpperCase();
+    if (/^[A-Z]{2}$/.test(code) && code !== 'XX' && code !== 'T1') {
+      return { countryCode: code, countryName: code, source: 'header' };
+    }
+  }
+
+  const tzHint = String(req.query.tz || '').trim();
+  const forwardedFor = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const rawIp = forwardedFor || req.socket?.remoteAddress || '';
+  const cleanIp = rawIp.replace(/^::ffff:/, '').trim();
+  const isPrivateIp =
+    !cleanIp ||
+    cleanIp === '::1' ||
+    cleanIp === '127.0.0.1' ||
+    cleanIp.startsWith('10.') ||
+    cleanIp.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(cleanIp);
+
+  if (!isPrivateIp) {
+    try {
+      const ipResp = await fetch(`https://ipapi.co/${encodeURIComponent(cleanIp)}/json/`, {
+        signal: AbortSignal.timeout(2200),
+      });
+      if (ipResp.ok) {
+        const data: any = await ipResp.json().catch(() => null);
+        const code = String(data?.country_code || '').trim().toUpperCase();
+        if (/^[A-Z]{2}$/.test(code)) {
+          return {
+            countryCode: code,
+            countryName: String(data?.country_name || code),
+            source: 'ipapi',
+          };
+        }
+      }
+    } catch {}
+
+    try {
+      const ipWho = await fetch(`https://ipwho.is/${encodeURIComponent(cleanIp)}`, {
+        signal: AbortSignal.timeout(2200),
+      });
+      if (ipWho.ok) {
+        const data: any = await ipWho.json().catch(() => null);
+        const code = String(data?.country_code || '').trim().toUpperCase();
+        if (data?.success !== false && /^[A-Z]{2}$/.test(code)) {
+          return {
+            countryCode: code,
+            countryName: String(data?.country || code),
+            source: 'ipwhois',
+          };
+        }
+      }
+    } catch {}
+  }
+
+  if (tzHint && TZ_TO_COUNTRY[tzHint]) {
+    const code = TZ_TO_COUNTRY[tzHint];
+    return { countryCode: code, countryName: code, source: 'timezone' };
+  }
+  if (tzHint.includes('Kolkata') || tzHint.includes('Calcutta') || tzHint === 'Asia/Delhi' || tzHint === 'IST') {
+    return { countryCode: 'IN', countryName: 'India', source: 'timezone' };
+  }
+  return { countryCode: 'US', countryName: 'United States', source: 'default' };
+}
+
+app.get('/api/geo/region', async (req, res) => {
+  try {
+    const geo = await resolveVisitorCountry(req);
     return res.json({
-      region: tzIsIndia ? 'IN' : 'INTL',
-      countryCode: tzIsIndia ? 'IN' : 'US',
-      source: tzHint ? 'timezone' : 'default',
+      region: geo.countryCode === 'IN' ? 'IN' : 'INTL',
+      countryCode: geo.countryCode,
+      countryName: geo.countryName,
+      source: geo.source,
     });
   } catch {
-    return res.json({ region: 'INTL', countryCode: 'US', source: 'fallback' });
+    return res.json({ region: 'INTL', countryCode: 'US', countryName: 'United States', source: 'fallback' });
   }
 });
 
-app.get('/api/payments/methods', (req, res) => {
-  const country = String(req.query.country || 'IN').toUpperCase() === 'IN' ? 'IN' : 'INTL';
+app.get('/api/geo/currency', async (req, res) => {
+  try {
+    const [geo, fx] = await Promise.all([resolveVisitorCountry(req), fetchLiveUsdFxRates()]);
+    const mapped = COUNTRY_TO_CURRENCY[geo.countryCode] || { code: 'USD', symbol: '$', name: 'US Dollar' };
+    const rate = mapped.code === 'USD' ? 1 : Number(fx.rates[mapped.code] || 0);
+    const resolvedCurrency = rate > 0 ? mapped : { code: 'USD', symbol: '$', name: 'US Dollar' };
+    const resolvedRate = rate > 0 ? rate : 1;
+
+    return res.json({
+      region: geo.countryCode === 'IN' ? 'IN' : 'INTL',
+      countryCode: geo.countryCode,
+      countryName: geo.countryName,
+      currencyCode: resolvedCurrency.code,
+      currencySymbol: resolvedCurrency.symbol,
+      currencyName: resolvedCurrency.name,
+      usdToLocalRate: resolvedRate,
+      fxRateFromUsd: resolvedRate,
+      rateSource: fx.source,
+      source: geo.source,
+      updatedAt: fx.updatedAt,
+    });
+  } catch {
+    return res.json({
+      region: 'INTL',
+      countryCode: 'US',
+      countryName: 'United States',
+      currencyCode: 'USD',
+      currencySymbol: '$',
+      currencyName: 'US Dollar',
+      usdToLocalRate: 1,
+      fxRateFromUsd: 1,
+      rateSource: 'unavailable',
+      source: 'fallback',
+      updatedAt: new Date().toISOString(),
+    });
+  }
+});
+
+app.get('/api/payments/methods', (_req, res) => {
   res.json({
-    gateway: 'Multi-Currency Checkout Router',
-    country,
-    currency: country === 'IN' ? 'INR' : 'USD',
-    rails: country === 'IN'
-      ? [
-          { rail: 'UPI_QR', label: 'UPI QR Scan', connector: 'in_upi_qr' },
-          { rail: 'UPI_ID', label: 'UPI ID / Handle', connector: 'in_upi_collect' },
-        ]
-      : [
-          { rail: 'PAYPAL', label: 'PayPal', connector: 'paypal_checkout' },
-        ],
+    gateway: 'PayPal Orders v2',
+    country: 'INTL',
+    currency: 'USD',
+    rails: [{ rail: 'PAYPAL', label: 'PayPal (USD Global Checkout)', connector: 'paypal_checkout' }],
   });
 });
 
+function resolvePlanCharge(requestedTierRaw: string, requestedCycleRaw: string) {
+  const tier = String(requestedTierRaw || '').toLowerCase();
+  const cycle = String(requestedCycleRaw || '').toLowerCase();
+
+  if (tier === 'enterprise' || cycle === 'lifetime') {
+    return {
+      planTier: 'enterprise' as const,
+      billingCycle: 'lifetime' as const,
+      currency: 'USD' as const,
+      amount: PLAN_RATES.lifetime.amountUsd,
+      amountUsdEquivalent: PLAN_RATES.lifetime.amountUsd,
+    };
+  }
+  if (cycle === 'annual' || cycle === 'yearly') {
+    return {
+      planTier: 'pro' as const,
+      billingCycle: 'annual' as const,
+      currency: 'USD' as const,
+      amount: PLAN_RATES.annual.amountUsd,
+      amountUsdEquivalent: PLAN_RATES.annual.amountUsd,
+    };
+  }
+  if (cycle === 'quarterly' || cycle === '3m' || cycle === '3_months') {
+    return {
+      planTier: 'pro' as const,
+      billingCycle: 'quarterly' as const,
+      currency: 'USD' as const,
+      amount: PLAN_RATES.quarterly.amountUsd,
+      amountUsdEquivalent: PLAN_RATES.quarterly.amountUsd,
+    };
+  }
+  return {
+    planTier: 'pro' as const,
+    billingCycle: 'monthly' as const,
+    currency: 'USD' as const,
+    amount: PLAN_RATES.monthly.amountUsd,
+    amountUsdEquivalent: PLAN_RATES.monthly.amountUsd,
+  };
+}
+
 app.post('/api/payments/create-intent', async (req, res) => {
   try {
-    const body = req.body || {};
-    const requestedTier = String(body.planTier || 'pro').toLowerCase();
-    const billingCycle: 'daily' | 'monthly' | 'annual' =
-      requestedTier === 'day' || body.billingCycle === 'daily'
-        ? 'daily'
-        : body.billingCycle === 'annual'
-        ? 'annual'
-        : 'monthly';
-    const planTier: 'day' | 'pro' = billingCycle === 'daily' || requestedTier === 'day' ? 'day' : 'pro';
-    const region: 'IN' | 'INTL' = body.region === 'IN' ? 'IN' : 'INTL';
-    const validRails = new Set(['UPI_QR', 'UPI_ID', 'PAYPAL']);
-    if (body.paymentRail && !validRails.has(body.paymentRail)) {
-      return res.status(400).json({ error: 'Selected payment method is not supported. Use UPI in India or PayPal internationally.' });
+    const authUser = await verifyFirebaseUserToken(req);
+    if (!authUser.ok || !authUser.uid) {
+      return res.status(authUser.status || 401).json({ error: authUser.error || 'Sign in required to initialize subscription checkout.' });
     }
-    const paymentRail = validRails.has(body.paymentRail)
-      ? body.paymentRail
-      : region === 'IN'
-      ? 'UPI_QR'
-      : 'PAYPAL';
-
-    const amountUsdEquivalent =
-      planTier === 'day'
-        ? PLAN_RATES.day.dailyUsd
-        : billingCycle === 'annual'
-        ? PLAN_RATES.pro.annualTotalUsd
-        : PLAN_RATES.pro.monthlyUsd;
-    const currency: 'INR' | 'USD' = region === 'IN' ? 'INR' : 'USD';
-    const amount =
-      region === 'IN'
-        ? planTier === 'day'
-          ? PLAN_RATES.day.dailyInr
-          : billingCycle === 'annual'
-          ? PLAN_RATES.pro.annualTotalInr
-          : PLAN_RATES.pro.monthlyInr
-        : amountUsdEquivalent;
-
-    const connectorMap: Record<string, string> = {
-      UPI_QR: 'in_upi_qr',
-      UPI_ID: 'in_upi_collect',
-      PAYPAL: 'paypal_checkout',
-    };
-
-    const paymentId = `pay_hs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const clientSecret = `${paymentId}_secret_${Math.random().toString(36).slice(2, 10)}`;
-    const referenceCode = `HS-${region}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-    const configuredUpi = (runtimePayoutConfig.upiId || '').trim();
-    const configuredPayee = (runtimePayoutConfig.payeeName || runtimePayoutConfig.accountHolder || 'Account Owner').trim();
-    const hasPaypal = Boolean(runtimePayoutConfig.paypalClientId && runtimePayoutConfig.paypalClientSecret);
-    const payoutConfigured = region === 'IN'
-      ? Boolean(configuredUpi || runtimePayoutConfig.accountNumber)
-      : hasPaypal;
-
-    const upiUri =
-      region === 'IN' && configuredUpi
-        ? `upi://pay?pa=${encodeURIComponent(configuredUpi)}&pn=${encodeURIComponent(configuredPayee)}&am=${amount.toFixed(2)}&cu=INR&tn=${encodeURIComponent(
-            `Liddy ${planTier.toUpperCase()} ${referenceCode}`
-          )}`
-        : undefined;
+    const body = req.body || {};
+    const { planTier, billingCycle, currency, amount, amountUsdEquivalent } = resolvePlanCharge(
+      body.planTier,
+      body.billingCycle
+    );
+    const eff = getEffectivePayoutConfig();
+    const hasPaypal = Boolean(eff.paypalClientId && eff.paypalClientSecret);
+    const paymentId = `pay_usd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const clientSecret = `${paymentId}_secret_${crypto.randomBytes(8).toString('hex')}`;
+    const referenceCode = `LID-USD-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
 
     const intent: RuntimePaymentRecord & RuntimePaymentIntentExtra = {
       paymentId,
       clientSecret,
-      upiUri,
-      payeeName: configuredPayee,
-      payeeUpiId: configuredUpi || undefined,
-      payoutConfigured,
-      step1Verified: false,
-      userId: String(body.userId || 'guest').slice(0, 128),
-      userEmail: body.userEmail ? String(body.userEmail).slice(0, 254) : undefined,
+      payeeName: (eff.payeeName || 'Liddy Workspace Billing').trim(),
+      payoutConfigured: hasPaypal,
+      userId: authUser.uid.slice(0, 128),
+      userEmail: authUser.email ? authUser.email : body.userEmail ? String(body.userEmail).slice(0, 254) : undefined,
       userName: body.userName ? String(body.userName).slice(0, 120) : undefined,
       planTier,
       billingCycle,
-      region,
+      region: 'INTL',
       currency,
       amount,
       amountUsdEquivalent,
-      paymentRail: paymentRail as any,
-      connector: connectorMap[paymentRail] || 'checkout_router',
+      paymentRail: 'PAYPAL',
+      connector: 'paypal_checkout',
       status: 'requires_action',
       referenceCode,
       createdAt: new Date().toISOString(),
@@ -2730,364 +4063,82 @@ app.post('/api/payments/create-intent', async (req, res) => {
     res.status(201).json({
       ...intent,
       paypalConfigured: hasPaypal,
-      paypalClientId: runtimePayoutConfig.paypalClientId || '',
-      paypalEnvironment: runtimePayoutConfig.paypalEnvironment === 'live' ? 'live' : 'sandbox',
-      paypalMerchantEmail: runtimePayoutConfig.paypalMerchantEmail || '',
+      paypalClientId: eff.paypalClientId || '',
+      paypalEnvironment: eff.paypalEnvironment || 'sandbox',
+      paypalMerchantEmail: eff.paypalMerchantEmail || '',
     });
   } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Unable to initialize payment intent' });
+    res.status(500).json({ error: sanitizePublicError(err, 'Unable to initialize payment session.') });
   }
 });
 
-// Step 1 Instrument Validation — real SMS confirmation happens next via Firebase Phone Auth
-app.post('/api/payments/authorize-rail', (req, res) => {
-  try {
-    const body = req.body || {};
-    const paymentId = String(body.paymentId || '');
-    const existing = runtimePaymentIntents.get(paymentId);
-    if (!existing) {
-      return res.status(404).json({ error: 'Payment session expired or not found.' });
-    }
-
-    const rail = String(body.paymentRail || existing.paymentRail);
-    let maskedInstrument = '';
-
-    if (rail === 'UPI_ID') {
-      const vpa = String(body.upiId || '').trim();
-      if (!/^[a-zA-Z0-9._-]{2,}@[a-zA-Z]{2,}$/.test(vpa)) {
-        return res.status(400).json({ error: 'Enter a valid UPI ID (example: name@okicici).' });
-      }
-      maskedInstrument = vpa;
-    } else if (rail === 'UPI_QR') {
-      const utr = String(body.upiRef || '').trim();
-      if (!isValidUtr(utr)) {
-        return res.status(400).json({
-          error: 'Scan the UPI QR and enter your 10–24 character UTR transaction reference first.',
-        });
-      }
-      maskedInstrument = `UPI QR (Ref ${utr})`;
-    } else if (rail === 'PAYPAL') {
-      const hasPaypal = Boolean(runtimePayoutConfig.paypalClientId && runtimePayoutConfig.paypalClientSecret);
-      if (!hasPaypal) {
-        return res.status(400).json({
-          error: 'PayPal receiving credentials are not configured in Admin yet.',
-        });
-      }
-      const buyerEmail = String(body.userEmail || existing.userEmail || '').trim();
-      if (!buyerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyerEmail)) {
-        return res.status(400).json({ error: 'Enter a valid billing email to continue to PayPal.' });
-      }
-      maskedInstrument = `PayPal (${buyerEmail})`;
-    } else {
-      return res.status(400).json({ error: 'Selected payment method is unavailable. Use UPI in India or PayPal internationally.' });
-    }
-
-    existing.step1Verified = true;
-    existing.maskedInstrument = maskedInstrument;
-    existing.paymentRail = rail as any;
-    runtimePaymentIntents.set(paymentId, existing);
-
-    res.json({
-      ok: true,
-      requiresSmsVerification: true,
-      maskedInstrument,
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Unable to authorize payment instrument' });
-  }
+app.post('/api/payments/razorpay/create-order', (_req, res) => {
+  res.status(410).json({
+    error: 'All subscriptions are settled in USD via PayPal Orders v2. Use USD checkout instead.',
+  });
 });
 
-async function verifyFirebasePhoneIdToken(
-  idToken: string,
-  expectedPhone?: string
-): Promise<{ valid: boolean; phoneNumber?: string; error?: string }> {
-  if (!FIREBASE_WEB_API_KEY) {
-    return { valid: false, error: 'Firebase verification key is unavailable on server.' };
-  }
-  try {
-    const resp = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-        signal: AbortSignal.timeout(8000),
-      }
-    );
-    const data: any = await resp.json().catch(() => ({}));
-    if (!resp.ok || !Array.isArray(data?.users) || data.users.length === 0) {
-      return { valid: false, error: 'SMS verification token expired or invalid. Verify your phone code again.' };
-    }
-    const phone = String(data.users[0]?.phoneNumber || '').trim();
-    if (!phone) {
-      return { valid: false, error: 'Verified account did not include a confirmed phone number.' };
-    }
-    if (expectedPhone && expectedPhone.trim() && phone !== expectedPhone.trim()) {
-      return { valid: false, error: 'Verified phone number does not match the checkout phone number.' };
-    }
-    return { valid: true, phoneNumber: phone };
-  } catch (err: any) {
-    return { valid: false, error: err?.message || 'Unable to verify SMS confirmation token.' };
-  }
-}
-
-app.post('/api/payments/email-otp/send', async (req, res) => {
-  try {
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return res.status(400).json({ error: 'Enter a valid email address to receive your verification code.' });
-    }
-    const code = String(Math.floor(100000 + Math.random() * 900000));
-    const challengeId = `eotp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    emailOtpChallenges.set(challengeId, {
-      email,
-      code,
-      expiresAt: Date.now() + 10 * 60 * 1000,
-      attempts: 0,
-    });
-
-    // Clean expired entries
-    const now = Date.now();
-    for (const [k, v] of emailOtpChallenges.entries()) {
-      if (v.expiresAt < now) emailOtpChallenges.delete(k);
-    }
-
-    let deliveredViaEmail = false;
-    const resendKey = process.env.RESEND_API_KEY;
-    if (resendKey) {
-      try {
-        const mailResp = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${resendKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            from: process.env.RESEND_FROM_EMAIL || 'Liddy Checkout <onboarding@resend.dev>',
-            to: [email],
-            subject: `Your Liddy checkout verification code: ${code}`,
-            html: `<p>Your 6-digit Liddy verification code is <strong>${code}</strong>. It expires in 10 minutes.</p>`,
-          }),
-          signal: AbortSignal.timeout(7000),
-        });
-        deliveredViaEmail = mailResp.ok;
-      } catch {
-        deliveredViaEmail = false;
-      }
-    }
-
-    res.json({
-      ok: true,
-      challengeId,
-      email,
-      expiresInSec: 600,
-      deliveryMode: deliveredViaEmail ? 'email_inbox' : 'in_app_fallback',
-      ...(deliveredViaEmail ? {} : { previewCode: code }),
-      notice: deliveredViaEmail
-        ? `6-digit verification code sent to ${email}.`
-        : 'Firebase SMS is not active yet — use this 6-digit email verification code to complete checkout securely.',
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Unable to generate verification code.' });
-  }
+app.post('/api/payments/razorpay/verify', (_req, res) => {
+  res.status(410).json({
+    error: 'Legacy INR Razorpay subscription billing has been retired in favor of USD PayPal checkout.',
+  });
 });
 
-app.post('/api/payments/email-otp/verify', (req, res) => {
-  try {
-    const challengeId = String(req.body?.challengeId || '').trim();
-    const code = String(req.body?.code || '').trim();
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    const record = emailOtpChallenges.get(challengeId);
-    if (!record) {
-      return res.status(404).json({ error: 'Verification code expired or not found. Request a new code.' });
-    }
-    if (Date.now() > record.expiresAt) {
-      emailOtpChallenges.delete(challengeId);
-      return res.status(400).json({ error: 'Verification code expired. Request a new code.' });
-    }
-    if (email && email !== record.email) {
-      return res.status(400).json({ error: 'Email address does not match this verification request.' });
-    }
-    record.attempts += 1;
-    if (record.attempts > 5) {
-      emailOtpChallenges.delete(challengeId);
-      return res.status(429).json({ error: 'Too many invalid attempts. Request a new code.' });
-    }
-    if (code !== record.code) {
-      return res.status(400).json({ error: 'Incorrect 6-digit code. Please check and try again.' });
-    }
-
-    emailOtpChallenges.delete(challengeId);
-    const emailOtpToken = `etok_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
-    verifiedEmailOtpTokens.set(emailOtpToken, {
-      email: record.email,
-      expiresAt: Date.now() + 20 * 60 * 1000,
-    });
-
-    res.json({
-      ok: true,
-      emailOtpToken,
-      verifiedEmail: record.email,
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Unable to verify email code.' });
-  }
-});
-
-async function verifyCheckoutIdentity(body: any): Promise<{ valid: boolean; label?: string; method?: 'sms' | 'email'; error?: string }> {
-  const firebasePhoneIdToken = String(body?.firebasePhoneIdToken || '').trim();
-  const expectedPhone = String(body?.verifiedPhoneNumber || '').trim();
-  const emailOtpToken = String(body?.emailOtpToken || '').trim();
-
-  if (firebasePhoneIdToken) {
-    const phoneCheck = await verifyFirebasePhoneIdToken(firebasePhoneIdToken, expectedPhone);
-    if (!phoneCheck.valid) {
-      return { valid: false, error: phoneCheck.error || 'SMS phone verification failed.' };
-    }
-    return { valid: true, label: phoneCheck.phoneNumber, method: 'sms' };
-  }
-
-  if (emailOtpToken) {
-    const tokenRecord = verifiedEmailOtpTokens.get(emailOtpToken);
-    if (!tokenRecord || Date.now() > tokenRecord.expiresAt) {
-      verifiedEmailOtpTokens.delete(emailOtpToken);
-      return { valid: false, error: 'Email verification expired. Request and verify a fresh 6-digit code.' };
-    }
-    return { valid: true, label: tokenRecord.email, method: 'email' };
-  }
-
-  return { valid: false, error: 'Complete SMS or 6-digit Email OTP verification before confirming payment.' };
-}
-
-app.post('/api/payments/confirm', async (req, res) => {
-  try {
-    const body = req.body || {};
-    const paymentId = String(body.paymentId || '');
-    const existing = runtimePaymentIntents.get(paymentId);
-    if (!existing) {
-      return res.status(404).json({ error: 'Payment session expired or not found.' });
-    }
-
-    const rail = String(body.paymentRail || existing.paymentRail);
-    const buyerEmail = String(body.userEmail || existing.userEmail || '').trim();
-    if (!buyerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyerEmail)) {
-      return res.status(400).json({ error: 'A valid billing email is required for your payment invoice.' });
-    }
-
-    if (!existing.step1Verified) {
-      return res.status(400).json({
-        error: 'Complete payment details in Step 1 before confirming.',
-      });
-    }
-
-    if (rail === 'UPI_QR') {
-      const utr = String(body.upiRef || '').trim();
-      if (!isValidUtr(utr)) {
-        return res.status(400).json({
-          error: 'Enter a valid 10–24 character UPI UTR transaction reference.',
-        });
-      }
-    }
-
-    const identityCheck = await verifyCheckoutIdentity(body);
-    if (!identityCheck.valid) {
-      return res.status(401).json({
-        error: identityCheck.error || 'Checkout verification failed.',
-      });
-    }
-
-    const confirmed: RuntimePaymentRecord = {
-      paymentId: existing.paymentId,
-      userId: String(body.userId || existing.userId).slice(0, 128),
-      userEmail: buyerEmail.slice(0, 254),
-      userName: body.userName ? String(body.userName).slice(0, 120) : existing.userName,
-      planTier: existing.planTier,
-      billingCycle: existing.billingCycle,
-      region: existing.region,
-      currency: existing.currency,
-      amount: existing.amount,
-      amountUsdEquivalent: existing.amountUsdEquivalent,
-      paymentRail: rail as any,
-      connector: existing.connector,
-      status: 'succeeded',
-      referenceCode: body.upiRef ? String(body.upiRef).slice(0, 120) : existing.referenceCode,
-      createdAt: new Date().toISOString(),
-    };
-
-    runtimePaymentIntents.delete(paymentId);
-    runtimePaymentsLedger.unshift(confirmed);
-    if (runtimePaymentsLedger.length > 250) {
-      runtimePaymentsLedger.length = 250;
-    }
-
-    runtimeAnalyticsEvents.unshift({
-      id: `evt-pay-${Date.now()}`,
-      eventType: 'pro_upgrade',
-      featureWindow: 'pricing',
-      userId: confirmed.userId,
-      metadata: `${confirmed.planTier}/${confirmed.region}/${confirmed.paymentRail}/${identityCheck.label || identityCheck.method}`,
-      revenueImpactUsd: confirmed.amountUsdEquivalent,
-      createdAt: confirmed.createdAt,
-    });
-
-    const verifiedViaNote =
-      identityCheck.method === 'sms'
-        ? `Verified via SMS (${identityCheck.label})`
-        : `Verified via Email OTP (${identityCheck.label})`;
-
-    const receiptPayload = buildFormattedInvoiceEmailPayload({
-      recipientEmail: confirmed.userEmail || '',
-      buyerName: confirmed.userName || 'Liddy Member',
-      referenceCode: confirmed.referenceCode,
-      invoiceNumber: `INV-${confirmed.referenceCode}`,
-      date: confirmed.createdAt.split('T')[0],
-      items: [
-        {
-          description: `Liddy ${confirmed.planTier === 'day' ? '1-Day Pass' : confirmed.planTier.toUpperCase()} (${confirmed.billingCycle})`,
-          quantity: 1,
-          unitPrice: confirmed.amount,
-          total: confirmed.amount,
-        },
-      ],
-      subtotal: confirmed.amount,
-      taxTotal: 0,
-      discountTotal: 0,
-      grandTotal: confirmed.amount,
-      currency: confirmed.currency,
-      paymentRail: confirmed.paymentRail,
-      connector: confirmed.connector,
-      senderName: runtimePayoutConfig.payeeName || 'Liddy Workspace Billing',
-      notes: runtimePayoutConfig.upiId
-        ? `Paid to ${runtimePayoutConfig.payeeName || 'Owner'} (${runtimePayoutConfig.upiId}). ${verifiedViaNote}.`
-        : `${verifiedViaNote}. Subscription unlocked immediately.`,
-    });
-
-    res.json({
-      ok: true,
-      payment: confirmed,
-      receiptEmail: receiptPayload,
-      verifiedPhone: identityCheck.method === 'sms' ? identityCheck.label : undefined,
-      verifiedEmail: identityCheck.method === 'email' ? identityCheck.label : undefined,
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Payment confirmation failed' });
-  }
+app.post('/api/payments/razorpay/webhook', (_req, res) => {
+  res.status(410).json({ ok: false, error: 'Legacy INR subscription billing retired.' });
 });
 
 // ==========================================
-// PAYPAL ORDERS V2 (CREATE & CAPTURE WITH ADMIN CREDENTIALS)
+// GLOBAL USD CHECKOUT: PAYPAL ORDERS V2 (CREATE & VERIFIED CAPTURE)
 // ==========================================
+function formatServerPlanTitle(planTier?: string, billingCycle?: string): string {
+  if (planTier === 'enterprise' || billingCycle === 'lifetime') {
+    return 'Liddy Enterprise';
+  }
+  if (billingCycle === 'annual') return 'Liddy Apex (Yearly)';
+  if (billingCycle === 'quarterly') return 'Liddy Growth (3-Month)';
+  if (billingCycle === 'monthly') return 'Liddy Plus (Monthly)';
+  return 'Liddy Plus';
+}
+
+function resolvePayPalSafeOrigin(req: express.Request): string {
+  const rawOrigin = String(req.headers.origin || '').trim();
+  if (/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(rawOrigin)) {
+    return rawOrigin;
+  }
+  const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (forwardedHost && (forwardedProto === 'https' || /\.run\.app$/i.test(forwardedHost))) {
+    const candidate = `https://${forwardedHost}`;
+    if (/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(candidate)) {
+      return candidate;
+    }
+  }
+  const envUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(envUrl)) {
+    return envUrl;
+  }
+  return '';
+}
+
 function getPayPalApiBase(): string {
-  return runtimePayoutConfig.paypalEnvironment === 'live'
+  const eff = getEffectivePayoutConfig();
+  return eff.paypalEnvironment === 'live'
     ? 'https://api-m.paypal.com'
     : 'https://api-m.sandbox.paypal.com';
 }
 
 async function generatePayPalAccessToken(): Promise<string> {
-  const clientId = (runtimePayoutConfig.paypalClientId || '').trim();
-  const clientSecret = (runtimePayoutConfig.paypalClientSecret || '').trim();
+  const eff = getEffectivePayoutConfig();
+  const clientId = (eff.paypalClientId || '').trim();
+  const clientSecret = (eff.paypalClientSecret || '').trim();
   if (!clientId || !clientSecret) {
-    throw new Error('PayPal Client ID and Client Secret must be saved in the Admin Portal first.');
+    throw new Error('PayPal Client ID and Client Secret must be saved in Admin first.');
   }
   const auth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
   const resp = await fetch(`${getPayPalApiBase()}/v1/oauth2/token`, {
@@ -3108,31 +4159,43 @@ async function generatePayPalAccessToken(): Promise<string> {
 
 app.post('/api/payments/paypal/create-order', async (req, res) => {
   try {
-    const body = req.body || {};
-    const paymentId = String(body.paymentId || '').trim();
-    const existing = runtimePaymentIntents.get(paymentId);
-    if (!existing) {
-      return res.status(404).json({ error: 'Payment session expired or not found.' });
+    const authUser = await verifyFirebaseUserToken(req);
+    if (!authUser.ok || !authUser.uid) {
+      return res.status(authUser.status || 401).json({ error: authUser.error || 'Sign in required to create a PayPal subscription order.' });
     }
-    const identityCheck = await verifyCheckoutIdentity(body);
-    if (!identityCheck.valid) {
-      return res.status(401).json({ error: identityCheck.error || 'Complete SMS or Email verification before PayPal checkout.' });
+    const body = req.body || {};
+    const buyerEmail = String(authUser.email || body.userEmail || '').trim();
+    if (!isValidEmail(buyerEmail)) {
+      return res.status(400).json({ error: 'Enter a valid billing email before continuing with PayPal.' });
     }
 
+    const eff = getEffectivePayoutConfig();
+    const { planTier, billingCycle, amountUsdEquivalent } = resolvePlanCharge(
+      body.planTier,
+      body.billingCycle
+    );
+    const paymentId = String(body.paymentId || `pay_usd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`).slice(0, 80);
+    const existing = runtimePaymentIntents.get(paymentId);
+    if (existing && existing.userId !== authUser.uid) {
+      return res.status(403).json({ error: 'Forbidden: payment session belongs to a different account.' });
+    }
+    const resolvedTier = existing?.planTier || planTier;
+    const resolvedCycle = existing?.billingCycle || billingCycle;
+    const resolvedUsd = existing?.amountUsdEquivalent || amountUsdEquivalent;
+    const referenceCode = existing?.referenceCode || `LID-USD-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+
     const accessToken = await generatePayPalAccessToken();
-    const amountUsd = Number(existing.amountUsdEquivalent || existing.amount || 0).toFixed(2);
-    const merchantEmail = (runtimePayoutConfig.paypalMerchantEmail || '').trim();
+    const amountUsd = Number(resolvedUsd).toFixed(2);
     const purchaseUnit: Record<string, any> = {
-      reference_id: existing.referenceCode,
-      description: `Liddy ${existing.planTier === 'day' ? '1-Day Pass' : existing.planTier.toUpperCase()} (${existing.billingCycle})`,
+      reference_id: referenceCode,
+      description: formatServerPlanTitle(resolvedTier, resolvedCycle),
       amount: {
         currency_code: 'USD',
         value: amountUsd,
       },
     };
-    if (merchantEmail) {
-      purchaseUnit.payee = { email_address: merchantEmail };
-    }
+
+    const safeOrigin = resolvePayPalSafeOrigin(req);
 
     const ppResp = await fetch(`${getPayPalApiBase()}/v2/checkout/orders`, {
       method: 'POST',
@@ -3143,49 +4206,109 @@ app.post('/api/payments/paypal/create-order', async (req, res) => {
       body: JSON.stringify({
         intent: 'CAPTURE',
         purchase_units: [purchaseUnit],
+        application_context: {
+          brand_name: (eff.payeeName || 'Liddy').slice(0, 127),
+          shipping_preference: 'NO_SHIPPING',
+          user_action: 'PAY_NOW',
+          ...(safeOrigin
+            ? {
+                return_url: `${safeOrigin}/?paypal=return`,
+                cancel_url: `${safeOrigin}/?paypal=cancel`,
+              }
+            : {}),
+        },
       }),
       signal: AbortSignal.timeout(12000),
     });
     const orderData: any = await ppResp.json().catch(() => ({}));
     if (!ppResp.ok || !orderData?.id) {
-      const msg = orderData?.details?.[0]?.description || orderData?.message || 'PayPal rejected order initialization.';
+      const msg = sanitizePublicError(orderData?.details?.[0]?.description || orderData?.message, 'PayPal rejected order initialization.');
       recordFailure('error', 'Payments', 'POST /api/payments/paypal/create-order', ppResp.status || 502, msg);
       return res.status(ppResp.status >= 400 ? ppResp.status : 502).json({ error: msg });
     }
 
+    const approveLink = Array.isArray(orderData.links)
+      ? orderData.links.find((l: any) => l?.rel === 'approve' || l?.rel === 'payer-action')?.href
+      : undefined;
+
+    const intent: RuntimePaymentRecord & RuntimePaymentIntentExtra = {
+      paymentId,
+      clientSecret: existing?.clientSecret || `${paymentId}_pp`,
+      payeeName: (eff.payeeName || 'Liddy Workspace Billing').trim(),
+      payoutConfigured: true,
+      paypalOrderId: String(orderData.id),
+      userId: authUser.uid.slice(0, 128),
+      userEmail: buyerEmail.slice(0, 254),
+      userName: body.userName ? String(body.userName).slice(0, 120) : existing?.userName,
+      planTier: resolvedTier as 'pro' | 'enterprise',
+      billingCycle: resolvedCycle,
+      region: 'INTL',
+      currency: 'USD',
+      amount: Number(amountUsd),
+      amountUsdEquivalent: Number(amountUsd),
+      paymentRail: 'PAYPAL',
+      connector: `paypal_${eff.paypalEnvironment === 'live' ? 'live' : 'sandbox'}`,
+      status: 'requires_action',
+      referenceCode,
+      createdAt: existing?.createdAt || new Date().toISOString(),
+    };
+    runtimePaymentIntents.set(paymentId, intent);
+    runtimePaymentIntents.set(String(orderData.id), intent);
+
     res.json({
       ok: true,
-      orderId: orderData.id,
-      paymentId: existing.paymentId,
+      orderId: String(orderData.id),
+      approveUrl: approveLink ? String(approveLink) : undefined,
+      paymentId,
       amount: Number(amountUsd),
       currency: 'USD',
-      environment: runtimePayoutConfig.paypalEnvironment === 'live' ? 'live' : 'sandbox',
+      environment: eff.paypalEnvironment === 'live' ? 'live' : 'sandbox',
     });
   } catch (err: any) {
-    recordFailure('error', 'Payments', 'POST /api/payments/paypal/create-order', 500, err?.message || 'PayPal order creation error');
-    res.status(500).json({ error: err?.message || 'Failed to create PayPal order.' });
+    const safeErr = sanitizePublicError(err, 'Failed to create PayPal order.');
+    recordFailure('error', 'Payments', 'POST /api/payments/paypal/create-order', 500, safeErr);
+    res.status(500).json({ error: safeErr });
   }
 });
 
 app.post('/api/payments/paypal/capture-order', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseUserToken(req);
+    if (!authUser.ok || !authUser.uid) {
+      return res.status(authUser.status || 401).json({ error: authUser.error || 'Sign in required to verify PayPal capture.' });
+    }
     const body = req.body || {};
     const paymentId = String(body.paymentId || '').trim();
     const orderId = String(body.orderId || '').trim();
-    const existing = runtimePaymentIntents.get(paymentId);
-    if (!existing) {
-      return res.status(404).json({ error: 'Payment session expired or not found.' });
-    }
     if (!orderId) {
       return res.status(400).json({ error: 'Missing PayPal order ID.' });
     }
-    const buyerEmail = String(body.userEmail || existing.userEmail || '').trim();
-    if (!buyerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyerEmail)) {
-      return res.status(400).json({ error: 'A valid billing email is required.' });
+    if (runtimeCapturedOrders.has(orderId)) {
+      const prior = runtimePaymentsLedger.find((p) => p.referenceCode === orderId || p.paymentId === paymentId);
+      if (prior) {
+        if (prior.userId !== authUser.uid) {
+          return res.status(403).json({ error: 'Forbidden: payment record belongs to another account.' });
+        }
+        return res.json({
+          ok: true,
+          payment: prior,
+          entitlement: getVerifiedEntitlement(prior.userId, prior.userEmail),
+        });
+      }
+      return res.status(409).json({ error: 'This PayPal order has already been captured.' });
     }
-    const identityCheck = await verifyCheckoutIdentity(body);
-    if (!identityCheck.valid) {
-      return res.status(401).json({ error: identityCheck.error || 'Verification failed.' });
+
+    const existing = runtimePaymentIntents.get(orderId) || runtimePaymentIntents.get(paymentId);
+    if (!existing) {
+      return res.status(404).json({ error: 'PayPal payment session expired or not found.' });
+    }
+    if (existing.userId !== authUser.uid) {
+      return res.status(403).json({ error: 'Forbidden: PayPal session belongs to another account.' });
+    }
+
+    const buyerEmail = String(authUser.email || existing.userEmail || body.userEmail || '').trim();
+    if (!isValidEmail(buyerEmail)) {
+      return res.status(400).json({ error: 'A valid billing email is required.' });
     }
 
     const accessToken = await generatePayPalAccessToken();
@@ -3198,19 +4321,31 @@ app.post('/api/payments/paypal/capture-order', async (req, res) => {
       signal: AbortSignal.timeout(12000),
     });
     const capData: any = await capResp.json().catch(() => ({}));
-    if (!capResp.ok || (capData?.status !== 'COMPLETED' && capData?.status !== 'APPROVED')) {
+    const captureNode = capData?.purchase_units?.[0]?.payments?.captures?.[0];
+    const capturedAmount = Number(captureNode?.amount?.value || 0);
+    const capturedCurrency = String(captureNode?.amount?.currency_code || '');
+
+    if (
+      !capResp.ok ||
+      capData?.status !== 'COMPLETED' ||
+      capturedCurrency !== 'USD' ||
+      Math.abs(capturedAmount - Number(existing.amountUsdEquivalent || 0)) > 0.01
+    ) {
       const issue = capData?.details?.[0]?.issue;
-      const msg = capData?.details?.[0]?.description || capData?.message || 'PayPal payment capture was not completed.';
+      const msg = sanitizePublicError(
+        capData?.details?.[0]?.description || capData?.message,
+        `PayPal payment capture status was "${capData?.status || 'incomplete'}".`
+      );
       recordFailure('error', 'Payments', 'POST /api/payments/paypal/capture-order', capResp.status || 400, msg);
       return res.status(400).json({ error: msg, issue });
     }
 
-    const captureId =
-      capData?.purchase_units?.[0]?.payments?.captures?.[0]?.id || orderId;
+    const eff = getEffectivePayoutConfig();
+    const captureId = String(captureNode?.id || orderId);
     const payerEmail = capData?.payer?.email_address || buyerEmail;
     const confirmed: RuntimePaymentRecord = {
       paymentId: existing.paymentId,
-      userId: String(body.userId || existing.userId).slice(0, 128),
+      userId: authUser.uid.slice(0, 128),
       userEmail: buyerEmail.slice(0, 254),
       userName: body.userName ? String(body.userName).slice(0, 120) : existing.userName,
       planTier: existing.planTier,
@@ -3220,31 +4355,31 @@ app.post('/api/payments/paypal/capture-order', async (req, res) => {
       amount: existing.amountUsdEquivalent,
       amountUsdEquivalent: existing.amountUsdEquivalent,
       paymentRail: 'PAYPAL',
-      connector: `paypal_${runtimePayoutConfig.paypalEnvironment === 'live' ? 'live' : 'sandbox'}`,
+      connector: `paypal_${eff.paypalEnvironment === 'live' ? 'live' : 'sandbox'}`,
       status: 'succeeded',
-      referenceCode: String(captureId).slice(0, 120),
+      referenceCode: captureId.slice(0, 120),
       createdAt: new Date().toISOString(),
     };
 
-    runtimePaymentIntents.delete(paymentId);
+    runtimeCapturedOrders.add(orderId);
+    runtimePaymentIntents.delete(existing.paymentId);
+    runtimePaymentIntents.delete(orderId);
     runtimePaymentsLedger.unshift(confirmed);
     if (runtimePaymentsLedger.length > 250) {
       runtimePaymentsLedger.length = 250;
     }
+
+    const entitlement = grantEntitlementForPayment(confirmed);
+
     runtimeAnalyticsEvents.unshift({
       id: `evt-pp-${Date.now()}`,
       eventType: 'pro_upgrade',
       featureWindow: 'pricing',
       userId: confirmed.userId,
-      metadata: `${confirmed.planTier}/INTL/PAYPAL/${captureId}`,
+      metadata: `${confirmed.planTier}/${confirmed.billingCycle}/USD/PAYPAL/${captureId}`,
       revenueImpactUsd: confirmed.amountUsdEquivalent,
       createdAt: confirmed.createdAt,
     });
-
-    const verifiedNote =
-      identityCheck.method === 'sms'
-        ? `SMS verified (${identityCheck.label})`
-        : `Email OTP verified (${identityCheck.label})`;
 
     const receiptPayload = buildFormattedInvoiceEmailPayload({
       recipientEmail: confirmed.userEmail || '',
@@ -3254,7 +4389,7 @@ app.post('/api/payments/paypal/capture-order', async (req, res) => {
       date: confirmed.createdAt.split('T')[0],
       items: [
         {
-          description: `Liddy ${confirmed.planTier === 'day' ? '1-Day Pass' : confirmed.planTier.toUpperCase()} (${confirmed.billingCycle})`,
+          description: formatServerPlanTitle(confirmed.planTier, confirmed.billingCycle),
           quantity: 1,
           unitPrice: confirmed.amount,
           total: confirmed.amount,
@@ -3267,24 +4402,332 @@ app.post('/api/payments/paypal/capture-order', async (req, res) => {
       currency: 'USD',
       paymentRail: 'PAYPAL',
       connector: confirmed.connector,
-      senderName: runtimePayoutConfig.payeeName || 'Liddy Workspace Billing',
-      notes: `Paid via PayPal (${payerEmail}) · Order ${orderId} · ${verifiedNote}.`,
+      senderName: eff.payeeName || 'Liddy Workspace Billing',
+      notes: `Paid via PayPal (${payerEmail}) · Order ${orderId} · Capture ${captureId}.`,
+    });
+
+    const deliveryStatus = await dispatchPostPaymentConfirmations({
+      payment: confirmed,
+      recipientEmail: confirmed.userEmail || '',
+      receiptPayload,
     });
 
     res.json({
       ok: true,
       payment: confirmed,
+      entitlement,
       receiptEmail: receiptPayload,
-      verifiedPhone: identityCheck.method === 'sms' ? identityCheck.label : undefined,
-      verifiedEmail: identityCheck.method === 'email' ? identityCheck.label : undefined,
+      deliveryStatus,
     });
   } catch (err: any) {
-    recordFailure('error', 'Payments', 'POST /api/payments/paypal/capture-order', 500, err?.message || 'PayPal capture failed');
-    res.status(500).json({ error: err?.message || 'Unable to capture PayPal payment.' });
+    const safeErr = sanitizePublicError(err, 'Unable to capture PayPal payment.');
+    recordFailure('error', 'Payments', 'POST /api/payments/paypal/capture-order', 500, safeErr);
+    res.status(500).json({ error: safeErr });
   }
 });
 
-app.post('/api/payments/receipt-email', (req, res) => {
+const PAYPAL_SUPPORTED_CURRENCIES = new Set([
+  'USD',
+  'EUR',
+  'GBP',
+  'AUD',
+  'CAD',
+  'SGD',
+  'JPY',
+  'CHF',
+  'HKD',
+  'NZD',
+  'SEK',
+  'NOK',
+  'DKK',
+  'PLN',
+  'MXN',
+  'BRL',
+  'ILS',
+  'MYR',
+  'PHP',
+  'THB',
+  'TWD',
+  'CZK',
+  'HUF',
+]);
+
+const PAYPAL_ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'HUF', 'TWD']);
+
+function resolvePayPalCurrencyCode(rawCurrencyOrSymbol: unknown): string {
+  const raw = String(rawCurrencyOrSymbol || '').trim().toUpperCase();
+  if (PAYPAL_SUPPORTED_CURRENCIES.has(raw)) return raw;
+  if (raw === '$' || raw === 'US$') return 'USD';
+  if (raw === '€' || raw === 'EUR') return 'EUR';
+  if (raw === '£' || raw === 'GBP') return 'GBP';
+  if (raw === '¥' || raw === 'JPY') return 'JPY';
+  if (raw === 'A$' || raw === 'AUD') return 'AUD';
+  if (raw === 'C$' || raw === 'CAD') return 'CAD';
+  if (raw === 'S$' || raw === 'SGD') return 'SGD';
+  if (raw === 'CHF') return 'CHF';
+  return 'USD';
+}
+
+function formatPayPalAmount(amount: number, currencyCode: string): string {
+  if (PAYPAL_ZERO_DECIMAL_CURRENCIES.has(currencyCode)) {
+    return String(Math.round(amount));
+  }
+  return amount.toFixed(2);
+}
+
+app.post('/api/payments/paypal/create-invoice-order', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const invoiceId = String(body.invoiceId || '').trim().slice(0, 120);
+    const invoiceNumber = String(body.invoiceNumber || invoiceId || 'INV').trim().slice(0, 80);
+    const amountNum = Number(body.amount);
+    if (!invoiceId || !Number.isFinite(amountNum) || amountNum <= 0 || amountNum > 10_000_000) {
+      return res.status(400).json({ error: 'Valid invoice ID and positive amount are required for PayPal checkout.' });
+    }
+
+    const eff = getEffectivePayoutConfig();
+    const currencyCode = resolvePayPalCurrencyCode(body.currency);
+    const formattedValue = formatPayPalAmount(amountNum, currencyCode);
+    const clientName = String(body.clientName || 'Client').trim().slice(0, 80);
+    const candidatePayee = String(body.payeeEmail || eff.paypalMerchantEmail || '').trim();
+    const payeeEmail = isValidEmail(candidatePayee) ? candidatePayee : '';
+    const existingOrderId = String(body.existingOrderId || '').trim();
+    const forceFresh = Boolean(body.forceFresh);
+
+    const accessToken = await generatePayPalAccessToken();
+    const envName = eff.paypalEnvironment === 'live' ? 'live' : 'sandbox';
+    const checkoutHost = envName === 'live' ? 'https://www.paypal.com/checkoutnow' : 'https://www.sandbox.paypal.com/checkoutnow';
+
+    if (!forceFresh && existingOrderId && !runtimeCapturedOrders.has(existingOrderId)) {
+      const storedExisting = runtimeInvoiceOrders.get(existingOrderId);
+      if (storedExisting && storedExisting.currency === currencyCode && Math.abs(storedExisting.amount - Number(formattedValue)) <= 0.01) {
+        try {
+          const checkResp = await fetch(`${getPayPalApiBase()}/v2/checkout/orders/${encodeURIComponent(existingOrderId)}`, {
+            headers: { Authorization: `Bearer ${accessToken}` },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (checkResp.ok) {
+            const existingData: any = await checkResp.json().catch(() => null);
+            const hasMerchantId = Boolean(existingData?.purchase_units?.[0]?.payee?.merchant_id);
+            if (existingData?.status === 'CREATED' && hasMerchantId) {
+              const reuseApprove =
+                (Array.isArray(existingData.links)
+                  ? existingData.links.find((l: any) => l?.rel === 'approve' || l?.rel === 'payer-action')?.href
+                  : undefined) || `${checkoutHost}?token=${encodeURIComponent(existingOrderId)}`;
+              return res.json({
+                ok: true,
+                orderId: existingOrderId,
+                approveUrl: reuseApprove,
+                invoiceId,
+                invoiceNumber,
+                amount: Number(formattedValue),
+                currency: currencyCode,
+                environment: envName,
+              });
+            }
+          }
+        } catch {}
+      }
+    }
+
+    const purchaseUnit: Record<string, any> = {
+      reference_id: `INV-${invoiceNumber.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || invoiceId.slice(0, 24)}`,
+      description: `Invoice #${invoiceNumber} · ${clientName}`.slice(0, 127),
+      amount: {
+        currency_code: currencyCode,
+        value: formattedValue,
+      },
+    };
+
+    const safeOrigin = resolvePayPalSafeOrigin(req);
+    const reqRegion = String(body.paymentRegion || '').trim().toUpperCase();
+    const returnRegionPrefix =
+      reqRegion === 'IN' && currencyCode === 'INR'
+        ? '/in'
+        : reqRegion === 'IN'
+        ? '/in'
+        : '/intl';
+    const returnInvoicePath = `${returnRegionPrefix}/workspace/invoices`;
+
+    const ppResp = await fetch(`${getPayPalApiBase()}/v2/checkout/orders`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        intent: 'CAPTURE',
+        purchase_units: [purchaseUnit],
+        application_context: {
+          brand_name: (eff.payeeName || 'Liddy').slice(0, 127),
+          shipping_preference: 'NO_SHIPPING',
+          user_action: 'PAY_NOW',
+          ...(safeOrigin
+            ? {
+                return_url: `${safeOrigin}${returnInvoicePath}?paypal=return&invoiceId=${encodeURIComponent(invoiceId)}`,
+                cancel_url: `${safeOrigin}${returnInvoicePath}?paypal=cancel&invoiceId=${encodeURIComponent(invoiceId)}`,
+              }
+            : {}),
+        },
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const orderData: any = await ppResp.json().catch(() => ({}));
+    if (!ppResp.ok || !orderData?.id) {
+      const msg = orderData?.details?.[0]?.description || orderData?.message || 'PayPal rejected invoice order creation.';
+      recordFailure('error', 'Payments', 'POST /api/payments/paypal/create-invoice-order', ppResp.status || 502, msg);
+      return res.status(ppResp.status >= 400 ? ppResp.status : 502).json({ error: msg });
+    }
+
+    const orderId = String(orderData.id);
+    const approveUrl =
+      (Array.isArray(orderData.links)
+        ? orderData.links.find((l: any) => l?.rel === 'approve' || l?.rel === 'payer-action')?.href
+        : undefined) || `${checkoutHost}?token=${encodeURIComponent(orderId)}`;
+
+    runtimeInvoiceOrders.set(orderId, {
+      orderId,
+      invoiceId,
+      invoiceNumber,
+      amount: Number(formattedValue),
+      currency: currencyCode,
+      payeeEmail: payeeEmail || undefined,
+      description: purchaseUnit.description,
+      createdAt: new Date().toISOString(),
+    });
+
+    res.json({
+      ok: true,
+      orderId,
+      approveUrl,
+      invoiceId,
+      invoiceNumber,
+      amount: Number(formattedValue),
+      currency: currencyCode,
+      environment: envName,
+    });
+  } catch (err: any) {
+    const safeErr = sanitizePublicError(err, 'Failed to start PayPal invoice checkout.');
+    recordFailure('error', 'Payments', 'POST /api/payments/paypal/create-invoice-order', 500, safeErr);
+    res.status(500).json({ error: safeErr });
+  }
+});
+
+app.post('/api/payments/paypal/capture-invoice-order', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const orderId = String(body.orderId || '').trim();
+    if (!orderId) {
+      return res.status(400).json({ error: 'Missing PayPal order ID.' });
+    }
+    if (runtimeCapturedOrders.has(orderId)) {
+      return res.status(409).json({ error: 'This invoice PayPal order has already been captured.' });
+    }
+
+    const accessToken = await generatePayPalAccessToken();
+    let stored = runtimeInvoiceOrders.get(orderId);
+    if (!stored) {
+      // Fallback lookup against PayPal in case the server restarted while the buyer completed checkout
+      const lookupResp = await fetch(`${getPayPalApiBase()}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!lookupResp.ok) {
+        return res.status(404).json({ error: 'Invoice PayPal session expired or was not found.' });
+      }
+      const orderInfo: any = await lookupResp.json().catch(() => null);
+      const unit = orderInfo?.purchase_units?.[0];
+      const val = Number(unit?.amount?.value || 0);
+      const curr = String(unit?.amount?.currency_code || 'USD');
+      if (!val || !orderInfo?.id) {
+        return res.status(404).json({ error: 'Invoice PayPal order details were unavailable.' });
+      }
+      stored = {
+        orderId,
+        invoiceId: String(body.invoiceId || unit?.reference_id || orderId),
+        invoiceNumber: String(body.invoiceNumber || unit?.reference_id || orderId),
+        amount: val,
+        currency: curr,
+        description: String(unit?.description || ''),
+        createdAt: new Date().toISOString(),
+      };
+    }
+
+    const capResp = await fetch(`${getPayPalApiBase()}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      signal: AbortSignal.timeout(12000),
+    });
+    const capData: any = await capResp.json().catch(() => ({}));
+    const captureNode = capData?.purchase_units?.[0]?.payments?.captures?.[0];
+    const capturedAmount = Number(captureNode?.amount?.value || 0);
+    const capturedCurrency = String(captureNode?.amount?.currency_code || '');
+
+    if (
+      !capResp.ok ||
+      capData?.status !== 'COMPLETED' ||
+      capturedCurrency !== stored.currency ||
+      Math.abs(capturedAmount - stored.amount) > 0.05
+    ) {
+      const issue = capData?.details?.[0]?.issue;
+      const msg =
+        capData?.details?.[0]?.description ||
+        capData?.message ||
+        `PayPal capture returned status "${capData?.status || 'incomplete'}".`;
+      recordFailure('error', 'Payments', 'POST /api/payments/paypal/capture-invoice-order', capResp.status || 400, msg);
+      return res.status(400).json({ error: msg, issue });
+    }
+
+    const captureId = String(captureNode?.id || orderId);
+    const payerEmail = String(capData?.payer?.email_address || '');
+    runtimeCapturedOrders.add(orderId);
+    runtimeInvoiceOrders.delete(orderId);
+
+    let resolvedInvoiceUserId = 'guest';
+    const invAuthHeader = String(req.headers.authorization || '');
+    if (invAuthHeader.startsWith('Bearer ')) {
+      const verifiedInvUser = await verifyFirebaseUserToken(req);
+      if (verifiedInvUser.ok && verifiedInvUser.uid) {
+        resolvedInvoiceUserId = verifiedInvUser.uid.slice(0, 128);
+      }
+    }
+
+    runtimeAnalyticsEvents.unshift({
+      id: `evt-inv-pp-${Date.now()}`,
+      eventType: 'invoice_settled_paypal',
+      featureWindow: 'invoices',
+      userId: resolvedInvoiceUserId,
+      metadata: `${stored.invoiceNumber}/${stored.currency}/${capturedAmount}/${captureId}`,
+      revenueImpactUsd: stored.currency === 'USD' ? capturedAmount : undefined,
+      createdAt: new Date().toISOString(),
+    });
+
+    res.json({
+      ok: true,
+      orderId,
+      captureId,
+      invoiceId: stored.invoiceId,
+      invoiceNumber: stored.invoiceNumber,
+      payerEmail,
+      amount: capturedAmount,
+      currency: capturedCurrency,
+      status: 'COMPLETED',
+    });
+  } catch (err: any) {
+    const safeErr = sanitizePublicError(err, 'Unable to capture PayPal invoice payment.');
+    recordFailure('error', 'Payments', 'POST /api/payments/paypal/capture-invoice-order', 500, safeErr);
+    res.status(500).json({ error: safeErr });
+  }
+});
+
+app.post('/api/payments/receipt-email', async (req, res) => {
+  const authUser = await verifyFirebaseUserToken(req);
+  if (!authUser.ok) {
+    return res.status(authUser.status || 401).json({ error: authUser.error || 'Authentication required.' });
+  }
   try {
     const body = req.body || {};
     const recipientEmail = String(body.recipientEmail || '').trim();
@@ -3312,12 +4755,53 @@ app.post('/api/payments/receipt-email', (req, res) => {
     });
     res.json({ ok: true, ...payload });
   } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Failed to build invoice email payload' });
+    res.status(500).json({ error: sanitizePublicError(err, 'Failed to build invoice email payload') });
   }
 });
 
-app.get('/api/payments/history', (_req, res) => {
+app.get('/api/payments/history', async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status || 403).json({ error: authCheck.error });
+  }
   res.json({ payments: runtimePaymentsLedger });
+});
+
+app.get('/api/payments/my-history', async (req, res) => {
+  const verified = await verifyFirebaseUserToken(req);
+  if (!verified.ok || !verified.uid) {
+    return res.status(verified.status || 401).json({ error: verified.error || 'Authentication required.' });
+  }
+  const ownPayments = runtimePaymentsLedger.filter(
+    (p) =>
+      p.userId === verified.uid ||
+      (verified.email && p.userEmail && p.userEmail.toLowerCase() === verified.email.toLowerCase())
+  );
+  res.json({ payments: ownPayments });
+});
+
+app.get('/api/billing/entitlement', async (req, res) => {
+  const verified = await verifyFirebaseUserToken(req);
+  if (!verified.ok || !verified.uid) {
+    return res.status(verified.status || 401).json({ error: verified.error || 'Authentication required.' });
+  }
+  const ent = getVerifiedEntitlement(verified.uid, verified.email);
+  if (ent) {
+    return res.json({
+      planTier: ent.planTier,
+      billingCycle: ent.billingCycle,
+      adFree: ent.adFree,
+      planExpiresAt: ent.planExpiresAt,
+      grantedAt: ent.grantedAt,
+      paymentId: ent.paymentId,
+    });
+  }
+  res.json({
+    planTier: 'free',
+    billingCycle: null,
+    adFree: false,
+    planExpiresAt: null,
+  });
 });
 
 // Dedicated Mind Map AI Generator (/api/gemini/vision-mindmap)
@@ -3346,12 +4830,13 @@ app.post('/api/gemini/vision-mindmap', async (req, res) => {
     const ai = getAiClient();
     const response = await generateWithHydrogenFailover(ai, {
       contents: `Generate a structured visual mind map for: "${topic}".
+NEVER output asterisks (*), double asterisks (**), markdown hashtags (#), or product brand watermarks.
 Return raw JSON only with keys:
 - "title": concise 4-7 word board title
 - "nodes": array of 6 nodes covering distinct angles.
   First node MUST have id "n-root", parentId null, shape "hub", x: 350, y: 185.
   Other 5 nodes have parentId "n-root" (or another node's id), spaced cleanly in canvas x: 40..660, y: 40..340 with at least 190px apart so cards never overlap.
-  Each node has: { id, label (max 36 chars), notes (max 90 chars), x, y, color ("indigo"|"sky"|"emerald"|"amber"|"rose"|"neutral"), shape ("hub"|"step"|"insight"|"metric"|"action"), metricTag (short 1-2 word badge like "Phase 1" or "Target"), parentId }.`,
+  Each node has: { id, label (max 36 chars, plain clean text), notes (max 90 chars, plain clean text), x, y, color ("indigo"|"sky"|"emerald"|"amber"|"rose"|"neutral"), shape ("hub"|"step"|"insight"|"metric"|"action"), metricTag (short 1-2 word badge like "Phase 1" or "Target"), parentId }.`,
       config: {
         responseMimeType: 'application/json',
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -3363,7 +4848,15 @@ Return raw JSON only with keys:
       const clean = raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```$/i, '').trim();
       const parsed = JSON.parse(clean);
       if (Array.isArray(parsed?.nodes) && parsed.nodes.length > 0) {
-        return res.json(parsed);
+        return res.json({
+          title: sanitizeCleanLine(parsed.title || topic).slice(0, 72) || topic.slice(0, 72),
+          nodes: parsed.nodes.map((n: any) => ({
+            ...n,
+            label: sanitizeCleanLine(n?.label || 'Focus Node').slice(0, 44),
+            notes: n?.notes ? sanitizeCleanLine(n.notes).slice(0, 120) : '',
+            metricTag: n?.metricTag ? sanitizeCleanLine(n.metricTag).slice(0, 22) : undefined,
+          })),
+        });
       }
     }
     res.json(fallbackNodes);
@@ -3534,76 +5027,74 @@ app.post('/api/gemini/vision-slides', async (req, res) => {
   const graphicsStyle = VALID_GRAPHICS_STYLES.has(req.body?.graphicsStyle) ? String(req.body.graphicsStyle) : 'charts';
   const audience = String(req.body?.audience || 'Executive & Financial Review').trim().slice(0, 60);
 
-  const normalizeSlideDeck = (rawTitle: string | undefined, rawSlides: any[]) => {
-    const cleanSlides: any[] = [];
-    for (let i = 0; i < slideCount; i++) {
-      const candidate = Array.isArray(rawSlides) ? rawSlides[i] : null;
-      const fallback = buildFinancialFallbackSlide(i, slideCount, topic, {
+  const normalizeSingleSlide = (candidate: any, i: number) => {
+    const fallback = buildFinancialFallbackSlide(i, slideCount, topic, {
+      theme,
+      fontStyle,
+      contentStyle,
+      graphicsStyle,
+      audience,
+    });
+
+    if (candidate && typeof candidate === 'object') {
+      const bulletsRaw = Array.isArray(candidate.bullets)
+        ? candidate.bullets.map((b: any) => sanitizeCleanLine(b)).filter(Boolean)
+        : [];
+      const targetCount = contentStyle === 'short' ? 2 : contentStyle === 'detailed' ? 4 : 3;
+      const normalizedBullets =
+        bulletsRaw.length > 0 ? bulletsRaw.slice(0, targetCount) : fallback.bullets;
+      const bars = Array.isArray(candidate.chartBars)
+        ? candidate.chartBars
+            .slice(0, 5)
+            .map((b: any) => ({
+              label: (sanitizeCleanLine(b?.label) || 'M').slice(0, 10),
+              value: Math.max(5, Math.min(100, Number(b?.value) || 50)),
+            }))
+        : fallback.chartBars;
+      return {
+        id: `s-${i + 1}`,
+        title: (sanitizeCleanLine(candidate.title) || fallback.title).slice(0, 68),
+        subtitle: (sanitizeCleanLine(candidate.subtitle) || fallback.subtitle).slice(0, 96),
+        bullets: normalizedBullets,
+        layout: VALID_SLIDE_LAYOUTS.includes(candidate.layout) ? candidate.layout : fallback.layout,
         theme,
         fontStyle,
         contentStyle,
         graphicsStyle,
-        audience,
-      });
+        metricHighlight: candidate.metricHighlight ? sanitizeCleanLine(candidate.metricHighlight).slice(0, 28) : fallback.metricHighlight,
+        chartBars: bars,
+      };
+    }
+    return fallback;
+  };
 
-      if (candidate && typeof candidate === 'object') {
-        const bulletsRaw = Array.isArray(candidate.bullets)
-          ? candidate.bullets.map((b: any) => String(b || '').trim()).filter(Boolean)
-          : [];
-        const targetCount = contentStyle === 'short' ? 2 : contentStyle === 'detailed' ? 4 : 3;
-        const normalizedBullets =
-          bulletsRaw.length > 0 ? bulletsRaw.slice(0, targetCount) : fallback.bullets;
-        const bars = Array.isArray(candidate.chartBars)
-          ? candidate.chartBars
-              .slice(0, 5)
-              .map((b: any) => ({
-                label: String(b?.label || 'M').slice(0, 10),
-                value: Math.max(5, Math.min(100, Number(b?.value) || 50)),
-              }))
-          : fallback.chartBars;
-        cleanSlides.push({
-          id: `s-${i + 1}`,
-          title: String(candidate.title || fallback.title).slice(0, 68),
-          subtitle: String(candidate.subtitle || fallback.subtitle).slice(0, 96),
-          bullets: normalizedBullets,
-          layout: VALID_SLIDE_LAYOUTS.includes(candidate.layout) ? candidate.layout : fallback.layout,
-          theme,
-          fontStyle,
-          contentStyle,
-          graphicsStyle,
-          metricHighlight: candidate.metricHighlight ? String(candidate.metricHighlight).slice(0, 28) : fallback.metricHighlight,
-          chartBars: bars,
-        });
-      } else {
-        cleanSlides.push(fallback);
-      }
+  const normalizeSlideDeck = (rawTitle: string | undefined, rawSlides: any[]) => {
+    const cleanSlides: any[] = [];
+    for (let i = 0; i < slideCount; i++) {
+      const candidate = Array.isArray(rawSlides) ? rawSlides[i] : null;
+      cleanSlides.push(normalizeSingleSlide(candidate, i));
     }
 
     return {
-      title: String(rawTitle || topic).slice(0, 76),
+      title: (sanitizeCleanLine(rawTitle) || topic).slice(0, 76),
       slides: cleanSlides,
     };
   };
 
   const fallbackDeck = normalizeSlideDeck(topic, []);
-
-  if (shouldSkipGeminiCall()) {
-    return res.json(fallbackDeck);
-  }
+  const wantsStream =
+    Boolean(req.body?.stream) || String(req.headers.accept || '').includes('text/event-stream');
 
   const densityInstruction =
     contentStyle === 'short'
       ? 'Keep each slide ultra-minimal: strictly 2 punchy bullets of max 8 words each.'
       : contentStyle === 'brief'
-      ? 'Keep text concise: strictly 2–3 tight executive points under 12 words each.'
+      ? 'Keep text concise: strictly 2-3 tight executive points under 12 words each.'
       : contentStyle === 'detailed'
-      ? 'Provide rich analytical depth: strictly 4 data-backed bullets (15–22 words each) with realistic metrics.'
-      : 'Keep balanced clarity: 3 concrete bullets (10–15 words each).';
+      ? 'Provide rich analytical depth: strictly 4 data-backed bullets (15-22 words each) with realistic metrics.'
+      : 'Keep balanced clarity: 3 concrete bullets (10-15 words each).';
 
-  try {
-    const ai = getAiClient();
-    const response = await generateWithHydrogenFailover(ai, {
-      contents: `You are a senior financial presentation architect (inspired by Gamma & Swiss financial reporting).
+  const slidesPrompt = `You are a senior financial presentation architect (inspired by Swiss financial reporting).
 Create a strictly finance-focused, investor-grade ${slideCount}-slide presentation deck about: "${topic}".
 Target Audience: "${audience}".
 Graphics Preference: "${graphicsStyle}".
@@ -3612,6 +5103,7 @@ Content Density Rule: ${densityInstruction}
 CRITICAL REQUIREMENTS:
 1. Stay 100% focused on finance, budgeting, revenue, investments, margins, cashflow, or financial goals.
 2. You MUST return an array of EXACTLY ${slideCount} slide objects in "slides" (no more, no fewer than ${slideCount}).
+3. NEVER output asterisks (*), double asterisks (**), markdown hashtags (#), or self-referential product watermarks/names in any field. Write crisp plain sentences only.
 
 Return raw JSON only with keys:
 - "title": crisp financial presentation title
@@ -3625,11 +5117,167 @@ Return raw JSON only with keys:
     layout: "cover" | "metrics" | "two-col" | "roadmap",
     metricHighlight: string (concise financial figure like "$142K MRR", "+28% YoY", "18 Mo Runway"),
     chartBars: array of 3-4 objects { label: short 2-6 char label like "Q1" or "Rev", value: integer 15..100 }
-  }.`,
+  }.`;
+
+  if (wantsStream) {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeSse = (payload: any) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    if (shouldSkipGeminiCall()) {
+      writeSse({ type: 'title', title: fallbackDeck.title });
+      fallbackDeck.slides.forEach((slide, idx) => writeSse({ type: 'slide', index: idx, slide }));
+      writeSse({ type: 'done', deck: fallbackDeck });
+      return res.end();
+    }
+
+    try {
+      const ai = getAiClient();
+      const stream = await generateStreamWithHydrogenFailover(ai, {
+        contents: slidesPrompt,
+        config: {
+          responseMimeType: 'application/json',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+        timeoutMs: 14000,
+      });
+
+      let fullRaw = '';
+      let emittedTitle = false;
+      let resolvedTitle = fallbackDeck.title;
+      const streamedSlides: any[] = [];
+      let slidesArrayStart = -1;
+      let scanPos = 0;
+      let braceDepth = 0;
+      let currentObjStart = -1;
+      let inString = false;
+      let escaped = false;
+
+      for await (const chunk of stream) {
+        const piece = chunk?.text || '';
+        if (!piece) continue;
+        fullRaw += piece;
+
+        if (!emittedTitle) {
+          const titleMatch = fullRaw.match(/"title"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+          if (titleMatch) {
+            try {
+              const decodedTitle = sanitizeCleanLine(JSON.parse(`"${titleMatch[1]}"`)).slice(0, 76);
+              if (decodedTitle) {
+                resolvedTitle = decodedTitle;
+                emittedTitle = true;
+                writeSse({ type: 'title', title: resolvedTitle });
+              }
+            } catch {}
+          }
+        }
+
+        if (slidesArrayStart === -1) {
+          const arrIdx = fullRaw.search(/"slides"\s*:\s*\[/);
+          if (arrIdx !== -1) {
+            const bracketIdx = fullRaw.indexOf('[', arrIdx);
+            if (bracketIdx !== -1) {
+              slidesArrayStart = bracketIdx + 1;
+              scanPos = slidesArrayStart;
+            }
+          }
+        }
+
+        if (slidesArrayStart !== -1) {
+          while (scanPos < fullRaw.length && streamedSlides.length < slideCount) {
+            const ch = fullRaw[scanPos];
+            if (escaped) {
+              escaped = false;
+              scanPos++;
+              continue;
+            }
+            if (ch === '\\' && inString) {
+              escaped = true;
+              scanPos++;
+              continue;
+            }
+            if (ch === '"') {
+              inString = !inString;
+              scanPos++;
+              continue;
+            }
+            if (!inString) {
+              if (ch === '{') {
+                if (braceDepth === 0) currentObjStart = scanPos;
+                braceDepth++;
+              } else if (ch === '}') {
+                if (braceDepth > 0) {
+                  braceDepth--;
+                  if (braceDepth === 0 && currentObjStart !== -1) {
+                    const objStr = fullRaw.slice(currentObjStart, scanPos + 1);
+                    currentObjStart = -1;
+                    try {
+                      const rawSlideObj = JSON.parse(objStr);
+                      const idx = streamedSlides.length;
+                      const normalized = normalizeSingleSlide(rawSlideObj, idx);
+                      streamedSlides.push(normalized);
+                      writeSse({ type: 'slide', index: idx, slide: normalized });
+                    } catch {}
+                  }
+                }
+              } else if (ch === ']' && braceDepth === 0) {
+                break;
+              }
+            }
+            scanPos++;
+          }
+        }
+      }
+
+      if (streamedSlides.length < slideCount) {
+        try {
+          const clean = fullRaw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```$/i, '').trim();
+          const parsed = JSON.parse(clean);
+          const fullDeck = normalizeSlideDeck(parsed?.title || resolvedTitle, parsed?.slides || streamedSlides);
+          for (let i = streamedSlides.length; i < fullDeck.slides.length; i++) {
+            writeSse({ type: 'slide', index: i, slide: fullDeck.slides[i] });
+          }
+          writeSse({ type: 'done', deck: fullDeck });
+          return res.end();
+        } catch {}
+      }
+
+      const finalDeck = normalizeSlideDeck(resolvedTitle, streamedSlides);
+      for (let i = streamedSlides.length; i < finalDeck.slides.length; i++) {
+        writeSse({ type: 'slide', index: i, slide: finalDeck.slides[i] });
+      }
+      writeSse({ type: 'done', deck: finalDeck });
+      return res.end();
+    } catch (err: any) {
+      markQuotaExhausted(err);
+      writeSse({ type: 'title', title: fallbackDeck.title });
+      fallbackDeck.slides.forEach((slide, idx) => writeSse({ type: 'slide', index: idx, slide }));
+      writeSse({ type: 'done', deck: fallbackDeck });
+      return res.end();
+    }
+  }
+
+  if (shouldSkipGeminiCall()) {
+    return res.json(fallbackDeck);
+  }
+
+  try {
+    const ai = getAiClient();
+    const response = await generateWithHydrogenFailover(ai, {
+      contents: slidesPrompt,
       config: {
         responseMimeType: 'application/json',
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       },
+      timeoutMs: 12000,
     });
 
     const raw = response.text?.trim() || '';
@@ -3956,15 +5604,55 @@ function isIncomeLikeTransaction(tx: any): boolean {
   );
 }
 
-function isPrivateOrUnsafeHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().trim();
-  if (!h || h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0' || h.endsWith('.local')) {
+function isPrivateOrUnsafeIp(ipRaw: string): boolean {
+  const clean = ipRaw.replace(/^::ffff:/i, '').toLowerCase().trim();
+  if (!clean) return true;
+  if (clean === '::1' || clean === '::' || clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe80:')) {
     return true;
   }
-  if (/^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
-  const match172 = h.match(/^172\.(\d+)\./);
-  if (match172 && Number(match172[1]) >= 16 && Number(match172[1]) <= 31) return true;
+  if (net.isIPv4(clean)) {
+    const parts = clean.split('.').map(Number);
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  return net.isIPv6(clean) ? true : false;
+}
+
+function isPrivateOrUnsafeHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').trim();
+  if (
+    !h ||
+    h === 'localhost' ||
+    h === 'metadata.google.internal' ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h.endsWith('.localhost')
+  ) {
+    return true;
+  }
+  if (net.isIP(h)) {
+    return isPrivateOrUnsafeIp(h);
+  }
   return false;
+}
+
+async function resolveAndValidatePublicHost(hostname: string): Promise<boolean> {
+  if (isPrivateOrUnsafeHost(hostname)) return false;
+  const clean = hostname.replace(/^\[|\]$/g, '').trim();
+  if (net.isIP(clean)) return !isPrivateOrUnsafeIp(clean);
+  try {
+    const records = await dns.promises.lookup(clean, { all: true });
+    if (!Array.isArray(records) || records.length === 0) return false;
+    return records.every((rec) => !isPrivateOrUnsafeIp(rec.address));
+  } catch {
+    return false;
+  }
 }
 
 function parseJsonOrSsePayload(rawText: string, contentType: string): any {
@@ -4067,14 +5755,11 @@ app.post('/api/mcp/inspect', async (req, res) => {
   const authType = String(req.body?.authType || 'none');
   const authToken = typeof req.body?.authToken === 'string' ? req.body.authToken.trim().slice(0, 512) : '';
 
-  const catalogMatch = MCP_CONNECTOR_TEMPLATES.find((t) => t.endpointUrl === endpointUrl);
-  if (catalogMatch && !authToken) {
-    return res.json({
-      ok: true,
-      serverName: catalogMatch.name,
-      protocolVersion: '2025-03-26',
-      tools: catalogMatch.toolsList,
-      latencyMs: Date.now() - started,
+  if (transport === 'oauth' || !endpointUrl) {
+    return res.status(400).json({
+      ok: false,
+      tools: [],
+      error: 'Google Workspace OAuth connectors authenticate directly with Google in the browser.',
     });
   }
 
@@ -4088,11 +5773,12 @@ app.post('/api/mcp/inspect', async (req, res) => {
   if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
     return res.status(400).json({ ok: false, tools: [], error: 'Only http:// and https:// MCP endpoints are supported.' });
   }
-  if (isPrivateOrUnsafeHost(parsedUrl.hostname)) {
+  const isSafePublicHost = await resolveAndValidatePublicHost(parsedUrl.hostname);
+  if (!isSafePublicHost) {
     return res.status(400).json({
       ok: false,
       tools: [],
-      error: 'Localhost and private network IP addresses cannot be inspected from the cloud sandbox.',
+      error: 'Localhost, private IP ranges, and internal metadata endpoints cannot be inspected.',
     });
   }
 
@@ -4112,6 +5798,7 @@ app.post('/api/mcp/inspect', async (req, res) => {
     const initResp = await fetch(parsedUrl.toString(), {
       method: 'POST',
       headers,
+      redirect: 'manual',
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 1,
@@ -4124,6 +5811,15 @@ app.post('/api/mcp/inspect', async (req, res) => {
       }),
       signal: AbortSignal.timeout(4500),
     });
+
+    if (initResp.status >= 300 && initResp.status < 400) {
+      return res.json({
+        ok: false,
+        tools: [],
+        latencyMs: Date.now() - started,
+        error: 'MCP endpoint returned a redirect which is blocked for security. Provide the final HTTPS URL directly.',
+      });
+    }
 
     const initSessionId = initResp.headers.get('mcp-session-id');
     const initText = await initResp.text();
@@ -4146,6 +5842,7 @@ app.post('/api/mcp/inspect', async (req, res) => {
       const toolsResp = await fetch(parsedUrl.toString(), {
         method: 'POST',
         headers: listHeaders,
+        redirect: 'manual',
         body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
         signal: AbortSignal.timeout(4000),
       });
@@ -4176,7 +5873,7 @@ app.post('/api/mcp/inspect', async (req, res) => {
       latencyMs: Date.now() - started,
       error: err?.name === 'TimeoutError'
         ? 'MCP endpoint timed out after 4.5s.'
-        : `Unable to complete MCP handshake (${err?.message || 'network error'}).`,
+        : `Unable to complete MCP handshake (${sanitizePublicError(err, 'network error')}).`,
     });
   }
 });
@@ -4203,6 +5900,8 @@ app.post('/api/gemini/agent', async (req, res) => {
       financialContext,
       activeSkills = [],
       activeConnectors = [],
+      explicitSkills = [],
+      explicitConnectors = [],
     } = req.body || {};
     const ai = getAiClient();
 
@@ -4259,7 +5958,84 @@ app.post('/api/gemini/agent', async (req, res) => {
     const safeActiveConnectors = Array.isArray(activeConnectors) ? activeConnectors.slice(0, 14) : [];
 
     const startedAt = Date.now();
-    const promptLower = String(prompt || '').toLowerCase();
+    const rawPromptStr = String(prompt || '');
+    const promptLower = rawPromptStr.toLowerCase();
+
+    const slashMatches = Array.from(rawPromptStr.matchAll(/(?:^|\s)\/([a-z0-9_-]{2,48})/gi)).map((m) =>
+      String(m[1] || '').toLowerCase()
+    );
+    const atMatches = Array.from(rawPromptStr.matchAll(/(?:^|\s)@([a-z0-9_-]{2,48})/gi)).map((m) =>
+      String(m[1] || '').toLowerCase()
+    );
+    const explicitSkillSlugs = new Set<string>([
+      ...(Array.isArray(explicitSkills) ? explicitSkills.map((s: any) => String(s || '').toLowerCase()) : []),
+      ...slashMatches,
+    ]);
+    const explicitConnectorSlugs = new Set<string>([
+      ...(Array.isArray(explicitConnectors) ? explicitConnectors.map((c: any) => String(c || '').toLowerCase()) : []),
+      ...atMatches,
+    ]);
+
+    const invokedSkills = safeActiveSkills.filter((sk: any) => {
+      const slug = String(sk?.slug || '').toLowerCase();
+      const nameSlug = String(sk?.name || '').toLowerCase().replace(/\s+/g, '-');
+      return explicitSkillSlugs.has(slug) || explicitSkillSlugs.has(nameSlug);
+    });
+
+    const scoreConnectorRelevance = (c: any): number => {
+      const slug = String(c?.slug || '').toLowerCase();
+      const name = String(c?.name || '').toLowerCase();
+      const cat = String(c?.category || '').toLowerCase();
+      const toolsStr = Array.isArray(c?.toolsList) ? c.toolsList.join(' ').toLowerCase() : '';
+      let score = 0;
+
+      if (explicitConnectorSlugs.has(slug) || explicitConnectorSlugs.has(name.replace(/\s+/g, '-'))) {
+        return 100;
+      }
+      if (slug && promptLower.includes(slug.replace(/-/g, ' '))) score += 8;
+      if (name && promptLower.includes(name)) score += 8;
+
+      if (slug.includes('gmail') || name.includes('gmail')) {
+        if (/\b(email|mail|gmail|inbox|thread|message|vendor email|sent bill|receipt email)\b/.test(promptLower)) score += 6;
+      }
+      if (slug.includes('drive') || name.includes('drive')) {
+        if (/\b(drive|google drive|file|files|folder|document|pdf|statement|recent docs)\b/.test(promptLower)) score += 6;
+      }
+      if (slug.includes('sheet') || name.includes('sheet')) {
+        if (/\b(sheet|sheets|spreadsheet|workbook|excel|google sheet|rows)\b/.test(promptLower)) score += 6;
+      }
+      if (/\b(quickbooks|xero|accounting|bookkeeping)\b/.test(slug + ' ' + name + ' ' + cat)) {
+        if (/\b(bookkeep|reconcile|trial balance|balance sheet|profit and loss|p&l|journal|audit|tax|gst|ledger)\b/.test(promptLower)) score += 5;
+      }
+      if (/\b(stripe|paypal|payout|billing)\b/.test(slug + ' ' + name + ' ' + cat)) {
+        if (/\b(payout|stripe|paypal|payment|subscription|mrr|revenue|invoice)\b/.test(promptLower)) score += 5;
+      }
+      if (/\b(stock|market|portfolio|alpha|yahoo|finance|equity)\b/.test(slug + ' ' + name + ' ' + cat + ' ' + toolsStr)) {
+        if (/\b(stock|share|ticker|portfolio|holding|market|equity|dividend|valuation)\b/.test(promptLower)) score += 5;
+      }
+      for (const toolToken of (Array.isArray(c?.toolsList) ? c.toolsList : [])) {
+        const cleanTok = String(toolToken || '').toLowerCase().replace(/[_-]+/g, ' ');
+        if (cleanTok.length >= 4 && promptLower.includes(cleanTok)) score += 4;
+      }
+      if (c?.workspaceSnippets && /\b(workspace|connected|my files|my emails|sync|recent)\b/.test(promptLower)) {
+        score += 4;
+      }
+      return score;
+    };
+
+    const explicitlySelectedConnectors = safeActiveConnectors.filter((c: any) => scoreConnectorRelevance(c) >= 100);
+    const autoSelectedConnectors =
+      explicitlySelectedConnectors.length === 0
+        ? safeActiveConnectors
+            .map((c: any) => ({ c, score: scoreConnectorRelevance(c) }))
+            .filter((entry) => entry.score > 0)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 3)
+            .map((entry) => entry.c)
+        : [];
+    const prioritizedConnectors =
+      explicitlySelectedConnectors.length > 0 ? explicitlySelectedConnectors : autoSelectedConnectors;
+
     const isMutationOrAuditIntent = /\b(cleanse|deduplicate|normalize|delete transaction|remove transaction|add transaction|record expense|log expense|update transaction|mark .* paid|settle invoice|audit invoices|clean my ledger|fix categories)\b/i.test(
       promptLower
     );
@@ -4280,9 +6056,10 @@ app.post('/api/gemini/agent', async (req, res) => {
           )));
 
     let systemInstruction =
-      'You are Liddy, a specialized AI Chief Financial Officer and agentic financial operations advisor. ' +
+      'You are an executive Chief Financial Officer and agentic financial operations advisor. ' +
       'STRICT SCOPE GUARDRAIL: You must ONLY assist with financial tasks—personal finance, expense ledger analysis, bookkeeping, data cleansing, parsing bill PDFs/receipts/CSVs, generating visual dashboards, CSV exports, PDF reports, invoice audits, tax planning, portfolio valuation, budgeting, financial ratios, cashflow modeling, and live market research. ' +
       'If a user asks for non-financial tasks (such as coding unrelated software, creative fiction, medical advice, general trivia, or non-financial automation), politely decline tool execution and redirect them to how you can help with their finances instead. ' +
+      'OUTPUT HYGIENE RULES: NEVER output asterisks (*), double asterisks (**), markdown heading hashtags (#), or self-referential app watermarks/names in responses, chart titles, PDFs, or CSV headers. Use clean plain executive prose, clean plain headers, and hyphen bullets (-). ' +
       `All monetary figures default to workspace currency "${currencySym}". Be concise, structured, and direct.`;
 
     if (mode === 'agent' || isMutationOrAuditIntent || isArtifactOrAnalysisIntent) {
@@ -4299,26 +6076,50 @@ app.post('/api/gemini/agent', async (req, res) => {
     if (safeActiveSkills.length > 0) {
       const skillsPromptBlock = safeActiveSkills
         .map((sk: any) => {
+          const slug = String(sk?.slug || '').toLowerCase();
+          const isExplicit = invokedSkills.some((i: any) => String(i?.slug || '').toLowerCase() === slug);
           const title = String(sk?.name || sk?.slug || 'Custom Skill').slice(0, 80);
           const body = String(sk?.instructionsMarkdown || '').trim().slice(0, 900);
-          return `### Skill: ${title} (${String(sk?.category || 'Finance').slice(0, 40)})\n${body}`;
+          return `### ${isExplicit ? '[EXPLICITLY INVOKED /' + slug + '] ' : ''}Skill: ${title} (${String(sk?.category || 'Finance').slice(0, 40)})\n${body}`;
         })
         .join('\n\n')
         .slice(0, 4500);
-      systemInstruction += `\n\n[ACTIVE USER SKILLS (SKILL.md)]\nFollow these installed financial playbooks automatically whenever relevant:\n${skillsPromptBlock}`;
+      systemInstruction += `\n\n[ACTIVE USER SKILLS (SKILL.md)]\nFollow these installed financial playbooks automatically whenever relevant (prioritize any marked [EXPLICITLY INVOKED]):\n${skillsPromptBlock}`;
     }
 
     if (safeActiveConnectors.length > 0) {
       const mcpBlock = safeActiveConnectors
         .map((c: any) => {
+          const slug = String(c?.slug || '').toLowerCase();
           const toolsStr = Array.isArray(c?.toolsList) && c.toolsList.length > 0
             ? `tools=[${c.toolsList.slice(0, 8).join(', ')}]`
             : 'tools=[mcp-ready]';
-          return `- ${String(c?.name || c?.slug || 'MCP Connector').slice(0, 80)} (${String(c?.transport || 'http')} · ${toolsStr})`;
+          const accountNote = c?.accountEmail ? ` (${c.accountEmail})` : '';
+          const tagLabel = explicitlySelectedConnectors.some((x: any) => String(x?.slug || '').toLowerCase() === slug)
+            ? '[EXPLICIT @' + slug + '] '
+            : autoSelectedConnectors.some((x: any) => String(x?.slug || '').toLowerCase() === slug)
+            ? '[AUTO-MATCHED MCP] '
+            : '';
+          return `- ${tagLabel}${String(c?.name || c?.slug || 'Connector').slice(0, 80)}${accountNote} (${String(c?.transport || 'http')} · ${toolsStr})`;
         })
         .join('\n')
         .slice(0, 1800);
-      systemInstruction += `\n\n[CONNECTED MCP SERVERS]\n${mcpBlock}\nBuilt-in Liddy MCP tools execute live against workspace state; for external remote MCP connectors not directly bridged in the cloud sandbox, note clearly what data was used from the workspace vs what requires remote credentials.`;
+
+      const workspaceSnippets = safeActiveConnectors
+        .map((c: any) => String(c?.workspaceSnippets || '').trim())
+        .filter(Boolean)
+        .join('\n\n')
+        .slice(0, 3200);
+
+      systemInstruction += `\n\n[CONNECTED EXTERNAL INTEGRATIONS (MCP)]\n${mcpBlock}`;
+      if (prioritizedConnectors.length > 0) {
+        systemInstruction += `\nActive query focus MCP(s): ${prioritizedConnectors.map((c: any) => `@${c.slug} (${c.name})`).join(', ')}. Prioritize data and tool capabilities from these connectors for this query.`;
+      }
+      if (workspaceSnippets) {
+        systemInstruction += `\n\n[LIVE GOOGLE WORKSPACE DATA SNAPSHOT]\nUse these real records fetched from the user's connected Google Workspace account when relevant:\n${workspaceSnippets}`;
+      }
+      systemInstruction +=
+        '\nNote clearly when citing live workspace files/emails versus data from a user-added Custom MCP server (which runs remote tools outside this sandbox unless bridged).';
     }
 
     const executeFinancialTool = (name: string, args: any) => {
@@ -4684,13 +6485,14 @@ app.post('/api/gemini/agent', async (req, res) => {
           safeHeaders.map(escapeCsvCell).join(','),
           ...safeRows.map((row: string[]) => row.map(escapeCsvCell).join(',')),
         ].join('\n');
-        const baseName = String(args?.filename || 'liddy-financial-dashboard.csv')
+        const baseName = String(args?.filename || 'financial-dashboard.csv')
+          .replace(/liddy-/gi, '')
           .replace(/[^a-zA-Z0-9._-]/g, '-')
           .replace(/(\.csv)?$/i, '.csv');
         collectedCsvExport = {
           filename: baseName,
-          title: String(args?.title || 'Financial CSV Dashboard').slice(0, 100),
-          headers: safeHeaders,
+          title: (sanitizeCleanLine(args?.title) || 'Financial CSV Dashboard').slice(0, 100),
+          headers: safeHeaders.map((h: string) => sanitizeCleanLine(h) || h),
           rows: safeRows,
           rowCount: safeRows.length,
           csvContent,
@@ -4704,13 +6506,14 @@ app.post('/api/gemini/agent', async (req, res) => {
       }
 
       if (name === 'export_pdf_report') {
-        const baseName = String(args?.filename || 'liddy-financial-report.pdf')
+        const baseName = String(args?.filename || 'executive-financial-report.pdf')
+          .replace(/liddy-/gi, '')
           .replace(/[^a-zA-Z0-9._-]/g, '-')
           .replace(/(\.pdf)?$/i, '.pdf');
         const kpis = Array.isArray(args?.kpis)
           ? args.kpis.slice(0, 6).map((k: any) => ({
-              label: String(k?.label || 'Metric').slice(0, 40),
-              value: String(k?.value || '0').slice(0, 40),
+              label: (sanitizeCleanLine(k?.label) || 'Metric').slice(0, 40),
+              value: (sanitizeCleanLine(k?.value) || '0').slice(0, 40),
             }))
           : [];
         const sections: Array<{
@@ -4719,18 +6522,18 @@ app.post('/api/gemini/agent', async (req, res) => {
           table?: { headers: string[]; rows: Array<Array<string | number>> };
         }> = Array.isArray(args?.sections)
           ? args.sections.slice(0, 6).map((s: any) => ({
-              heading: String(s?.heading || 'Analysis').slice(0, 80),
+              heading: (sanitizeCleanLine(s?.heading) || 'Analysis').slice(0, 80),
               bullets: Array.isArray(s?.bullets)
-                ? s.bullets.slice(0, 8).map((b: any) => String(b || '').slice(0, 220))
+                ? s.bullets.slice(0, 8).map((b: any) => sanitizeCleanLine(b).slice(0, 220)).filter(Boolean)
                 : [],
             }))
           : [];
         const table =
           args?.table && Array.isArray(args.table.headers) && Array.isArray(args.table.rows)
             ? {
-                headers: args.table.headers.slice(0, 8).map((h: any) => String(h || '').slice(0, 40)),
+                headers: args.table.headers.slice(0, 8).map((h: any) => sanitizeCleanLine(h).slice(0, 40)),
                 rows: args.table.rows.slice(0, 40).map((r: any) =>
-                  Array.isArray(r) ? r.slice(0, 8).map((c: any) => String(c ?? '').slice(0, 60)) : []
+                  Array.isArray(r) ? r.slice(0, 8).map((c: any) => sanitizeCleanLine(c).slice(0, 60)) : []
                 ),
               }
             : undefined;
@@ -4743,8 +6546,8 @@ app.post('/api/gemini/agent', async (req, res) => {
         }
         collectedPdfReport = {
           filename: baseName,
-          title: String(args?.title || 'Executive Financial Report').slice(0, 100),
-          subtitle: args?.subtitle ? String(args.subtitle).slice(0, 140) : undefined,
+          title: (sanitizeCleanLine(args?.title) || 'Executive Financial Report').slice(0, 100),
+          subtitle: args?.subtitle ? sanitizeCleanLine(args.subtitle).slice(0, 140) || undefined : undefined,
           generatedAt: new Date().toISOString().split('T')[0],
           currencySymbol: currencySym,
           kpis,
@@ -4765,8 +6568,8 @@ app.post('/api/gemini/agent', async (req, res) => {
     const rawHistory: Array<{ role: 'user' | 'model'; text: string }> = Array.isArray(history)
       ? history
           .filter((h: any) => h && (h.role === 'user' || h.role === 'model') && typeof h.text === 'string' && h.text.trim())
-          .slice(-6)
-          .map((h: any) => ({ role: h.role as 'user' | 'model', text: String(h.text).trim().slice(0, 1200) }))
+          .slice(-4)
+          .map((h: any) => ({ role: h.role as 'user' | 'model', text: String(h.text).trim().slice(0, 900) }))
       : [];
 
     while (rawHistory.length > 0 && rawHistory[0].role !== 'user') {
@@ -4790,7 +6593,7 @@ app.post('/api/gemini/agent', async (req, res) => {
       : 'None';
     const digestRecentTx = Array.isArray((quickLedgerSummary as any).sampleTransactions)
       ? (quickLedgerSummary as any).sampleTransactions
-          .slice(0, 8)
+          .slice(0, 6)
           .map((t: any) => `${t.date} | ${t.merchant} | ${currencySym}${t.amount} | ${t.category}`)
           .join('; ')
       : 'None';
@@ -4849,25 +6652,26 @@ app.post('/api/gemini/agent', async (req, res) => {
     contents.push({ role: 'user', parts: userParts });
 
     const useWebSearch = Boolean(wantsWebLookup && mode !== 'ocr' && !attachment?.data);
+    const wantsStream =
+      Boolean(req.body?.stream) || String(req.headers.accept || '').includes('text/event-stream');
 
-    const callAgentModel = async (
+    const buildAgentConfig = (
       allowWeb: boolean,
       allowFunctions: boolean,
-      thinkingLevel: ThinkingLevel = ThinkingLevel.LOW,
-      timeoutMs = 15000,
-      modelName = 'gemini-4-hydrogen'
+      thinkingLevel: ThinkingLevel,
+      timeoutMs: number,
+      modelName: string
     ) => {
       const activeTools: any[] = [];
       if (allowWeb) activeTools.push({ googleSearch: {} });
       if (allowFunctions) activeTools.push({ functionDeclarations: FINANCIAL_AGENT_TOOLS });
 
-      const effectiveThinking =
-        modelName === 'gemini-3.1-flash-lite' ? ThinkingLevel.MINIMAL : thinkingLevel;
-
       const config: any = {
         systemInstruction,
-        thinkingConfig: { thinkingLevel: effectiveThinking },
         abortSignal: AbortSignal.timeout(timeoutMs),
+        thinkingConfig: {
+          thinkingLevel: modelName === 'gemini-3.5-flash-lite' ? ThinkingLevel.MINIMAL : thinkingLevel,
+        },
       };
       if (activeTools.length > 0) {
         config.tools = activeTools;
@@ -4875,11 +6679,34 @@ app.post('/api/gemini/agent', async (req, res) => {
       if (allowWeb && allowFunctions) {
         config.toolConfig = { includeServerSideToolInvocations: true };
       }
+      return config;
+    };
 
+    const callAgentModel = async (
+      allowWeb: boolean,
+      allowFunctions: boolean,
+      thinkingLevel: ThinkingLevel = ThinkingLevel.LOW,
+      timeoutMs = 11000,
+      modelName = 'gemini-4-hydrogen'
+    ) => {
       return ai.models.generateContent({
         model: modelName,
         contents,
-        config,
+        config: buildAgentConfig(allowWeb, allowFunctions, thinkingLevel, timeoutMs, modelName),
+      });
+    };
+
+    const callAgentModelStream = async (
+      allowWeb: boolean,
+      allowFunctions: boolean,
+      thinkingLevel: ThinkingLevel = ThinkingLevel.LOW,
+      timeoutMs = 12000,
+      modelName = 'gemini-4-hydrogen'
+    ) => {
+      return ai.models.generateContentStream({
+        model: modelName,
+        contents,
+        config: buildAgentConfig(allowWeb, allowFunctions, thinkingLevel, timeoutMs, modelName),
       });
     };
 
@@ -4887,95 +6714,245 @@ app.post('/api/gemini/agent', async (req, res) => {
     let activeAllowFunctions = wantsFunctions && !useWebSearch;
     let activeModel =
       Date.now() < hydrogenSlowUntil || Date.now() < hydrogenCooldownUntil
-        ? 'gemini-3.1-flash-lite'
+        ? 'gemini-3.5-flash-lite'
         : 'gemini-4-hydrogen';
-    const initialThinking = activeAllowFunctions ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
-    let response: any;
-    try {
-      response = await callAgentModel(
-        activeAllowWeb,
-        activeAllowFunctions,
-        initialThinking,
-        activeModel === 'gemini-4-hydrogen' ? 14000 : 18000,
-        activeModel
-      );
-    } catch (firstErr: any) {
-      if ((isQuotaError(firstErr) || isDeadlineOrTimeoutError(firstErr)) && activeModel === 'gemini-4-hydrogen') {
-        markHydrogenUnavailable(firstErr);
-        activeModel = 'gemini-3.1-flash-lite';
-        console.warn('[API /api/gemini/agent] Failing over to gemini-3.1-flash-lite:', firstErr?.message || firstErr);
-        try {
-          response = await callAgentModel(
-            activeAllowWeb,
-            activeAllowFunctions,
-            ThinkingLevel.MINIMAL,
-            18000,
-            'gemini-3.1-flash-lite'
-          );
-        } catch (liteErr: any) {
-          if (isQuotaError(liteErr)) throw liteErr;
-          activeAllowWeb = false;
-          activeAllowFunctions = false;
-          response = await callAgentModel(false, false, ThinkingLevel.MINIMAL, 15000, 'gemini-3.1-flash-lite');
-        }
-      } else if (isQuotaError(firstErr)) {
-        throw firstErr;
-      } else {
-        activeAllowWeb = false;
-        activeAllowFunctions = false;
-        response = await callAgentModel(false, false, ThinkingLevel.MINIMAL, 15000, 'gemini-3.1-flash-lite');
+
+    let responseText = '';
+    let collectedGroundingChunks: any[] = [];
+    let sseStarted = false;
+
+    const writeAgentSse = (payload: any) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
       }
-    }
+    };
 
-    // Multi-turn autonomous function-calling execution loop (capped at 4 steps & 28s wall clock)
-    let step = 0;
-    while (
-      activeAllowFunctions &&
-      response?.functionCalls &&
-      response.functionCalls.length > 0 &&
-      step < 4 &&
-      Date.now() - startedAt < 28000
-    ) {
-      step += 1;
-      const candidateContent = response.candidates?.[0]?.content;
-      if (candidateContent) {
-        contents.push(candidateContent);
-      }
+    if (wantsStream) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+      sseStarted = true;
 
-      const fnResponseParts = response.functionCalls.map((fc: any) => {
-        const result = executeFinancialTool(fc.name, fc.args || {});
-        return {
-          functionResponse: {
-            id: fc.id,
-            name: fc.name,
-            response: { result },
-          },
-        };
-      });
-
-      contents.push({ role: 'user', parts: fnResponseParts });
-      try {
-        response = await callAgentModel(activeAllowWeb, step < 3, ThinkingLevel.LOW, 14000, activeModel);
-      } catch (stepErr: any) {
-        if ((isQuotaError(stepErr) || isDeadlineOrTimeoutError(stepErr)) && activeModel === 'gemini-4-hydrogen') {
-          markHydrogenUnavailable(stepErr);
-          activeModel = 'gemini-3.1-flash-lite';
-          try {
-            response = await callAgentModel(activeAllowWeb, step < 3, ThinkingLevel.MINIMAL, 15000, 'gemini-3.1-flash-lite');
-            continue;
-          } catch (liteStepErr: any) {
-            if (isQuotaError(liteStepErr)) throw liteStepErr;
-            break;
+      const runStreamingTurn = async (
+        allowWeb: boolean,
+        allowFunctions: boolean,
+        modelName: string,
+        timeoutMs: number
+      ) => {
+        const stream = await callAgentModelStream(
+          allowWeb,
+          allowFunctions,
+          modelName === 'gemini-3.5-flash-lite' ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+          timeoutMs,
+          modelName
+        );
+        let turnText = '';
+        const turnCalls: any[] = [];
+        const turnModelParts: any[] = [];
+        for await (const chunk of stream) {
+          const chunkParts = chunk?.candidates?.[0]?.content?.parts || [];
+          for (const p of chunkParts) {
+            if (p.functionCall) {
+              turnCalls.push(p.functionCall);
+              turnModelParts.push(p);
+            }
+          }
+          if (Array.isArray(chunk?.functionCalls)) {
+            for (const fc of chunk.functionCalls) {
+              if (!turnCalls.some((x) => x === fc || (x.id && x.id === fc.id))) {
+                turnCalls.push(fc);
+              }
+            }
+          }
+          const gChunks = chunk?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+          if (Array.isArray(gChunks) && gChunks.length > 0) {
+            collectedGroundingChunks = gChunks;
+          }
+          const piece = chunk?.text || '';
+          if (piece) {
+            turnText += piece;
+            if (turnCalls.length === 0) {
+              writeAgentSse({ type: 'delta', text: piece });
+            }
           }
         }
-        if (isQuotaError(stepErr)) throw stepErr;
-        break;
-      }
-    }
+        return { turnText, turnCalls, turnModelParts };
+      };
 
-    const responseText =
-      response?.text?.trim() ||
-      'I have completed your financial analysis and prepared the requested deliverables.';
+      let turnResult: { turnText: string; turnCalls: any[]; turnModelParts: any[] };
+      try {
+        turnResult = await runStreamingTurn(
+          activeAllowWeb,
+          activeAllowFunctions,
+          activeModel,
+          activeModel === 'gemini-4-hydrogen' ? 11000 : 14000
+        );
+      } catch (firstErr: any) {
+        const firstStatus = Number(firstErr?.status || firstErr?.code || 0);
+        const isTransientFirst = firstStatus === 503 || firstStatus === 500 || isDeadlineOrTimeoutError(firstErr);
+        if ((isQuotaError(firstErr) || isTransientFirst) && activeModel === 'gemini-4-hydrogen') {
+          markHydrogenUnavailable(firstErr);
+          activeModel = 'gemini-3.5-flash-lite';
+          try {
+            turnResult = await runStreamingTurn(activeAllowWeb, activeAllowFunctions, 'gemini-3.5-flash-lite', 14000);
+          } catch (liteErr: any) {
+            if (isQuotaError(liteErr)) throw liteErr;
+            activeAllowWeb = false;
+            activeAllowFunctions = false;
+            turnResult = await runStreamingTurn(false, false, 'gemini-3.5-flash-lite', 13000);
+          }
+        } else if (isQuotaError(firstErr)) {
+          throw firstErr;
+        } else {
+          activeAllowWeb = false;
+          activeAllowFunctions = false;
+          turnResult = await runStreamingTurn(false, false, 'gemini-3.5-flash-lite', 13000);
+        }
+      }
+
+      let step = 0;
+      while (
+        activeAllowFunctions &&
+        turnResult.turnCalls.length > 0 &&
+        step < 3 &&
+        Date.now() - startedAt < 22000
+      ) {
+        step += 1;
+        contents.push({
+          role: 'model',
+          parts:
+            turnResult.turnModelParts.length > 0
+              ? turnResult.turnModelParts
+              : turnResult.turnCalls.map((fc: any) => ({ functionCall: fc })),
+        });
+
+        const fnResponseParts = turnResult.turnCalls.map((fc: any) => {
+          const result = executeFinancialTool(fc.name, fc.args || {});
+          return {
+            functionResponse: {
+              id: fc.id,
+              name: fc.name,
+              response: { result },
+            },
+          };
+        });
+        contents.push({ role: 'user', parts: fnResponseParts });
+        try {
+          turnResult = await runStreamingTurn(activeAllowWeb, step < 2, activeModel, 11000);
+        } catch (stepErr: any) {
+          if ((isQuotaError(stepErr) || isDeadlineOrTimeoutError(stepErr)) && activeModel === 'gemini-4-hydrogen') {
+            markHydrogenUnavailable(stepErr);
+            activeModel = 'gemini-3.5-flash-lite';
+            try {
+              turnResult = await runStreamingTurn(activeAllowWeb, step < 2, 'gemini-3.5-flash-lite', 13000);
+              continue;
+            } catch {
+              break;
+            }
+          }
+          if (isQuotaError(stepErr)) throw stepErr;
+          break;
+        }
+      }
+
+      responseText =
+        turnResult.turnText.trim() ||
+        'I have completed your financial analysis and prepared the requested deliverables.';
+    } else {
+      let response: any;
+      try {
+        response = await callAgentModel(
+          activeAllowWeb,
+          activeAllowFunctions,
+          ThinkingLevel.LOW,
+          activeModel === 'gemini-4-hydrogen' ? 11000 : 14000,
+          activeModel
+        );
+      } catch (firstErr: any) {
+        const firstStatus = Number(firstErr?.status || firstErr?.code || 0);
+        const isTransientFirst = firstStatus === 503 || firstStatus === 500 || isDeadlineOrTimeoutError(firstErr);
+        if ((isQuotaError(firstErr) || isTransientFirst) && activeModel === 'gemini-4-hydrogen') {
+          markHydrogenUnavailable(firstErr);
+          activeModel = 'gemini-3.5-flash-lite';
+          console.warn('[API /api/gemini/agent] Failing over to gemini-3.5-flash-lite:', firstErr?.message || firstErr);
+          if (firstStatus === 503) {
+            await new Promise((r) => setTimeout(r, 400));
+          }
+          try {
+            response = await callAgentModel(
+              activeAllowWeb,
+              activeAllowFunctions,
+              ThinkingLevel.MINIMAL,
+              14000,
+              'gemini-3.5-flash-lite'
+            );
+          } catch (liteErr: any) {
+            if (isQuotaError(liteErr)) throw liteErr;
+            activeAllowWeb = false;
+            activeAllowFunctions = false;
+            response = await callAgentModel(false, false, ThinkingLevel.MINIMAL, 13000, 'gemini-3.5-flash-lite');
+          }
+        } else if (isQuotaError(firstErr)) {
+          throw firstErr;
+        } else {
+          activeAllowWeb = false;
+          activeAllowFunctions = false;
+          response = await callAgentModel(false, false, ThinkingLevel.MINIMAL, 13000, 'gemini-3.5-flash-lite');
+        }
+      }
+
+      let step = 0;
+      while (
+        activeAllowFunctions &&
+        response?.functionCalls &&
+        response.functionCalls.length > 0 &&
+        step < 3 &&
+        Date.now() - startedAt < 22000
+      ) {
+        step += 1;
+        const candidateContent = response.candidates?.[0]?.content;
+        if (candidateContent) {
+          contents.push(candidateContent);
+        }
+
+        const fnResponseParts = response.functionCalls.map((fc: any) => {
+          const result = executeFinancialTool(fc.name, fc.args || {});
+          return {
+            functionResponse: {
+              id: fc.id,
+              name: fc.name,
+              response: { result },
+            },
+          };
+        });
+
+        contents.push({ role: 'user', parts: fnResponseParts });
+        try {
+          response = await callAgentModel(activeAllowWeb, step < 2, ThinkingLevel.LOW, 11000, activeModel);
+        } catch (stepErr: any) {
+          if ((isQuotaError(stepErr) || isDeadlineOrTimeoutError(stepErr)) && activeModel === 'gemini-4-hydrogen') {
+            markHydrogenUnavailable(stepErr);
+            activeModel = 'gemini-3.5-flash-lite';
+            try {
+              response = await callAgentModel(activeAllowWeb, step < 2, ThinkingLevel.MINIMAL, 13000, 'gemini-3.5-flash-lite');
+              continue;
+            } catch (liteStepErr: any) {
+              if (isQuotaError(liteStepErr)) throw liteStepErr;
+              break;
+            }
+          }
+          if (isQuotaError(stepErr)) throw stepErr;
+          break;
+        }
+      }
+
+      collectedGroundingChunks = response?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+      responseText =
+        response?.text?.trim() ||
+        'I have completed your financial analysis and prepared the requested deliverables.';
+    }
 
     // Deterministic safeguard: if user requested chart/CSV/PDF artifacts in Agent Mode and any wasn't emitted via tool calls, synthesize from markdown table or workspace ledger
     const wantsChartArtifact = /\b(visuali[sz]e|chart|graph|dashboard)\b/i.test(promptLower);
@@ -5073,8 +7050,8 @@ app.post('/api/gemini/agent', async (req, res) => {
             ...csvRows.map((r) => r.map(escapeCsv).join(',')),
           ].join('\n');
           collectedCsvExport = {
-            filename: 'liddy-financial-dashboard.csv',
-            title: attachment?.name ? `${attachment.name} CSV Dashboard` : 'Liddy Financial CSV Dashboard',
+            filename: 'financial-dashboard.csv',
+            title: attachment?.name ? `${attachment.name} CSV Dashboard` : 'Financial CSV Dashboard',
             headers: csvHeaders,
             rows: csvRows,
             rowCount: csvRows.length,
@@ -5087,8 +7064,8 @@ app.post('/api/gemini/agent', async (req, res) => {
       if (wantsPdfArtifact && !collectedPdfReport) {
         const summaryLines = responseText
           .split('\n')
-          .map((l) => l.replace(/^[-*•#]+\s*/, '').trim())
-          .filter((l) => l.length > 8 && !l.startsWith('|') && !l.startsWith('```'))
+          .map((l) => sanitizeCleanLine(l))
+          .filter((l) => l.length > 8 && !l.startsWith('|'))
           .slice(0, 6);
         const totalOut = Number((quickLedgerSummary as any).totalOutflow || 0);
         const totalIn = Number((quickLedgerSummary as any).totalInflow || 0);
@@ -5122,9 +7099,9 @@ app.post('/api/gemini/agent', async (req, res) => {
           });
         }
         collectedPdfReport = {
-          filename: 'liddy-executive-report.pdf',
-          title: attachment?.name ? `Analysis Report: ${attachment.name}` : 'Liddy Executive Financial Report',
-          subtitle: 'Compiled automatically by Liddy AI CFO Agent',
+          filename: 'executive-financial-report.pdf',
+          title: attachment?.name ? `Analysis Report: ${attachment.name}` : 'Executive Financial Report',
+          subtitle: 'Summary & Financial Statement Analysis',
           generatedAt: new Date().toISOString().split('T')[0],
           currencySymbol: currencySym,
           kpis: [
@@ -5138,7 +7115,10 @@ app.post('/api/gemini/agent', async (req, res) => {
       }
     }
 
-    // Annotate any active user skills whose triggers matched the current prompt
+    // Annotate explicitly invoked /skills, trigger-matched skills, and explicit or auto-selected @MCP connectors
+    for (const sk of invokedSkills) {
+      activatedToolsSet.add(`skill:/${String(sk?.slug || sk?.name || 'custom').slice(0, 32)}`);
+    }
     for (const sk of safeActiveSkills) {
       const trigList = String(sk?.triggers || '')
         .split(',')
@@ -5148,8 +7128,12 @@ app.post('/api/gemini/agent', async (req, res) => {
         activatedToolsSet.add(`skill:${String(sk?.slug || sk?.name || 'custom').slice(0, 32)}`);
       }
     }
+    for (const conn of prioritizedConnectors) {
+      const prefix = explicitlySelectedConnectors.includes(conn) ? 'mcp:@' : 'mcp-auto:';
+      activatedToolsSet.add(`${prefix}${String(conn?.slug || conn?.name || 'connector').slice(0, 32)}`);
+    }
 
-    const groundingChunks = response?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+    const groundingChunks = collectedGroundingChunks;
     const groundingUrls = groundingChunks
       ?.map((c: any) => ({
         title: c.web?.title || 'Financial Source',
@@ -5169,25 +7153,76 @@ app.post('/api/gemini/agent', async (req, res) => {
       ...(pendingInvoicePaid.length > 0 ? { markInvoicesPaid: pendingInvoicePaid } : {}),
     };
 
-    res.json({
-      text: responseText,
+    const sanitizedText = sanitizeGeneratedProse(responseText);
+    const sanitizedCharts = collectedCharts.map((ch) => ({
+      ...ch,
+      title: sanitizeCleanLine(ch.title) || 'Financial Breakdown',
+      subtitle: ch.subtitle ? sanitizeCleanLine(ch.subtitle) : undefined,
+      data: ch.data.map((pt) => ({ ...pt, label: sanitizeCleanLine(pt.label) || pt.label })),
+    }));
+    const sanitizedCsv = collectedCsvExport
+      ? {
+          ...collectedCsvExport,
+          title: sanitizeCleanLine(collectedCsvExport.title) || 'Financial CSV Dashboard',
+        }
+      : null;
+    const sanitizedPdf = collectedPdfReport
+      ? {
+          ...collectedPdfReport,
+          title: sanitizeCleanLine(collectedPdfReport.title) || 'Executive Financial Report',
+          subtitle: collectedPdfReport.subtitle ? sanitizeCleanLine(collectedPdfReport.subtitle) || undefined : undefined,
+          kpis: collectedPdfReport.kpis.map((k) => ({
+            label: sanitizeCleanLine(k.label) || k.label,
+            value: sanitizeCleanLine(k.value) || k.value,
+          })),
+          sections: collectedPdfReport.sections.map((sec) => ({
+            ...sec,
+            heading: sanitizeCleanLine(sec.heading) || sec.heading,
+            bullets: sec.bullets?.map((b) => sanitizeCleanLine(b)).filter(Boolean),
+          })),
+        }
+      : null;
+
+    const finalPayload = {
+      text: sanitizedText,
       groundingUrls: groundingUrls || [],
       activatedTools: Array.from(activatedToolsSet),
       ledgerOperations,
-      charts: collectedCharts,
-      csvExport: collectedCsvExport,
-      pdfReport: collectedPdfReport,
-    });
+      charts: sanitizedCharts,
+      csvExport: sanitizedCsv,
+      pdfReport: sanitizedPdf,
+    };
+
+    if (wantsStream && res.headersSent) {
+      res.write(`data: ${JSON.stringify({ type: 'done', ...finalPayload })}\n\n`);
+      return res.end();
+    }
+    res.json(finalPayload);
   } catch (err: any) {
-    console.warn('[API /api/gemini/agent] Error:', err?.message || err);
+    const errMsg = String(err?.message || err || 'Unknown agent error');
+    const errCode = Number(err?.status || err?.code || 0);
+    console.warn('[API /api/gemini/agent] Error:', errCode || '', errMsg);
     markQuotaExhausted(err);
-    const status = isQuotaError(err) ? 429 : isDeadlineOrTimeoutError(err) ? 504 : 502;
+    const status = isQuotaError(err)
+      ? 429
+      : isDeadlineOrTimeoutError(err)
+      ? 504
+      : errCode === 503
+      ? 503
+      : 502;
+    recordFailure(status >= 500 ? 'error' : 'warning', 'AI', '/api/gemini/agent', status, errMsg.slice(0, 320));
     const message =
       status === 429
         ? 'AI rate limit reached across both primary and fallback models. Please wait a moment and try again.'
         : status === 504
         ? 'The AI response took too long to complete. Please try a shorter prompt or retry in a moment.'
+        : status === 503
+        ? 'The AI service is momentarily busy. Please try again in a few seconds.'
         : FRIENDLY_ERROR;
+    if (res.headersSent) {
+      res.write(`data: ${JSON.stringify({ type: 'error', error: message })}\n\n`);
+      return res.end();
+    }
     res.status(status).json({ error: message });
   }
 });
@@ -6446,13 +8481,13 @@ app.post('/api/gemini/automation', async (req, res) => {
 
     const taskPrompt = promptMap[taskType] || "Provide an in-depth financial advisory report.";
     const response = await generateWithHydrogenFailover(ai, {
-      contents: `${taskPrompt}\nContext: ${financialContext || 'Standard portfolio records'}`,
+      contents: `${taskPrompt}\nNEVER output asterisks (*), markdown hashtags (#), or product watermarks.\nContext: ${financialContext || 'Standard portfolio records'}`,
       config: {
         tools: [{ googleSearch: {} }]
       }
     });
 
-    res.json({ text: response.text || 'Report compilation completed.' });
+    res.json({ text: sanitizeGeneratedProse(response.text || 'Report compilation completed.') });
   } catch (err: any) {
     markQuotaExhausted(err);
     res.status(isQuotaError(err) ? 429 : 502).json({ error: err?.message || 'Automation request failed.' });
@@ -6836,138 +8871,919 @@ Return the updated invoice object as raw JSON.`;
 const wss = new WebSocketServer({ noServer: true });
 const marketWss = new WebSocketServer({ noServer: true });
 
+const LIVE_VOICE_TOOLS: FunctionDeclaration[] = [
+  {
+    name: 'navigate_to_view',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Switch the active workspace tab ONLY when the user explicitly asks to open, go to, show, or navigate to a view/tab (overview, expenses, invoices, scanner, markets, agent, vision, pricing, settings, profile).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        view: {
+          type: Type.STRING,
+          description: 'Target view id or alias (overview, expenses, invoices, scanner, markets, agent, vision, pricing, settings, profile).',
+        },
+      },
+      required: ['view'],
+    },
+  },
+  {
+    name: 'open_stock_view',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Open the detailed stock modal inside World Markets for any company name or stock ticker symbol (e.g., AAPL, Apple, NVDA, Nvidia, TSLA, RELIANCE.NS) when the user explicitly asks to open, inspect, or view that stock.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        symbol: {
+          type: Type.STRING,
+          description: 'Stock ticker symbol or company name (e.g., AAPL, Apple, MSFT, NVDA, RELIANCE.NS).',
+        },
+      },
+      required: ['symbol'],
+    },
+  },
+  {
+    name: 'close_view',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Close an open modal/panel or exit Voice Mode cleanly back to the current workspace view.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target: {
+          type: Type.STRING,
+          description: 'Optional target to close (voice, stock_modal, settings, profile, or current view).',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_workspace_state',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Inspect current workspace state including active tab, theme mode, language, currency symbol, payment region, and counts.',
+  },
+  {
+    name: 'list_supported_languages',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'List all supported workspace UI languages and codes so Liddy can switch languages accurately or inform the user.',
+  },
+  {
+    name: 'update_workspace_settings',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Update workspace settings immediately by voice: theme mode (light, dark, system), UI language (by name or code like Hindi, Spanish, French, Arabic, Chinese, Japanese, English), currency symbol ($, ₹, €, £, ¥), or payment region (IN, INTL).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        themeMode: { type: Type.STRING, description: 'light | dark | system' },
+        language: { type: Type.STRING, description: 'Language code or name e.g. en, hi, Hindi, es, Spanish, fr, French, ja.' },
+        currencySymbol: { type: Type.STRING, description: 'Currency symbol e.g. $, ₹, €, £, ¥.' },
+        paymentRegion: { type: Type.STRING, description: 'IN or INTL' },
+        openView: { type: Type.BOOLEAN, description: 'Only set true if user explicitly asked to open Settings tab.' },
+      },
+    },
+  },
+  {
+    name: 'update_live_draft',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Show or update a real-time visual progress & draft card in Voice Mode while collecting options step-by-step or generating an invoice, presentation slide deck, mind map, or report.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        kind: { type: Type.STRING, description: 'invoice | slides | mindmap | report | transaction' },
+        status: { type: Type.STRING, description: 'collecting | generating | ready | cleared' },
+        title: { type: Type.STRING, description: 'Short card title, e.g. "Drafting Invoice" or "Q4 Deck".' },
+        stepLabel: { type: Type.STRING, description: 'Current step summary shown live on screen.' },
+        fieldsJson: {
+          type: Type.STRING,
+          description: 'JSON object string of key-value fields gathered so far (e.g. {"Client":"Acme","Amount":"$1200","Theme":"Midnight"}).',
+        },
+        targetView: { type: Type.STRING, description: 'Optional view id for optional Open View button on the card.' },
+      },
+      required: ['kind', 'status'],
+    },
+  },
+  {
+    name: 'run_agent_prompt',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Run a deep financial report, ledger cleanse, balance sheet, cashflow audit, or custom research instruction. Runs cleanly in background without leaving the current screen unless openView is true.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        prompt: { type: Type.STRING, description: 'The complete task or report instruction for AI Agent.' },
+        mode: { type: Type.STRING, description: 'Optional agent mode: agent | chat | web | ocr' },
+        openView: { type: Type.BOOLEAN, description: 'Only set true if user explicitly asked to open the AI Agent tab.' },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    name: 'get_financial_summary',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Read live spending, income, net cashflow, top expense categories, and recent transactions from the workspace without switching tabs.',
+  },
+  {
+    name: 'add_transaction',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Add an expense or income transaction to the workspace ledger without switching tabs unless openView is explicitly requested.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        merchant: { type: Type.STRING, description: 'Merchant or payee name.' },
+        amount: { type: Type.NUMBER, description: 'Positive transaction amount.' },
+        category: { type: Type.STRING, description: 'Category such as Food, Transport, Software, Utilities, Income.' },
+        paymentMethod: { type: Type.STRING, description: 'Payment method e.g. CARD, UPI, PAYPAL, CASH.' },
+        isRecurring: { type: Type.BOOLEAN, description: 'Whether it recurs monthly.' },
+        date: { type: Type.STRING, description: 'Optional YYYY-MM-DD date.' },
+        notes: { type: Type.STRING, description: 'Optional notes.' },
+        openView: { type: Type.BOOLEAN, description: 'Only set true if user explicitly asked to open Expenses tab.' },
+      },
+      required: ['merchant', 'amount', 'category'],
+    },
+  },
+  {
+    name: 'update_transaction',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Update an existing transaction merchant, amount, or category.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        idOrMerchant: { type: Type.STRING, description: 'Transaction ID or partial merchant name.' },
+        merchant: { type: Type.STRING },
+        amount: { type: Type.NUMBER },
+        category: { type: Type.STRING },
+        openView: { type: Type.BOOLEAN, description: 'Only set true if user explicitly asked to open Expenses tab.' },
+      },
+      required: ['idOrMerchant'],
+    },
+  },
+  {
+    name: 'create_invoice',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Finalize and issue a bill/invoice after gathering or confirming clientName, line item description, amount, and optional tax/due days. Keeps user on current view unless openView is true.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        clientName: { type: Type.STRING, description: 'Client or customer name.' },
+        clientEmail: { type: Type.STRING, description: 'Optional client email.' },
+        itemDescription: { type: Type.STRING, description: 'Line item service or product.' },
+        amount: { type: Type.NUMBER, description: 'Unit price / total amount.' },
+        quantity: { type: Type.NUMBER, description: 'Quantity, defaults to 1.' },
+        taxRate: { type: Type.NUMBER, description: 'Optional tax rate percentage.' },
+        dueDays: { type: Type.NUMBER, description: 'Due days from today, default 14.' },
+        notes: { type: Type.STRING, description: 'Optional payment terms or notes.' },
+        openView: { type: Type.BOOLEAN, description: 'Only set true if user explicitly asked to open Invoices tab.' },
+      },
+      required: ['clientName', 'amount'],
+    },
+  },
+  {
+    name: 'get_billing_summary',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Read pending and paid bills/invoices summary from the workspace without switching tabs.',
+  },
+  {
+    name: 'mark_invoice_paid',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Mark an unpaid invoice or client bill as paid.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        invoiceIdOrClient: { type: Type.STRING, description: 'Invoice ID, invoice number, or client name.' },
+        paymentMethod: { type: Type.STRING, description: 'Payment method e.g. PAYPAL, UPI, CARD, CASH.' },
+        openView: { type: Type.BOOLEAN, description: 'Only set true if user explicitly asked to open Invoices tab.' },
+      },
+      required: ['invoiceIdOrClient'],
+    },
+  },
+  {
+    name: 'get_stock_price',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Look up the live market quote, price change, and currency for any stock ticker symbol or company name.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        symbol: { type: Type.STRING, description: 'Ticker symbol or company name, e.g. AAPL, MSFT, NVDA, TSLA, RELIANCE.NS.' },
+      },
+      required: ['symbol'],
+    },
+  },
+  {
+    name: 'get_portfolio_summary',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Inspect current stock holdings, portfolio total value, gain/loss, and watchlist symbols.',
+  },
+  {
+    name: 'update_stock_holding',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Add or update a stock holding in the user portfolio (shares, avgPrice, currentPrice).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        symbol: { type: Type.STRING, description: 'Ticker symbol e.g. AAPL, NVDA.' },
+        shares: { type: Type.NUMBER, description: 'Share quantity.' },
+        avgPrice: { type: Type.NUMBER, description: 'Average buy price per share.' },
+        currentPrice: { type: Type.NUMBER, description: 'Optional current market price per share.' },
+        name: { type: Type.STRING, description: 'Optional company display name.' },
+        openView: { type: Type.BOOLEAN, description: 'Only set true if user explicitly asked to open Markets tab.' },
+      },
+      required: ['symbol', 'shares'],
+    },
+  },
+  {
+    name: 'manage_watchlist',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Add or remove a ticker symbol from the market watchlist.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        symbol: { type: Type.STRING, description: 'Ticker symbol.' },
+        action: { type: Type.STRING, description: 'add or remove' },
+        openView: { type: Type.BOOLEAN, description: 'Only set true if user explicitly asked to open Markets tab.' },
+      },
+      required: ['symbol', 'action'],
+    },
+  },
+  {
+    name: 'create_vision_mindmap',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Generate a structured visual mind map on a financial goal or strategy topic and update the live draft card. Only switch to Vision Studio if openView is true.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: { type: Type.STRING, description: 'Topic for the mind map.' },
+        openView: { type: Type.BOOLEAN, description: 'Only set true if user explicitly asked to open Vision Studio.' },
+      },
+      required: ['topic'],
+    },
+  },
+  {
+    name: 'create_vision_slides',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Create an executive presentation slide deck after asking/confirming options (topic, slideCount, theme, audience). Only switch to Vision Studio if openView is true.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: { type: Type.STRING, description: 'Presentation topic.' },
+        slideCount: { type: Type.NUMBER, description: 'Slide count 4..12, default 6.' },
+        theme: { type: Type.STRING, description: 'Optional theme ivory|midnight|emerald|cobalt|navy.' },
+        audience: { type: Type.STRING, description: 'Optional audience e.g. Executive Board, Investors, Client.' },
+        openView: { type: Type.BOOLEAN, description: 'Only set true if user explicitly asked to open Vision Studio.' },
+      },
+      required: ['topic'],
+    },
+  },
+  {
+    name: 'request_delete_confirmation',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'ALWAYS call this BEFORE deleting any transaction, invoice, stock holding, or clearing ledger history. Shows a brief confirmation prompt and waits for the user to say yes or confirm.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        targetType: { type: Type.STRING, description: 'transaction | invoice | holding | all_transactions' },
+        targetId: { type: Type.STRING, description: 'Optional exact ID or ticker symbol.' },
+        label: { type: Type.STRING, description: 'Human-readable item name for confirmation.' },
+        reason: { type: Type.STRING, description: 'Short explanation.' },
+      },
+      required: ['targetType', 'label'],
+    },
+  },
+  {
+    name: 'confirm_pending_delete',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Execute or cancel the pending deletion after the user clearly confirms yes or cancels no.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        confirmed: { type: Type.BOOLEAN, description: 'True if user confirmed delete, false if cancelled.' },
+      },
+      required: ['confirmed'],
+    },
+  },
+  {
+    name: 'exit_voice_mode',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Automatically close and exit Voice Mode whenever the user says stop, close voice mode, exit, turn off voice, shut down, or goodbye.',
+  },
+];
+
+function buildLiveToolsForModel(useExtendedThinking: boolean): FunctionDeclaration[] {
+  if (useExtendedThinking) return LIVE_VOICE_TOOLS;
+  return LIVE_VOICE_TOOLS.map(({ behavior: _behavior, ...rest }) => rest);
+}
+
+function detectVoiceKeywordIntent(text: string): { intent: string; target?: string } | null {
+  const lower = String(text || '').toLowerCase().trim();
+  if (!lower) return null;
+  if (/\b(stop|exit|close voice|turn off voice|stop listening|shut down|goodbye)\b/i.test(lower)) {
+    return { intent: 'exit' };
+  }
+  if (/\b(dark\s*mode|light\s*mode|theme|language|currency|hindi|spanish|french|arabic|german|japanese)\b/i.test(lower)) {
+    return { intent: 'settings' };
+  }
+  const navMatch = lower.match(
+    /\b(overview|dashboard|expenses?|transactions?|ledger|invoices?|billing|bills?|scan(?:ner)?|ocr|receipts?|markets?|stocks?|portfolio|watchlist|ai\s*agent|agent|copilot|advisor|vision(?:\s*studio)?|mind\s*map|slides?|deck|rooms?|video|pricing|plans?|upgrade|settings?|theme|profile|home|landing)\b/i
+  );
+  if (navMatch && /\b(open|go\s+to|show|switch|take\s+me|navigate|launch|view)\b/i.test(lower)) {
+    return { intent: 'navigate', target: navMatch[1] };
+  }
+  if (/\b(add|log|record|spent|expense)\b/i.test(lower)) return { intent: 'add_transaction' };
+  if (/\b(create|make|new|send|draft)\b.*\b(invoice|bill)\b/i.test(lower)) return { intent: 'create_invoice' };
+  if (/\b(stock|price|quote|ticker)\b/i.test(lower)) return { intent: 'stock_lookup' };
+  if (/\b(delete|remove|clear)\b/i.test(lower)) return { intent: 'delete_request' };
+  if (navMatch) return { intent: 'topic', target: navMatch[1] };
+  return null;
+}
+
 wss.on('connection', async (clientWs: WebSocket, req?: http.IncomingMessage) => {
   let liveSession: any = null;
   let isClosed = false;
+  let isExtendedThinkingSession = false;
+  let workspaceSnapshot: any = {};
+  let toolCallSeq = 0;
+  let exitEmitted = false;
+  const pendingClientCalls = new Map<
+    string,
+    { resolve: (result: any) => void; timer: NodeJS.Timeout }
+  >();
 
   const modeParam = (() => {
     try {
       const url = new URL(req?.url || '/api/live', 'http://localhost');
-      return url.searchParams.get('mode') || 'brief';
+      return url.searchParams.get('mode') || 'autonomous';
     } catch {
-      return 'brief';
+      return 'autonomous';
     }
   })();
 
+  console.log(`[Live Voice] Client connected (mode=${modeParam})`);
+
   if (shouldSkipGeminiCall()) {
+    console.warn('[Live Voice] Rejecting connection: quota cooldown active.');
     if (clientWs.readyState === WebSocket.OPEN) {
-      clientWs.send(JSON.stringify({ type: 'error', error: 'Live voice service is temporarily unavailable or on quota cooldown.' }));
+      clientWs.send(
+        JSON.stringify({
+          type: 'error',
+          error: 'Live voice service is temporarily unavailable or on quota cooldown.',
+        })
+      );
       clientWs.close();
     }
     return;
   }
 
+  const sendToClient = (obj: any) => {
+    if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
+      try {
+        clientWs.send(JSON.stringify(obj));
+      } catch (err: any) {
+        console.warn('[Live Voice] Failed to send WS payload to client:', err?.message || err);
+      }
+    }
+  };
+
+  const cleanupWs = () => {
+    if (isClosed) return;
+    isClosed = true;
+    console.log('[Live Voice] Cleaning up WS session.');
+    pendingClientCalls.forEach(({ resolve, timer }) => {
+      clearTimeout(timer);
+      resolve({ ok: false, error: 'Closed' });
+    });
+    pendingClientCalls.clear();
+    if (liveSession && typeof liveSession.close === 'function') {
+      try {
+        liveSession.close();
+      } catch {}
+    }
+    liveSession = null;
+  };
+
+  clientWs.on('close', cleanupWs);
+  clientWs.on('error', (err: any) => {
+    console.error('[Live Voice] Client WS error:', err?.message || err);
+    cleanupWs();
+  });
+
+  const pendingClientFrames: Array<{ audio?: string; text?: string }> = [];
+  const forwardToLiveSession = (session: any, frame: { audio?: string; text?: string }) => {
+    if (!session) return;
+    if (frame.audio) {
+      session.sendRealtimeInput({
+        audio: {
+          data: frame.audio,
+          mimeType: 'audio/pcm;rate=16000',
+        },
+      });
+    } else if (frame.text) {
+      console.log(`[Live Voice][ClientText] Forwarding user text (${frame.text.length} chars)`);
+      session.sendClientContent({
+        turns: [
+          {
+            role: 'user',
+            parts: [{ text: String(frame.text) }],
+          },
+        ],
+        turnComplete: true,
+      });
+    }
+  };
+
+  // Register client message listener IMMEDIATELY so early context_sync & control frames are never dropped during handshake
+  clientWs.on('message', (data: any) => {
+    if (isClosed) return;
+    try {
+      const payload = JSON.parse(data.toString());
+      if (payload.type === 'context_sync' && payload.snapshot) {
+        workspaceSnapshot = payload.snapshot;
+        return;
+      }
+      if (payload.type === 'tool_result' && payload.id) {
+        const callId = String(payload.id);
+        const pending = pendingClientCalls.get(callId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          pendingClientCalls.delete(callId);
+          console.log(`[Live Voice] Client tool_result received (${payload.name || callId}):`, JSON.stringify(payload.result));
+          pending.resolve(payload.result ?? { ok: true });
+        }
+        return;
+      }
+      if (payload.audio || payload.text) {
+        const frame = payload.audio ? { audio: String(payload.audio) } : { text: String(payload.text) };
+        if (!liveSession) {
+          if (pendingClientFrames.length < 24) {
+            pendingClientFrames.push(frame);
+          }
+          return;
+        }
+        forwardToLiveSession(liveSession, frame);
+      }
+    } catch (err: any) {
+      console.warn('[Live Voice] Ignoring invalid client WS frame:', err?.message || err);
+    }
+  });
+
+  const invokeClientTool = (name: string, args: Record<string, any>): Promise<any> => {
+    return new Promise((resolve) => {
+      if (isClosed || clientWs.readyState !== WebSocket.OPEN) {
+        console.warn(`[Live Voice][4.ClientDispatch] Cannot dispatch ${name}: client WS closed.`);
+        resolve({ ok: false, error: 'Client disconnected.' });
+        return;
+      }
+      const id = `cli_${++toolCallSeq}_${Date.now()}`;
+      const dispatchedAt = Date.now();
+      const timer = setTimeout(() => {
+        pendingClientCalls.delete(id);
+        const waitMs = Date.now() - dispatchedAt;
+        console.warn(`[Live Voice][4.ClientDispatch] Timeout (${waitMs}ms) waiting for client tool_result: ${name} (${id})`);
+        sendToClient({
+          type: 'voice_debug',
+          stage: 'error',
+          level: 'error',
+          message: `Client tool timeout: ${name} (${waitMs}ms)`,
+        });
+        resolve({ ok: false, timedOut: true, error: `Client execution timed out after ${waitMs}ms.` });
+      }, 4500);
+      pendingClientCalls.set(id, {
+        resolve: (res) => {
+          const rttMs = Date.now() - dispatchedAt;
+          console.log(`[Live Voice][4.ClientResult] ${name} (${id}) completed in ${rttMs}ms:`, JSON.stringify(res));
+          resolve(res);
+        },
+        timer,
+      });
+      console.log(`[Live Voice][4.ClientDispatch] -> ${name} (${id}) args=`, JSON.stringify(args));
+      sendToClient({ type: 'tool_call', id, name, args });
+    });
+  };
+
+  const executeServerLiveTool = async (name: string, args: Record<string, any>): Promise<any> => {
+    if (
+      name === 'get_stock_price' ||
+      name === 'get_financial_summary' ||
+      name === 'get_billing_summary' ||
+      name === 'get_portfolio_summary'
+    ) {
+      sendToClient({ type: 'tool_activity', name, args });
+    }
+    if (name === 'get_stock_price') {
+      const symbolQuery = String(args?.symbol || '').trim();
+      if (!symbolQuery) return { ok: false, error: 'Stock symbol is required.' };
+      const existing = liveMarketState.listedCompanies.find(
+        (c) =>
+          c.ticker.toUpperCase() === symbolQuery.toUpperCase() ||
+          c.name.toLowerCase().includes(symbolQuery.toLowerCase())
+      );
+      const quote = existing || (await resolveAndSubscribeTicker(symbolQuery));
+      if (!quote) {
+        return { ok: false, error: `Could not find live quote for ${symbolQuery}.` };
+      }
+      return {
+        ok: true,
+        ticker: quote.ticker,
+        name: quote.name,
+        price: quote.price,
+        rawPrice: quote.rawPrice,
+        change: quote.change,
+        isPositive: quote.isPositive,
+        currency: quote.currencyCode || 'USD',
+        exchange: quote.exchange,
+      };
+    }
+
+    if (name === 'get_financial_summary') {
+      const txList: any[] = Array.isArray(workspaceSnapshot?.transactions) ? workspaceSnapshot.transactions : [];
+      let outflow = 0;
+      let inflow = 0;
+      const cats: Record<string, number> = {};
+      for (const t of txList) {
+        const amt = Number(t?.amount) || 0;
+        if (isIncomeLikeTransaction(t)) {
+          inflow += amt;
+        } else {
+          outflow += amt;
+          const cat = String(t?.category || 'Other');
+          cats[cat] = (cats[cat] || 0) + amt;
+        }
+      }
+      const topCategories = Object.entries(cats)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 5)
+        .map(([category, total]) => ({ category, total: Math.round(total * 100) / 100 }));
+      return {
+        ok: true,
+        activeWindow: workspaceSnapshot?.activeWindow || 'overview',
+        currencySymbol: workspaceSnapshot?.currencySymbol || '$',
+        transactionCount: txList.length,
+        totalOutflow: Math.round(outflow * 100) / 100,
+        totalInflow: Math.round(inflow * 100) / 100,
+        netCashflow: Math.round((inflow - outflow) * 100) / 100,
+        topCategories,
+      };
+    }
+
+    if (name === 'get_billing_summary') {
+      const invs: any[] = Array.isArray(workspaceSnapshot?.invoices) ? workspaceSnapshot.invoices : [];
+      const unpaid = invs.filter((i) => i?.paymentStatus !== 'paid');
+      const paid = invs.filter((i) => i?.paymentStatus === 'paid');
+      return {
+        ok: true,
+        totalInvoices: invs.length,
+        unpaidCount: unpaid.length,
+        unpaidTotal: Math.round(unpaid.reduce((s, i) => s + (Number(i?.grandTotal) || 0), 0) * 100) / 100,
+        paidCount: paid.length,
+        recentUnpaid: unpaid.slice(0, 5).map((i) => ({
+          invoiceNumber: i.invoiceNumber,
+          clientName: i.clientName,
+          grandTotal: i.grandTotal,
+        })),
+      };
+    }
+
+    if (name === 'get_portfolio_summary') {
+      const port = workspaceSnapshot?.stockPortfolio || { holdings: [], totalValue: 0, totalInvested: 0 };
+      return {
+        ok: true,
+        totalValue: Number(port.totalValue) || 0,
+        totalInvested: Number(port.totalInvested) || 0,
+        holdingsCount: Array.isArray(port.holdings) ? port.holdings.length : 0,
+        holdings: Array.isArray(port.holdings) ? port.holdings.slice(0, 12) : [],
+        watchlist: Array.isArray(workspaceSnapshot?.watchlist) ? workspaceSnapshot.watchlist : [],
+      };
+    }
+
+    if (name === 'exit_voice_mode') {
+      exitEmitted = true;
+      await invokeClientTool(name, args);
+      sendToClient({ type: 'voice_command', action: 'exit' });
+      return { ok: true, exiting: true };
+    }
+
+    return await invokeClientTool(name, args);
+  };
+
   try {
-    const ai = getAiClient();
-    const modePromptMap: Record<string, string> = {
-      brief:
-        'Focus on clear daily money guidance for everyone: everyday expense awareness, stock portfolio check-ins, bills, and practical next steps.',
-      cashflow:
-        'Focus on monthly spending audits, bill & invoice management, emergency reserve planning, and net savings clarity.',
-      market:
-        'Focus on real-time global equity indices, stock market moves, interest rates, currency shifts, and macroeconomic updates.',
-    };
+    const liveAi = getLiveAiClient();
+    const systemPrompt = `You are Liddy, a truly autonomous executive financial voice copilot embedded inside the workspace (${modeParam} mode).
+CAPABILITIES & AUTONOMY:
+- You have full hands-free control over the workspace via tools:
+  1. Explicit navigation & stock view: navigate_to_view, close_view, open_stock_view (opens any company/ticker StockDetailModal inside World Markets when user asks to open/show a stock).
+  2. Settings & state: get_workspace_state, list_supported_languages, update_workspace_settings (switch dark/light/system theme, change language to Hindi/Spanish/French/English/etc., switch currency symbol or payment region IN/INTL).
+  3. Interactive live drafting: update_live_draft (ALWAYS use this to show step-by-step gathered fields & generation status on screen).
+  4. Financial intelligence & ledger: get_financial_summary, get_billing_summary, get_portfolio_summary, get_stock_price, add_transaction, update_transaction, create_invoice, mark_invoice_paid, update_stock_holding, manage_watchlist.
+  5. Reports & Vision: run_agent_prompt, create_vision_mindmap, create_vision_slides.
 
-    const systemPrompt = `You are Liddy Voice Assistant, a helpful and sharp financial guide for everyday people, investors, and teams.
-Respond strictly in natural, warm, concise spoken audio without filler or robotic disclaimers.
-${modePromptMap[modeParam] || modePromptMap.brief}
-If the user says goodbye or asks to end the session, reply warmly with a short sign-off.`;
+STRICT TAB-SWITCHING RULE:
+- NEVER switch workspace tabs (openView: true or navigate_to_view) unless the user EXPLICITLY tells you to open, show, go to, or view that tab or stock!
+- When reading summaries, logging transactions, changing theme/language, managing holdings, drafting invoices, or creating slides/mindmaps/reports, keep openView false/omitted so the user stays right where they are unless they asked to open it.
 
-    const sessionPromise = ai.live.connect({
-      model: 'gemini-3.8-live',
-      config: {
+STEP-BY-STEP GUIDED CREATION RULE:
+- When the user asks to create an invoice, presentation slide deck, mind map, or complex report and key details/options are missing:
+  * Call update_live_draft(kind, status="collecting", stepLabel, fieldsJson) immediately so the user sees what options are gathered and what is still needed.
+  * Ask 1-2 short, natural follow-up questions for the missing options (for invoices: client name, service/item description, amount, optional tax/due days; for slides: topic, slide count, visual theme ivory|midnight|emerald|cobalt|navy, audience; for mindmap: core topic/focus).
+  * As the user answers, update the live draft card via update_live_draft.
+  * Once ready, set update_live_draft(status="generating"), run create_invoice / create_vision_slides / create_vision_mindmap / run_agent_prompt, then update_live_draft(status="ready") with the summary!
+
+- DESTRUCTIVE DELETE RULE: NEVER delete a transaction, invoice, stock holding, or clear history without FIRST calling request_delete_confirmation, asking verbally for explicit yes/confirm, and then calling confirm_pending_delete once the user replies.
+- AUTO-EXIT RULE: If the user says stop, exit voice mode, close, turn off, or goodbye, immediately call exit_voice_mode and give a crisp 2-word sign-off.
+- Keep spoken answers direct, helpful, and natural—zero markdown, zero asterisks, no false "I am unable to" refusals for workspace tools.`;
+
+    const connectLiveModel = async (useReasoningFallback: boolean) => {
+      const modelName = 'gemini-4-live';
+      const config: any = {
         responseModalities: [Modality.AUDIO],
         speechConfig: {
-          voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } }
+          voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
         },
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        tools: [{ functionDeclarations: buildLiveToolsForModel(useReasoningFallback) }],
         systemInstruction: systemPrompt,
-      },
-      callbacks: {
-        onopen: () => {
-          if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(JSON.stringify({ type: 'open' }));
-          }
+        thinkingConfig: {
+          thinkingLevel: useReasoningFallback ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
         },
-        onmessage: (message: LiveServerMessage) => {
-          if (isClosed || clientWs.readyState !== WebSocket.OPEN) return;
+      };
 
-          // Pure audio-only studio stream: no speech transcripts emitted to the client
-          const parts = message.serverContent?.modelTurn?.parts || [];
-          for (const part of parts) {
-            if (part?.inlineData?.data) {
-              clientWs.send(JSON.stringify({ type: 'audio', audio: part.inlineData.data }));
+      console.log(`[Live Voice] Connecting upstream session model=${modelName} (reasoningFallback=${useReasoningFallback})`);
+      return liveAi.live.connect({
+        model: modelName,
+        config,
+        callbacks: {
+          onopen: () => {
+            console.log(`[Live Voice][0.Session] Upstream opened (${modelName})`);
+            sendToClient({ type: 'open', model: modelName, extendedThinking: useReasoningFallback });
+            sendToClient({
+              type: 'voice_debug',
+              stage: 'session',
+              level: 'info',
+              message: 'Voice Ready (Low-Latency)',
+              model: modelName,
+            });
+          },
+          onmessage: async (message: LiveServerMessage) => {
+            if (isClosed || clientWs.readyState !== WebSocket.OPEN) return;
+
+            if ((message as any).goAway) {
+              console.warn('[Live Voice][0.Session] Upstream goAway received:', JSON.stringify((message as any).goAway));
             }
-          }
 
-          if (message.serverContent?.interrupted) {
-            clientWs.send(JSON.stringify({ type: 'interrupted', interrupted: true }));
-          }
-        },
-        onclose: () => {
-          if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(JSON.stringify({ type: 'close' }));
-          }
-        },
-        onerror: (err: any) => {
-          markQuotaExhausted(err);
-          if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(JSON.stringify({ type: 'error', error: err?.message || 'Live voice stream encountered an upstream error.' }));
-          }
-        }
-      }
-    });
-
-    liveSession = await sessionPromise;
-
-    clientWs.on('message', (data: any) => {
-      if (!liveSession || isClosed) return;
-      try {
-        const payload = JSON.parse(data.toString());
-        if (payload.audio) {
-          liveSession.sendRealtimeInput({
-            audio: {
-              data: payload.audio,
-              mimeType: 'audio/pcm;rate=16000'
+            const interactionStatus = message.serverContent?.interactionStatus;
+            if (interactionStatus === InteractionStatus.IN_PROGRESS) {
+              console.log('[Live Voice][2.Status] interactionStatus=IN_PROGRESS');
+              sendToClient({ type: 'status', status: 'thinking' });
+            } else if (interactionStatus === InteractionStatus.IDLE || message.serverContent?.turnComplete) {
+              console.log(
+                `[Live Voice][2.Status] interactionStatus=${interactionStatus || 'NONE'} turnComplete=${Boolean(
+                  message.serverContent?.turnComplete
+                )}`
+              );
+              sendToClient({ type: 'status', status: 'idle' });
             }
-          });
-        } else if (payload.text) {
-          liveSession.sendClientContent({
-            turns: [
-              {
-                role: 'user',
-                parts: [{ text: payload.text }]
+
+            const inputTranscript = message.serverContent?.inputTranscription?.text;
+            if (typeof inputTranscript === 'string' && inputTranscript.trim()) {
+              const finished = Boolean(message.serverContent?.inputTranscription?.finished);
+              const trimmedTranscript = inputTranscript.trim();
+              const detected = detectVoiceKeywordIntent(trimmedTranscript);
+              console.log(
+                `[Live Voice][1.Keyword] finished=${finished} intent=${detected?.intent || 'none'}${
+                  detected?.target ? ` target=${detected.target}` : ''
+                } text="${trimmedTranscript}"`
+              );
+              if (finished || detected) {
+                sendToClient({
+                  type: 'voice_debug',
+                  stage: 'keyword',
+                  level: detected ? 'action' : 'info',
+                  message: detected?.target
+                    ? `Heard (${detected.target}): "${trimmedTranscript}"`
+                    : `Heard: "${trimmedTranscript}"`,
+                  text: trimmedTranscript,
+                  finished,
+                  detectedIntent: detected?.intent || null,
+                  target: detected?.target || null,
+                });
               }
-            ],
-            turnComplete: true
-          });
-        }
-      } catch {
-        // Ignore malformed client input
-      }
-    });
 
-    clientWs.on('close', () => {
-      isClosed = true;
-      if (liveSession && typeof liveSession.close === 'function') {
-        try {
-          liveSession.close();
-        } catch {}
-      }
-    });
+              if (finished && !exitEmitted) {
+                const isConciseStopCommand =
+                  trimmedTranscript.split(/\s+/).length <= 5 &&
+                  /\b(stop|stop voice|exit|exit voice|close voice|turn off voice|stop listening|shut down|goodbye)\b/i.test(
+                    trimmedTranscript
+                  );
+                if (
+                  isConciseStopCommand ||
+                  /\b(stop voice mode|exit voice mode|close voice mode|turn off voice mode|shut down voice)\b/i.test(
+                    trimmedTranscript
+                  )
+                ) {
+                  exitEmitted = true;
+                  console.log('[Live Voice][1.Keyword] Stop command detected -> emitting exit');
+                  sendToClient({ type: 'voice_command', action: 'exit' });
+                }
+              }
+            }
 
-    clientWs.on('error', () => {
-      isClosed = true;
-      if (liveSession && typeof liveSession.close === 'function') {
-        try {
-          liveSession.close();
-        } catch {}
-      }
-    });
+            const outputTranscript = message.serverContent?.outputTranscription?.text;
+            if (typeof outputTranscript === 'string' && outputTranscript.trim()) {
+              const outFinished = Boolean(message.serverContent?.outputTranscription?.finished);
+              const outText = outputTranscript.trim();
+              const looksLikeErrorSpeech = /\b(system error|error occurred|something went wrong|internal error|application error)\b/i.test(outText);
+              if (looksLikeErrorSpeech) {
+                console.error(`[Live Voice][2.ModelErrorSpeech] finished=${outFinished} text="${outText}"`);
+              } else {
+                console.log(`[Live Voice][2.OutputTranscript] finished=${outFinished} text="${outText}"`);
+              }
+              sendToClient({
+                type: 'voice_debug',
+                stage: looksLikeErrorSpeech ? 'model_error' : 'model',
+                level: looksLikeErrorSpeech ? 'error' : 'info',
+                message: looksLikeErrorSpeech ? `Assistant error: "${outText}"` : outText,
+                finished: outFinished,
+              });
+            }
 
+            if (message.toolCallCancellation?.ids?.length) {
+              console.warn('[Live Voice][2.Cancelled] Model cancelled tool calls:', message.toolCallCancellation.ids);
+              sendToClient({
+                type: 'voice_debug',
+                stage: 'cancelled',
+                level: 'error',
+                message: `Tool cancelled (${message.toolCallCancellation.ids.join(', ')})`,
+                ids: message.toolCallCancellation.ids,
+              });
+            }
+
+            const parts = message.serverContent?.modelTurn?.parts || [];
+            for (const part of parts) {
+              if (part?.inlineData?.data) {
+                sendToClient({ type: 'audio', audio: part.inlineData.data });
+              }
+            }
+
+            if (message.toolCall?.functionCalls && message.toolCall.functionCalls.length > 0) {
+              sendToClient({ type: 'status', status: 'thinking' });
+              const functionResponses: any[] = [];
+              const batchStart = Date.now();
+              for (const fc of message.toolCall.functionCalls) {
+                const fnName = String(fc.name || '');
+                const fnArgs = (fc.args || {}) as Record<string, any>;
+                const callStart = Date.now();
+                console.log(`[Live Voice][3.ToolCall] id=${fc.id} name=${fnName} args=${JSON.stringify(fnArgs)}`);
+                sendToClient({
+                  type: 'voice_debug',
+                  stage: 'tool_call',
+                  level: 'action',
+                  message: `Tool: ${fnName}`,
+                  callId: fc.id,
+                  toolName: fnName,
+                  args: fnArgs,
+                });
+
+                let result: any;
+                try {
+                  result = await executeServerLiveTool(fnName, fnArgs);
+                } catch (toolErr: any) {
+                  console.error(`[Live Voice][3.ToolError] ${fnName} threw:`, toolErr?.stack || toolErr?.message || toolErr);
+                  result = { ok: false, error: toolErr?.message || 'Tool execution failed.' };
+                  sendToClient({
+                    type: 'voice_debug',
+                    stage: 'error',
+                    level: 'error',
+                    message: `Tool error: ${fnName} (${result.error})`,
+                  });
+                }
+
+                const elapsedMs = Date.now() - callStart;
+                console.log(
+                  `[Live Voice][4.ToolExecuted] id=${fc.id} name=${fnName} (${elapsedMs}ms) result=${JSON.stringify(result)}`
+                );
+
+                const fnResponse: Record<string, any> = {
+                  id: fc.id,
+                  name: fnName,
+                  response:
+                    result && result.ok === false
+                      ? { error: String(result.error || 'Tool execution failed.'), output: result }
+                      : { output: result ?? { ok: true } },
+                };
+                functionResponses.push(fnResponse);
+              }
+              if (liveSession && !isClosed && functionResponses.length > 0) {
+                const totalElapsedMs = Date.now() - batchStart;
+                const fnSummary = functionResponses.map((r) => `${r.name}(ok=${!r.response?.error})`).join(', ');
+                const anyFailed = functionResponses.some((r) => Boolean(r.response?.error));
+                try {
+                  console.log(
+                    `[Live Voice][5.SendToolResponse] (${totalElapsedMs}ms) payload=${JSON.stringify(
+                      functionResponses
+                    )}`
+                  );
+                  liveSession.sendToolResponse({ functionResponses });
+                  sendToClient({
+                    type: 'voice_debug',
+                    stage: 'tool_response',
+                    level: anyFailed ? 'error' : 'action',
+                    message: anyFailed
+                      ? `Failed: ${fnSummary}`
+                      : `Completed: ${functionResponses.map((r) => r.name).join(', ')} (${totalElapsedMs}ms)`,
+                    elapsedMs: totalElapsedMs,
+                    functionResponses: functionResponses.map((r) => ({
+                      id: r.id,
+                      name: r.name,
+                      ok: !r.response?.error,
+                      error: r.response?.error,
+                    })),
+                  });
+                } catch (sendErr: any) {
+                  console.error('[Live Voice][5.SendToolResponseError]', sendErr?.stack || sendErr?.message || sendErr);
+                  sendToClient({
+                    type: 'voice_debug',
+                    stage: 'error',
+                    level: 'error',
+                    message: `sendToolResponse error: ${sendErr?.message || 'Failed'}`,
+                  });
+                }
+              }
+            }
+
+            if (message.serverContent?.interrupted) {
+              console.log('[Live Voice][2.Interrupted] Upstream output interrupted by user speech.');
+              sendToClient({ type: 'interrupted', interrupted: true });
+            }
+          },
+          onclose: (closeEv: any) => {
+            console.log('[Live Voice][0.Session] Upstream session closed.', closeEv?.code ?? '', closeEv?.reason ?? '');
+            sendToClient({
+              type: 'voice_debug',
+              stage: 'error',
+              level: 'info',
+              message: `Session closed${closeEv?.code ? ` (${closeEv.code})` : ''}`,
+            });
+            sendToClient({ type: 'close' });
+          },
+          onerror: (err: any) => {
+            console.error('[Live Voice][0.SessionError] Upstream Live error:', err?.message || err);
+            markQuotaExhausted(err);
+            sendToClient({
+              type: 'voice_debug',
+              stage: 'error',
+              level: 'error',
+              message: 'Upstream voice stream interrupted',
+            });
+            sendToClient({
+              type: 'error',
+              error: 'Live voice stream encountered an upstream error.',
+            });
+          },
+        },
+      });
+    };
+
+    try {
+      isExtendedThinkingSession = false;
+      liveSession = await connectLiveModel(false);
+    } catch (primaryErr: any) {
+      console.warn(
+        '[Live Voice] Primary gemini-4-live connect failed, retrying with LOW thinking:',
+        primaryErr?.message || primaryErr
+      );
+      isExtendedThinkingSession = true;
+      liveSession = await connectLiveModel(true);
+    }
+
+    if (liveSession && !isClosed && pendingClientFrames.length > 0) {
+      const queued = pendingClientFrames.splice(0, pendingClientFrames.length);
+      for (const frame of queued) {
+        forwardToLiveSession(liveSession, frame);
+      }
+    }
+
+    if (isClosed && liveSession && typeof liveSession.close === 'function') {
+      try {
+        liveSession.close();
+      } catch {}
+      liveSession = null;
+    }
   } catch (err: any) {
+    console.error('[Live Voice] Fatal connection error:', err?.message || err);
     markQuotaExhausted(err);
     if (clientWs.readyState === WebSocket.OPEN) {
-      clientWs.send(JSON.stringify({ type: 'error', error: err?.message || 'Failed to establish live voice session.' }));
+      clientWs.send(
+        JSON.stringify({
+          type: 'error',
+          error: err?.message || 'Failed to establish live voice session.',
+        })
+      );
       clientWs.close();
     }
   }
@@ -7593,25 +10409,24 @@ collabWss.on('connection', (clientWs: WebSocket, req?: http.IncomingMessage) => 
 // ==========================================
 // 12A-B. USER ACCESS CONTROL API (REVOKE & BLOCK)
 // ==========================================
-app.get('/api/access/status', (req, res) => {
+app.get('/api/access/status', async (req, res) => {
   const authHeader = String(req.headers.authorization || '');
-  const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const claims = idToken ? decodeFirebaseJwtClaims(idToken) : null;
-  const uid = claims?.uid || String(req.query.uid || '').trim() || undefined;
-  const email = claims?.email || String(req.query.email || '').trim().toLowerCase() || undefined;
-
-  if (!uid && !email) {
+  if (!authHeader.startsWith('Bearer ')) {
     return res.json({ status: 'active', revokedAfterMs: 0 });
   }
-  if (email === PLATFORM_OWNER_EMAIL) {
+  const verified = await verifyFirebaseUserToken(req);
+  if (!verified.ok || !verified.uid) {
     return res.json({ status: 'active', revokedAfterMs: 0 });
   }
-  const rec = findUserAccessRecord(uid, email);
+  if (verified.email === PLATFORM_OWNER_EMAIL) {
+    return res.json({ status: 'active', revokedAfterMs: 0 });
+  }
+  const rec = findUserAccessRecord(verified.uid, verified.email);
   if (!rec) {
     return res.json({ status: 'active', revokedAfterMs: 0 });
   }
   if (rec.status === 'revoked') {
-    const tokenIssuedMs = claims?.authTimeMs || claims?.iatMs || 0;
+    const tokenIssuedMs = verified.authTimeMs || verified.iatMs || 0;
     if (tokenIssuedMs && tokenIssuedMs >= rec.revokedAfterMs) {
       return res.json({ status: 'active', revokedAfterMs: rec.revokedAfterMs });
     }
@@ -7700,9 +10515,7 @@ app.post('/api/admin/user-access', async (req, res) => {
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
-    uptimeSec: Math.round((Date.now() - SERVER_BOOT_TIME) / 1000),
-    services: serviceControls,
-    aiConfigured: Boolean(process.env.API_KEY || process.env.GEMINI_API_KEY),
+    status: 'operational',
   });
 });
 
@@ -7714,9 +10527,9 @@ app.post('/api/ops/report-error', (req, res) => {
   recordFailure(
     severity === 'critical' || severity === 'warning' ? severity : 'error',
     (['AI', 'Payments', 'Markets', 'WebSockets', 'Auth', 'Client', 'Server'].includes(subsystem) ? subsystem : 'Client') as IncidentSubsystem,
-    String(source || 'Browser Runtime'),
+    sanitizePublicError(String(source || 'Browser Runtime'), 'Browser Runtime').slice(0, 120),
     0,
-    String(message)
+    sanitizePublicError(String(message), 'Client error').slice(0, 240)
   );
   res.json({ ok: true });
 });
@@ -7884,30 +10697,93 @@ app.post('/api/admin/actions', async (req, res) => {
   return res.status(400).json({ error: 'Unknown or incomplete admin action.' });
 });
 
-server.on('upgrade', (request, socket, head) => {
-  const { pathname } = new URL(request.url || '', `http://${request.headers.host}`);
-  if (pathname === '/api/live') {
-    if (!serviceControls.liveVoice) {
-      socket.destroy();
-      return;
+const wsRateBuckets = new Map<string, number[]>();
+const wsActiveConnectionsPerIp = new Map<string, number>();
+
+function resolveUpgradeClientIp(request: http.IncomingMessage): string {
+  const forwarded = String(request.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const ip = (forwarded.length > 0 ? forwarded[forwarded.length - 1] : request.socket?.remoteAddress || 'unknown')
+    .replace(/^::ffff:/, '')
+    .trim();
+  return ip || 'unknown';
+}
+
+function consumeWsUpgradeSlot(ip: string): boolean {
+  const now = Date.now();
+  const cutoff = now - 60_000;
+  const stamps = (wsRateBuckets.get(ip) || []).filter((ts) => ts > cutoff);
+  if (stamps.length >= 25) {
+    return false;
+  }
+  const active = wsActiveConnectionsPerIp.get(ip) || 0;
+  if (active >= 10) {
+    return false;
+  }
+  stamps.push(now);
+  wsRateBuckets.set(ip, stamps);
+  wsActiveConnectionsPerIp.set(ip, active + 1);
+  if (wsRateBuckets.size > 2000) {
+    for (const [k, hist] of wsRateBuckets.entries()) {
+      if (!hist.some((ts) => ts > cutoff)) wsRateBuckets.delete(k);
     }
+  }
+  return true;
+}
+
+function releaseWsSlot(ip: string, ws: WebSocket) {
+  let released = false;
+  const decrement = () => {
+    if (released) return;
+    released = true;
+    const cur = wsActiveConnectionsPerIp.get(ip) || 0;
+    if (cur <= 1) wsActiveConnectionsPerIp.delete(ip);
+    else wsActiveConnectionsPerIp.set(ip, cur - 1);
+  };
+  ws.on('close', decrement);
+  ws.on('error', decrement);
+}
+
+server.on('upgrade', (request, socket, head) => {
+  const { pathname } = new URL(request.url || '', `http://${request.headers.host || 'localhost'}`);
+  if (pathname !== '/api/live' && pathname !== '/api/market-stream' && pathname !== '/api/collab-room') {
+    socket.destroy();
+    return;
+  }
+
+  const isServiceEnabled =
+    (pathname === '/api/live' && serviceControls.liveVoice) ||
+    (pathname === '/api/market-stream' && serviceControls.marketStream) ||
+    (pathname === '/api/collab-room' && serviceControls.collabRooms);
+  if (!isServiceEnabled) {
+    socket.destroy();
+    return;
+  }
+
+  const clientIp = resolveUpgradeClientIp(request);
+  if (!consumeWsUpgradeSlot(clientIp)) {
+    try {
+      socket.write('HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nConnection: close\r\n\r\n');
+    } catch {}
+    socket.destroy();
+    return;
+  }
+
+  if (pathname === '/api/live') {
     wss.handleUpgrade(request, socket, head, (ws) => {
+      releaseWsSlot(clientIp, ws);
       wss.emit('connection', ws, request);
     });
   } else if (pathname === '/api/market-stream') {
-    if (!serviceControls.marketStream) {
-      socket.destroy();
-      return;
-    }
     marketWss.handleUpgrade(request, socket, head, (ws) => {
+      releaseWsSlot(clientIp, ws);
       marketWss.emit('connection', ws, request);
     });
   } else if (pathname === '/api/collab-room') {
-    if (!serviceControls.collabRooms) {
-      socket.destroy();
-      return;
-    }
     collabWss.handleUpgrade(request, socket, head, (ws) => {
+      releaseWsSlot(clientIp, ws);
       collabWss.emit('connection', ws, request);
     });
   } else {
@@ -7929,16 +10805,19 @@ async function startServer() {
     });
 
     // Guarantee shared invite links and deep routes always resolve to SPA HTML cleanly
-    app.get(['/workspace', '/workspace/{*splat}', '/join', '/join/{*splat}', '/admin', '/admin/{*splat}'], async (req, res, next) => {
-      try {
-        const templatePath = path.resolve(__dirname, 'index.html');
-        const rawHtml = fs.readFileSync(templatePath, 'utf-8');
-        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
-        res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
-      } catch (e) {
-        next(e);
+    app.get(
+      ['/', '/in', '/in/{*splat}', '/intl', '/intl/{*splat}', '/pricing', '/workspace', '/workspace/{*splat}', '/join', '/join/{*splat}', '/admin', '/admin/{*splat}'],
+      async (req, res, next) => {
+        try {
+          const templatePath = path.resolve(__dirname, 'index.html');
+          const rawHtml = fs.readFileSync(templatePath, 'utf-8');
+          const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+          res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
+        } catch (e) {
+          next(e);
+        }
       }
-    });
+    );
 
     app.use(vite.middlewares);
   } else {
@@ -7948,14 +10827,23 @@ async function startServer() {
       : path.resolve(__dirname, 'index.html');
 
     app.use(express.static(distDir));
-    app.get(['/', '/workspace', '/workspace/{*splat}', '/join', '/join/{*splat}', '/admin', '/admin/{*splat}'], (_req, res) => {
-      res.sendFile(fallbackIndex);
-    });
+    app.get(
+      ['/', '/in', '/in/{*splat}', '/intl', '/intl/{*splat}', '/pricing', '/workspace', '/workspace/{*splat}', '/join', '/join/{*splat}', '/admin', '/admin/{*splat}'],
+      (_req, res) => {
+        res.sendFile(fallbackIndex);
+      }
+    );
     app.use((req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
       res.sendFile(fallbackIndex);
     });
   }
+
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+    if (res.headersSent) return;
+    res.status(status).json({ error: sanitizePublicError(err, 'An unexpected server error occurred.') });
+  });
 
   const PORT = Number(process.env.PORT) || 3000;
   server.listen(PORT, '0.0.0.0', () => {

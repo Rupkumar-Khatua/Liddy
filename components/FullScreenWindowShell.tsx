@@ -15,23 +15,29 @@ interface FullScreenWindowShellProps {
 }
 
 function isInsideScrollableXOrNoSwipe(target: EventTarget | null): boolean {
-  let el = target as HTMLElement | null;
+  let el: Element | null =
+    target instanceof Element ? target : (target as Node | null)?.parentElement || null;
   while (el) {
+    const tag = (el.tagName || '').toUpperCase();
     if (
-      el.dataset?.noSwipe === 'true' ||
-      el.tagName === 'INPUT' ||
-      el.tagName === 'TEXTAREA' ||
-      el.tagName === 'SELECT' ||
-      el.getAttribute('role') === 'slider'
+      el.getAttribute?.('data-no-swipe') === 'true' ||
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      el.getAttribute?.('role') === 'slider'
     ) {
       return true;
     }
-    const style = window.getComputedStyle(el);
-    if (
-      (style.overflowX === 'auto' || style.overflowX === 'scroll') &&
-      el.scrollWidth > el.clientWidth + 8
-    ) {
-      return true;
+    try {
+      const style = window.getComputedStyle(el);
+      if (
+        (style.overflowX === 'auto' || style.overflowX === 'scroll') &&
+        el.scrollWidth > el.clientWidth + 8
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore non-stylable nodes in restricted environments
     }
     el = el.parentElement;
   }
@@ -110,8 +116,8 @@ export const FullScreenWindowShell: React.FC<FullScreenWindowShellProps> = ({
     }
   };
 
-  const cycleTheme = () => {
-    setThemeMode(themeMode === 'dark' ? 'light' : 'dark');
+  const cycleTheme = (e: React.MouseEvent<HTMLButtonElement>) => {
+    setThemeMode(themeMode === 'dark' ? 'light' : 'dark', e);
   };
 
   return (

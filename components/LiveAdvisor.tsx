@@ -1,481 +1,324 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Voice3DOrb } from './Voice3DOrb';
-import { useFinMind } from '../context/FinMindContext';
-import {
-  resampleTo16kHz,
-  floatTo16BitPcmBase64,
-  calculateRmsVolume,
-} from '../utils/audioResampler';
+import { useVoiceOrchestrator } from '../context/VoiceContext';
 
-interface LiveAdvisorProps {
-  onClose?: () => void;
-  autoConnect?: boolean;
-}
+export const LiveAdvisor: React.FC = () => {
+  const {
+    isActive,
+    isConnected,
+    isConnecting,
+    isExpanded,
+    orbPhase,
+    volumeRef,
+    permissionDenied,
+    permissionNotice,
+    pendingConfirmation,
+    debugBadge,
+    liveDraft,
+    dismissLiveDraft,
+    openDraftTargetView,
+    collapseVoiceMode,
+    closeVoiceMode,
+    openVoiceMode,
+    resolvePendingConfirmation,
+  } = useVoiceOrchestrator();
 
-export const LiveAdvisor: React.FC<LiveAdvisorProps> = ({ onClose, autoConnect = true }) => {
-  const { logAnalyticsEvent } = useFinMind();
-
-  const [permissionDenied, setPermissionDenied] = useState(false);
-  const [isConnected, setIsConnected] = useState(false);
-  const [isConnecting, setIsConnecting] = useState(false);
-  const [volume, setVolume] = useState(0);
-
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const inputAudioContextRef = useRef<AudioContext | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const inputSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
-  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
-  const workletBlobUrlRef = useRef<string | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
-  const silentGainRef = useRef<GainNode | null>(null);
-  const outputNodeRef = useRef<GainNode | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
-  const nextStartTimeRef = useRef<number>(0);
-  const sourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
-  const lastVolumeUpdateRef = useRef<number>(0);
-  const sessionRunIdRef = useRef<number>(0);
-
-  const stopMediaTracks = (stream?: MediaStream | null) => {
-    if (!stream) return;
-    try {
-      stream.getTracks().forEach((track) => track.stop());
-    } catch {}
-  };
-
-  const cleanupAudioGraph = useCallback(() => {
-    if (workletNodeRef.current) {
-      try {
-        workletNodeRef.current.port.onmessage = null;
-        workletNodeRef.current.disconnect();
-      } catch {}
-      workletNodeRef.current = null;
-    }
-    if (workletBlobUrlRef.current) {
-      try {
-        URL.revokeObjectURL(workletBlobUrlRef.current);
-      } catch {}
-      workletBlobUrlRef.current = null;
-    }
-    if (processorRef.current) {
-      try {
-        processorRef.current.onaudioprocess = null;
-        processorRef.current.disconnect();
-      } catch {}
-      processorRef.current = null;
-    }
-    if (silentGainRef.current) {
-      try {
-        silentGainRef.current.disconnect();
-      } catch {}
-      silentGainRef.current = null;
-    }
-    if (inputSourceRef.current) {
-      try {
-        inputSourceRef.current.disconnect();
-      } catch {}
-      inputSourceRef.current = null;
-    }
-    stopMediaTracks(mediaStreamRef.current);
-    mediaStreamRef.current = null;
-
-    if (inputAudioContextRef.current) {
-      try {
-        if (inputAudioContextRef.current.state !== 'closed') {
-          inputAudioContextRef.current.close();
-        }
-      } catch {}
-      inputAudioContextRef.current = null;
-    }
-
-    if (wsRef.current) {
-      try {
-        wsRef.current.onopen = null;
-        wsRef.current.onmessage = null;
-        wsRef.current.onclose = null;
-        wsRef.current.onerror = null;
-        wsRef.current.close();
-      } catch {}
-      wsRef.current = null;
-    }
-
-    sourcesRef.current.forEach((s) => {
-      try {
-        s.stop();
-        s.disconnect();
-      } catch {}
-    });
-    sourcesRef.current.clear();
-    nextStartTimeRef.current = 0;
-
-    if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
-      try {
-        audioContextRef.current.suspend();
-      } catch {}
-    }
-  }, []);
-
-  const disconnect = useCallback(() => {
-    sessionRunIdRef.current += 1;
-    cleanupAudioGraph();
-    setIsConnected(false);
-    setIsConnecting(false);
-    setVolume(0);
-  }, [cleanupAudioGraph]);
-
-  const decodeAudioData = async (
-    data: Uint8Array,
-    ctx: AudioContext,
-    sampleRate: number,
-    numChannels: number
-  ): Promise<AudioBuffer> => {
-    const dataInt16 = new Int16Array(data.buffer, data.byteOffset, Math.floor(data.byteLength / 2));
-    const frameCount = Math.floor(dataInt16.length / numChannels);
-    const buffer = ctx.createBuffer(numChannels, frameCount, sampleRate);
-    for (let channel = 0; channel < numChannels; channel++) {
-      const channelData = buffer.getChannelData(channel);
-      for (let i = 0; i < frameCount; i++) {
-        channelData[i] = dataInt16[i * numChannels + channel] / 32768.0;
-      }
-    }
-    return buffer;
-  };
-
-  const acquireMicrophoneStream = async (): Promise<MediaStream> => {
-    if (!navigator?.mediaDevices?.getUserMedia) {
-      throw new Error('UNSUPPORTED_MEDIA');
-    }
-
-    try {
-      return await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-    } catch {
-      return await navigator.mediaDevices.getUserMedia({ audio: true });
-    }
-  };
-
-  const handleAudioSamplesFrame = useCallback((rawSamples: Float32Array, nativeRate: number, runId: number) => {
-    if (sessionRunIdRef.current !== runId) return;
-    const rms = calculateRmsVolume(rawSamples);
-    const now = performance.now();
-    if (now - lastVolumeUpdateRef.current > 45) {
-      lastVolumeUpdateRef.current = now;
-      setVolume(rms);
-    }
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      const downsampled = resampleTo16kHz(rawSamples, nativeRate);
-      const audioBase64 = floatTo16BitPcmBase64(downsampled);
-      try {
-        wsRef.current.send(JSON.stringify({ audio: audioBase64 }));
-      } catch {}
-    }
-  }, []);
-
-  const connect = useCallback(async () => {
-    const runId = ++sessionRunIdRef.current;
-
-    cleanupAudioGraph();
-    setIsConnecting(true);
-    setIsConnected(false);
-    setPermissionDenied(false);
-
-    try {
-      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-      if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
-        audioContextRef.current = new AudioContextClass();
-        outputNodeRef.current = audioContextRef.current.createGain();
-        outputNodeRef.current.connect(audioContextRef.current.destination);
-      }
-      if (audioContextRef.current.state === 'suspended') {
-        await audioContextRef.current.resume().catch(() => {});
-      }
-
-      const inputCtx = new AudioContextClass();
-      inputAudioContextRef.current = inputCtx;
-      if (inputCtx.state === 'suspended') {
-        await inputCtx.resume().catch(() => {});
-      }
-
-      const stream = await acquireMicrophoneStream();
-
-      if (sessionRunIdRef.current !== runId) {
-        stopMediaTracks(stream);
-        try {
-          inputCtx.close();
-        } catch {}
-        return;
-      }
-
-      mediaStreamRef.current = stream;
-
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/api/live?mode=brief`;
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-
-      ws.onopen = async () => {
-        if (sessionRunIdRef.current !== runId) {
-          ws.close();
-          return;
-        }
-
-        setIsConnecting(false);
-        setIsConnected(true);
-        logAnalyticsEvent('voice_session', 'agent', 'integrated_voice');
-
-        const nativeRate = inputCtx.sampleRate || 48000;
-        const source = inputCtx.createMediaStreamSource(stream);
-        inputSourceRef.current = source;
-
-        const silentGain = inputCtx.createGain();
-        silentGain.gain.value = 0;
-        silentGainRef.current = silentGain;
-
-        let workletAttached = false;
-        if (typeof inputCtx.audioWorklet?.addModule === 'function' && typeof AudioWorkletNode !== 'undefined') {
-          try {
-            const workletCode = `
-              class LiddyCaptureProcessor extends AudioWorkletProcessor {
-                process(inputs) {
-                  const ch = inputs[0]?.[0];
-                  if (ch && ch.length) {
-                    this.port.postMessage(new Float32Array(ch));
-                  }
-                  return true;
-                }
-              }
-              registerProcessor('liddy-capture-processor', LiddyCaptureProcessor);
-            `;
-            const blobUrl = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
-            workletBlobUrlRef.current = blobUrl;
-            await inputCtx.audioWorklet.addModule(blobUrl);
-
-            if (sessionRunIdRef.current !== runId) return;
-
-            const workletNode = new AudioWorkletNode(inputCtx, 'liddy-capture-processor');
-            workletNodeRef.current = workletNode;
-            workletNode.port.onmessage = (ev: MessageEvent<Float32Array>) => {
-              handleAudioSamplesFrame(ev.data, nativeRate, runId);
-            };
-            source.connect(workletNode);
-            workletNode.connect(silentGain);
-            silentGain.connect(inputCtx.destination);
-            workletAttached = true;
-          } catch {
-            workletAttached = false;
-          }
-        }
-
-        if (!workletAttached) {
-          try {
-            const processor = inputCtx.createScriptProcessor(4096, 1, 1);
-            processorRef.current = processor;
-            processor.onaudioprocess = (e) => {
-              handleAudioSamplesFrame(e.inputBuffer.getChannelData(0), nativeRate, runId);
-            };
-            source.connect(processor);
-            processor.connect(silentGain);
-            silentGain.connect(inputCtx.destination);
-          } catch {}
-        }
-      };
-
-      ws.onmessage = async (event: MessageEvent) => {
-        if (sessionRunIdRef.current !== runId) return;
-        try {
-          const message = JSON.parse(event.data);
-
-          if (message.type === 'audio' && message.audio && audioContextRef.current && outputNodeRef.current) {
-            if (audioContextRef.current.state === 'suspended') {
-              await audioContextRef.current.resume().catch(() => {});
-            }
-            const ctx = audioContextRef.current;
-            const binaryString = atob(message.audio);
-            const bytes = new Uint8Array(binaryString.length);
-            for (let i = 0; i < binaryString.length; i++) {
-              bytes[i] = binaryString.charCodeAt(i);
-            }
-            nextStartTimeRef.current = Math.max(nextStartTimeRef.current, ctx.currentTime);
-            const buffer = await decodeAudioData(bytes, ctx, 24000, 1);
-            const source = ctx.createBufferSource();
-            source.buffer = buffer;
-            source.connect(outputNodeRef.current);
-            source.addEventListener('ended', () => {
-              sourcesRef.current.delete(source);
-            });
-            source.start(nextStartTimeRef.current);
-            nextStartTimeRef.current += buffer.duration;
-            sourcesRef.current.add(source);
-          }
-
-          if (message.type === 'interrupted') {
-            sourcesRef.current.forEach((s) => {
-              try {
-                s.stop();
-              } catch {}
-            });
-            sourcesRef.current.clear();
-            nextStartTimeRef.current = 0;
-          }
-
-          if (message.type === 'close' || message.type === 'error') {
-            setIsConnected(false);
-            setIsConnecting(false);
-          }
-        } catch {}
-      };
-
-      ws.onclose = () => {
-        if (sessionRunIdRef.current !== runId) return;
-        setIsConnecting(false);
-        setIsConnected(false);
-      };
-
-      ws.onerror = () => {
-        if (sessionRunIdRef.current !== runId) return;
-        setIsConnecting(false);
-        setIsConnected(false);
-      };
-    } catch {
-      if (sessionRunIdRef.current !== runId) return;
-      cleanupAudioGraph();
-      setIsConnecting(false);
-      setIsConnected(false);
-      setPermissionDenied(true);
-    }
-  }, [cleanupAudioGraph, logAnalyticsEvent, handleAudioSamplesFrame]);
+  const innerHaloRef = useRef<HTMLDivElement | null>(null);
+  const outerHaloRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (autoConnect) {
-      connect();
-    }
-    return () => {
-      sessionRunIdRef.current += 1;
-      cleanupAudioGraph();
-    };
-  }, [autoConnect, connect, cleanupAudioGraph]);
-
-  const handleCloseVoice = useCallback(() => {
-    disconnect();
-    onClose?.();
-  }, [disconnect, onClose]);
-
-  useEffect(() => {
+    if (!isActive || !isExpanded) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        handleCloseVoice();
+        collapseVoiceMode();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleCloseVoice]);
+  }, [isActive, isExpanded, collapseVoiceMode]);
+
+  useEffect(() => {
+    if (!isActive || !isExpanded) return;
+    let rafId = 0;
+    const updateHalos = () => {
+      const level = isConnected ? volumeRef.current : isConnecting ? 0.14 : 0;
+      if (innerHaloRef.current) {
+        innerHaloRef.current.style.transform = `scale(${(1 + level * 0.44).toFixed(3)})`;
+      }
+      if (outerHaloRef.current) {
+        outerHaloRef.current.style.transform = `scale(${(1 + level * 0.68).toFixed(3)})`;
+      }
+      rafId = window.requestAnimationFrame(updateHalos);
+    };
+    rafId = window.requestAnimationFrame(updateHalos);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isActive, isExpanded, isConnected, isConnecting, volumeRef]);
+
+  if (!isActive || !isExpanded) return null;
+
+  const isThinking = orbPhase === 'thinking';
 
   return (
     <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          collapseVoiceMode();
+        }
+      }}
       className="fixed inset-0 z-50 bg-[#05060B] flex items-center justify-center overflow-hidden select-none"
       role="dialog"
       aria-modal="true"
       aria-label="Voice mode"
     >
-      {/* Pure Ambient Acoustic Glow */}
+      {/* Unified Calm Aurora Rainbow Jelly Backdrop across listening and speaking */}
       <div
-        className={`absolute inset-0 pointer-events-none transition-opacity duration-500 ${
-          permissionDenied
-            ? 'bg-[radial-gradient(circle_at_50%_50%,rgba(244,63,94,0.16),rgba(17,24,39,0.2)_45%,#05060B_80%)]'
-            : 'bg-[radial-gradient(circle_at_50%_50%,rgba(56,189,248,0.14),rgba(79,70,229,0.09)_42%,#05060B_78%)]'
-        }`}
+        className="absolute inset-0 pointer-events-none transition-opacity duration-500 ease-out"
+        style={{
+          background: permissionDenied
+            ? 'radial-gradient(circle at 50% 50%, rgba(244,63,94,0.24), rgba(15,23,42,0.4) 48%, #05060B 82%)'
+            : 'radial-gradient(circle at 36% 40%, rgba(34,211,238,0.28), transparent 46%), radial-gradient(circle at 64% 38%, rgba(139,92,246,0.3), transparent 48%), radial-gradient(circle at 46% 66%, rgba(251,113,133,0.26), transparent 48%), radial-gradient(circle at 62% 62%, rgba(251,191,36,0.2), transparent 44%), radial-gradient(circle at 50% 50%, rgba(15,23,42,0.45), #05060B 82%)',
+          opacity: isThinking ? 0.95 : 0.85,
+        }}
       />
 
-      {/* ONLY Control: Top-Right Double-Cross Close Sign (Zero Visible Text) */}
-      {onClose && (
-        <button
-          type="button"
-          onClick={handleCloseVoice}
-          aria-label="Close voice mode"
-          className="fixed top-6 right-6 z-50 w-12 h-12 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/15 text-white flex items-center justify-center transition-all cursor-pointer active:scale-95"
+      {/* Single Top-Right Cross Leave Button */}
+      <button
+        type="button"
+        onClick={closeVoiceMode}
+        aria-label="Leave voice mode"
+        title="Leave voice mode"
+        className="fixed top-5 right-5 sm:top-6 sm:right-6 z-30 w-11 h-11 rounded-full bg-white/10 hover:bg-rose-500/85 border border-white/20 text-white backdrop-blur-xl flex items-center justify-center transition-all duration-200 cursor-pointer active:scale-95 shadow-[0_8px_24px_rgba(0,0,0,0.45)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+      >
+        <svg
+          className="w-5 h-5"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+          aria-hidden="true"
         >
-          <svg
-            className="w-6 h-6"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            aria-hidden="true"
+          <path d="M5 5L19 19M19 5L5 19" />
+        </svg>
+      </button>
+
+      {/* Centerpiece 3D Aurora Rainbow Jelly Kinetic Sphere */}
+      <div className="relative z-10 flex flex-col items-center justify-center gap-6 pointer-events-auto">
+        <div className="relative flex items-center justify-center">
+          {/* Inner Harmonic Ring: Calm Aurora with subtle audio-reactive scale */}
+          <div
+            ref={innerHaloRef}
+            className="absolute rounded-full pointer-events-none"
+            style={{ width: '340px', height: '340px' }}
           >
-            {/* Double-cross closing emblem */}
-            <path d="M5 5L19 19M19 5L5 19" opacity="0.95" />
-            <path d="M8.5 5L19 15.5M15.5 5L5 15.5" opacity="0.45" />
-          </svg>
-        </button>
-      )}
+            <div
+              className="absolute inset-0 rounded-full transition-opacity duration-300 ease-out"
+              style={{
+                background:
+                  'conic-gradient(from 0deg, rgba(34,211,238,0.46), rgba(139,92,246,0.46), rgba(251,113,133,0.46), rgba(251,191,36,0.44), rgba(34,211,238,0.46))',
+                WebkitMask:
+                  'radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1px))',
+                mask: 'radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1px))',
+                opacity: isConnected ? (isThinking ? 0.85 : 0.62) : permissionDenied ? 0.5 : 0.28,
+              }}
+            />
+          </div>
 
-      {/* Centerpiece Acoustic Sphere + Pure Concentric Halos (Zero Text) */}
-      <div className="relative z-10 flex items-center justify-center">
-        <div
-          className={`absolute rounded-full border pointer-events-none transition-transform duration-150 ${
-            permissionDenied ? 'border-rose-400/40' : 'border-sky-400/25'
-          }`}
-          style={{
-            width: '340px',
-            height: '340px',
-            transform: `scale(${1 + (isConnected ? volume * 0.48 : isConnecting ? 0.08 : 0)})`,
-            opacity: isConnected ? 0.65 : permissionDenied ? 0.5 : 0.2,
-          }}
-        />
-        <div
-          className={`absolute rounded-full border pointer-events-none transition-transform duration-200 ${
-            permissionDenied ? 'border-rose-500/25' : 'border-indigo-400/20'
-          }`}
-          style={{
-            width: '430px',
-            height: '430px',
-            transform: `scale(${1 + (isConnected ? volume * 0.72 : 0)})`,
-            opacity: isConnected ? 0.4 : 0.1,
-          }}
-        />
+          {/* Outer Harmonic Ring: Calm Aurora with subtle audio-reactive scale */}
+          <div
+            ref={outerHaloRef}
+            className="absolute rounded-full pointer-events-none"
+            style={{ width: '436px', height: '436px' }}
+          >
+            <div
+              className="absolute inset-0 rounded-full transition-opacity duration-300 ease-out"
+              style={{
+                background:
+                  'conic-gradient(from 140deg, rgba(251,191,36,0.36), rgba(34,211,238,0.36), rgba(139,92,246,0.36), rgba(251,113,133,0.36), rgba(251,191,36,0.36))',
+                WebkitMask:
+                  'radial-gradient(farthest-side, transparent calc(100% - 1.5px), #000 calc(100% - 0.5px))',
+                mask: 'radial-gradient(farthest-side, transparent calc(100% - 1.5px), #000 calc(100% - 0.5px))',
+                opacity: isConnected ? (isThinking ? 0.68 : 0.4) : 0.16,
+              }}
+            />
+          </div>
 
-        <Voice3DOrb
-          volume={volume}
-          isConnected={isConnected}
-          status=""
-          onClick={() => {
-            if (isConnected || isConnecting) {
-              disconnect();
-            } else {
-              connect();
-            }
-          }}
-        />
-      </div>
-
-      {/* Pure Graphic Acoustic Spectrum Bars (Zero Text) */}
-      <div className="fixed bottom-10 inset-x-0 z-20 flex items-center justify-center pointer-events-none">
-        <div className="flex items-end gap-1.5 h-8">
-          {Array.from({ length: 20 }).map((_, i) => {
-            const activeVol = isConnected ? volume : 0;
-            const heightPx = Math.max(
-              4,
-              Math.min(30, activeVol * 85 + Math.abs(Math.sin(i * 0.75)) * (isConnected ? 10 : 3))
-            );
-            return (
-              <div
-                key={i}
-                className="w-1 rounded-full bg-gradient-to-t from-sky-500/80 via-indigo-400/80 to-fuchsia-400/80 transition-all duration-75"
-                style={{
-                  height: `${heightPx}px`,
-                  opacity: isConnected ? 0.9 : 0.22,
-                }}
-              />
-            );
-          })}
+          <Voice3DOrb
+            volume={0}
+            volumeRef={volumeRef}
+            isConnected={isConnected}
+            orbPhase={orbPhase}
+            size="full"
+            onClick={() => {
+              if (!isConnected && !isConnecting) {
+                openVoiceMode({ expanded: true });
+              }
+            }}
+          />
         </div>
+
+        {permissionDenied && permissionNotice && (
+          <div
+            className="max-w-sm w-[90vw] rounded-2xl bg-neutral-900/95 border border-rose-400/35 text-white p-4 shadow-2xl space-y-3 text-center backdrop-blur-xl animate-enter"
+            role="alert"
+          >
+            <p className="text-xs font-semibold text-rose-200">{permissionNotice.title}</p>
+            <p className="text-[11px] leading-relaxed text-neutral-300">{permissionNotice.message}</p>
+            <div className="flex items-center justify-center gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={() => openVoiceMode({ expanded: true })}
+                className="flex-1 py-2 px-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-neutral-950 text-xs font-bold cursor-pointer transition-colors"
+              >
+                Retry Mic
+              </button>
+              {permissionNotice.isIframeBlocked && typeof window !== 'undefined' && (
+                <a
+                  href={window.location.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 py-2 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold text-center transition-colors"
+                >
+                  Open in Full Tab
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={closeVoiceMode}
+                className="py-2 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-neutral-200 text-xs font-semibold cursor-pointer transition-colors"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        )}
+
+        {pendingConfirmation && (
+          <div
+            className="max-w-xs w-full rounded-2xl bg-neutral-900/95 border border-cyan-400/35 text-white p-4 shadow-2xl space-y-3 text-center backdrop-blur-xl"
+            role="alertdialog"
+            aria-label="Confirm deletion"
+          >
+            <p className="text-xs font-semibold text-neutral-100">
+              Delete {pendingConfirmation.label}?
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => resolvePendingConfirmation(true)}
+                className="flex-1 py-2 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Confirm Delete
+              </button>
+              <button
+                type="button"
+                onClick={() => resolvePendingConfirmation(false)}
+                className="flex-1 py-2 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-neutral-200 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {liveDraft && !pendingConfirmation && (
+          <div
+            className="max-w-sm w-[90vw] rounded-2xl bg-neutral-950/90 border border-white/15 text-white p-4 shadow-2xl space-y-2.5 backdrop-blur-xl animate-enter"
+            role="status"
+            aria-live="polite"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      liveDraft.status === 'ready'
+                        ? 'bg-emerald-400'
+                        : liveDraft.status === 'generating'
+                        ? 'bg-cyan-400 animate-pulse'
+                        : 'bg-amber-400 animate-pulse'
+                    }`}
+                  />
+                  <span className="text-[10px] font-mono uppercase tracking-wider text-neutral-400">
+                    {liveDraft.kind} · {liveDraft.status}
+                  </span>
+                </div>
+                <p className="text-sm font-bold text-white truncate mt-1">{liveDraft.title}</p>
+                <p className="text-xs text-neutral-300 mt-0.5">{liveDraft.stepLabel}</p>
+              </div>
+              <button
+                type="button"
+                onClick={dismissLiveDraft}
+                aria-label="Dismiss draft card"
+                className="w-6 h-6 rounded-lg bg-white/5 hover:bg-white/15 text-neutral-300 text-xs flex items-center justify-center cursor-pointer shrink-0"
+              >
+                ✕
+              </button>
+            </div>
+
+            {Object.keys(liveDraft.fields).length > 0 && (
+              <div className="grid grid-cols-2 gap-2 pt-2 border-t border-white/10">
+                {Object.entries(liveDraft.fields).slice(0, 6).map(([k, v]) => (
+                  <div key={k} className="rounded-xl bg-white/5 border border-white/10 px-2.5 py-1.5 min-w-0">
+                    <span className="block text-[9px] font-mono uppercase tracking-wider text-neutral-400 truncate">
+                      {k}
+                    </span>
+                    <span className="block text-xs font-semibold text-neutral-100 truncate">
+                      {v}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {liveDraft.summaryText && (
+              <p className="text-[11px] leading-relaxed text-neutral-300 line-clamp-3 pt-1">
+                {liveDraft.summaryText}
+              </p>
+            )}
+
+            {liveDraft.targetView && liveDraft.status === 'ready' && (
+              <button
+                type="button"
+                onClick={() => openDraftTargetView(liveDraft.targetView!)}
+                className="w-full py-2 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-cyan-200 transition-colors cursor-pointer"
+              >
+                Open in {liveDraft.targetView === 'vision' ? 'Vision Studio' : liveDraft.targetView === 'invoices' ? 'Invoices' : liveDraft.targetView === 'agent' ? 'AI Agent' : liveDraft.targetView} →
+              </button>
+            )}
+          </div>
+        )}
       </div>
+
+      {/* Transient Compact Diagnostic Badge when commands trigger in Voice Mode */}
+      {debugBadge && (
+        <div
+          key={debugBadge.id}
+          className={`fixed bottom-8 left-1/2 -translate-x-1/2 z-30 pointer-events-none px-3.5 py-1.5 rounded-full bg-neutral-950/90 backdrop-blur-xl shadow-lg flex items-center gap-2 text-xs font-medium tracking-tight border animate-enter ${
+            debugBadge.kind === 'error'
+              ? 'border-rose-400/45 text-rose-200'
+              : debugBadge.kind === 'action'
+              ? 'border-cyan-400/40 text-cyan-100'
+              : 'border-white/15 text-neutral-200'
+          }`}
+          role="status"
+          aria-live="polite"
+        >
+          <span
+            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+              debugBadge.kind === 'error'
+                ? 'bg-rose-400'
+                : debugBadge.kind === 'action'
+                ? 'bg-cyan-400 animate-pulse'
+                : 'bg-white/80'
+            }`}
+            aria-hidden="true"
+          />
+          <span className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/80 shrink-0">
+            {debugBadge.stage}
+          </span>
+          <span className="truncate max-w-[260px]">{debugBadge.text}</span>
+        </div>
+      )}
     </div>
   );
 };

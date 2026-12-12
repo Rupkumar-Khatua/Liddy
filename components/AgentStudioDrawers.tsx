@@ -6,6 +6,7 @@ import {
   SkillsShCatalogItem,
 } from '../types';
 import { searchSkillsRegistry } from '../services/geminiService';
+import { acquireBodyScrollLock } from '../utils/scrollLock';
 
 export type AgentStudioDrawerMode = 'none' | 'connectors' | 'skills';
 
@@ -14,6 +15,11 @@ interface AgentStudioDrawersProps {
   onClose: () => void;
   skills: AiSkillRecord[];
   connectors: McpConnectorRecord[];
+  workspaceConnected: boolean;
+  workspaceEmail?: string;
+  connectingWorkspace?: boolean;
+  onConnectWorkspace: (connectorId?: string) => Promise<void> | void;
+  onDisconnectWorkspace: () => Promise<void> | void;
   onToggleSkill: (skillId: string, enabled: boolean) => void;
   onSaveCustomSkill: (payload: {
     skillId?: string;
@@ -50,7 +56,7 @@ const SKILL_CATEGORIES = [
   'Custom',
 ];
 
-const CUSTOM_CONNECTOR_CATEGORIES = ['Workspace', 'Banking', 'Accounting', 'Custom'];
+const CUSTOM_CONNECTOR_CATEGORIES = ['Google Workspace', 'Custom'];
 
 const SKILL_TEMPLATES: Record<string, { name: string; category: string; triggers: string; description: string; markdown: string }> = {
   treasury: {
@@ -109,7 +115,7 @@ triggers: budget review, monthly close, audit
   },
 };
 
-const ConnectorGlyph: React.FC<{ slug: string; category: string }> = ({ slug, category }) => {
+const ConnectorGlyph: React.FC<{ slug: string }> = ({ slug }) => {
   const s = slug.toLowerCase();
   if (s.includes('drive')) {
     return (
@@ -141,64 +147,6 @@ const ConnectorGlyph: React.FC<{ slug: string; category: string }> = ({ slug, ca
       </div>
     );
   }
-  if (s.includes('notion')) {
-    return (
-      <div className="w-10 h-10 rounded-xl bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 flex items-center justify-center shrink-0 font-serif font-extrabold text-sm text-neutral-900 dark:text-white">
-        N
-      </div>
-    );
-  }
-  if (s.includes('slack')) {
-    return (
-      <div className="w-10 h-10 rounded-xl bg-fuchsia-50 dark:bg-fuchsia-950/40 border border-fuchsia-200/80 dark:border-fuchsia-800/60 flex items-center justify-center shrink-0">
-        <svg className="w-5 h-5 text-fuchsia-600 dark:text-fuchsia-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-          <path strokeLinecap="round" d="M6 15a2 2 0 110-4h2v2a2 2 0 01-2 2zm3-9a2 2 0 114 0v2h-2a2 2 0 01-2-2zm9 3a2 2 0 110 4h-2v-2a2 2 0 012-2zm-3 9a2 2 0 11-4 0v-2h2a2 2 0 012 2z" />
-        </svg>
-      </div>
-    );
-  }
-  if (s.includes('github')) {
-    return (
-      <div className="w-10 h-10 rounded-xl bg-neutral-900 dark:bg-white border border-neutral-800 dark:border-neutral-200 flex items-center justify-center shrink-0 text-white dark:text-neutral-900">
-        <svg className="w-5 h-5" viewBox="0 0 24 24" fill="currentColor">
-          <path fillRule="evenodd" clipRule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
-        </svg>
-      </div>
-    );
-  }
-  if (s.includes('plaid')) {
-    return (
-      <div className="w-10 h-10 rounded-xl bg-teal-50 dark:bg-teal-950/50 border border-teal-200/80 dark:border-teal-800/60 flex items-center justify-center shrink-0">
-        <svg className="w-5 h-5 text-teal-700 dark:text-teal-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-          <rect x="4" y="4" width="6.5" height="6.5" rx="1" />
-          <rect x="13.5" y="4" width="6.5" height="6.5" rx="1" />
-          <rect x="4" y="13.5" width="6.5" height="6.5" rx="1" />
-          <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1" />
-        </svg>
-      </div>
-    );
-  }
-  if (s.includes('stripe')) {
-    return (
-      <div className="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/80 dark:border-indigo-800/60 flex items-center justify-center shrink-0 font-bold text-base text-indigo-600 dark:text-indigo-300">
-        S
-      </div>
-    );
-  }
-  if (s.includes('quickbooks')) {
-    return (
-      <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200/80 dark:border-emerald-800/60 flex items-center justify-center shrink-0 font-bold text-xs tracking-tight text-emerald-700 dark:text-emerald-300">
-        QB
-      </div>
-    );
-  }
-  if (s.includes('xero')) {
-    return (
-      <div className="w-10 h-10 rounded-xl bg-sky-50 dark:bg-sky-950/50 border border-sky-200/80 dark:border-sky-800/60 flex items-center justify-center shrink-0 font-bold text-xs tracking-tight text-sky-600 dark:text-sky-300">
-        X
-      </div>
-    );
-  }
   return (
     <div className="w-10 h-10 rounded-xl bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 flex items-center justify-center shrink-0 text-neutral-600 dark:text-neutral-300">
       <svg className="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
@@ -213,6 +161,11 @@ export const AgentStudioDrawers: React.FC<AgentStudioDrawersProps> = ({
   onClose,
   skills,
   connectors,
+  workspaceConnected,
+  workspaceEmail,
+  connectingWorkspace = false,
+  onConnectWorkspace,
+  onDisconnectWorkspace,
   onToggleSkill,
   onSaveCustomSkill,
   onInstallCatalogSkill,
@@ -223,11 +176,11 @@ export const AgentStudioDrawers: React.FC<AgentStudioDrawersProps> = ({
   onDeleteConnector,
 }) => {
   // Connectors state
-  const [connCategoryFilter, setConnCategoryFilter] = useState<'all' | 'Workspace' | 'Banking' | 'Accounting' | 'custom'>('all');
+  const [connCategoryFilter, setConnCategoryFilter] = useState<'all' | 'Google Workspace' | 'custom'>('all');
   const [connSearch, setConnSearch] = useState('');
   const [showAddConnForm, setShowAddConnForm] = useState(false);
   const [connName, setConnName] = useState('');
-  const [connCategory, setConnCategory] = useState('Accounting');
+  const [connCategory, setConnCategory] = useState('Custom');
   const [connDesc, setConnDesc] = useState('');
   const [connUrl, setConnUrl] = useState('');
   const [connTransport, setConnTransport] = useState<'http' | 'sse'>('http');
@@ -278,23 +231,30 @@ export const AgentStudioDrawers: React.FC<AgentStudioDrawersProps> = ({
 
   useEffect(() => {
     if (mode === 'none') return;
+    const releaseScrollLock = acquireBodyScrollLock();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      releaseScrollLock();
+      window.removeEventListener('keydown', onKey);
+    };
   }, [mode, onClose]);
 
   if (mode === 'none') return null;
 
   const filteredConnectors = connectors.filter((c) => {
-    if (c.providerType === 'builtin' || c.connectorId.startsWith('mcp_liddy_')) return false;
-    if (connCategoryFilter === 'custom' && c.providerType !== 'custom') return false;
     if (
-      connCategoryFilter !== 'all' &&
-      connCategoryFilter !== 'custom' &&
-      c.category !== connCategoryFilter
+      c.providerType === 'builtin' ||
+      c.providerType === 'catalog' ||
+      c.connectorId.startsWith('mcp_liddy_') ||
+      c.connectorId.startsWith('mcp_cat_')
     ) {
+      return false;
+    }
+    if (connCategoryFilter === 'custom' && c.providerType !== 'custom') return false;
+    if (connCategoryFilter === 'Google Workspace' && c.providerType !== 'oauth') {
       return false;
     }
     const q = connSearch.trim().toLowerCase();
@@ -450,7 +410,7 @@ export const AgentStudioDrawers: React.FC<AgentStudioDrawersProps> = ({
             </div>
             <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 truncate">
               {mode === 'connectors'
-                ? 'Connect external workspace, banking, accounting apps, or your own MCP server.'
+                ? '1-click Google Workspace OAuth for Drive, Gmail & Sheets, plus any custom MCP server.'
                 : 'Enable specialized finance playbooks or author reusable SKILL.md workflows.'}
             </p>
           </div>
@@ -470,15 +430,56 @@ export const AgentStudioDrawers: React.FC<AgentStudioDrawersProps> = ({
         {/* CONNECTORS MODAL BODY */}
         {mode === 'connectors' && (
           <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
+            {/* 1-Click Google Workspace OAuth Status Banner */}
+            <div className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900/70 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      workspaceConnected ? 'bg-emerald-500' : 'bg-neutral-400'
+                    }`}
+                  />
+                  <span className="text-xs font-bold text-neutral-900 dark:text-white">
+                    {workspaceConnected
+                      ? `Google Workspace Connected${workspaceEmail ? ` (${workspaceEmail})` : ''}`
+                      : 'Google Workspace OAuth'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400 mt-0.5">
+                  {workspaceConnected
+                    ? 'In-memory read-only OAuth session active for Google Drive, Gmail & Sheets.'
+                    : 'Authorize read-only access with 1 click so Liddy AI can read Drive statements, Gmail bills & Sheets.'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {workspaceConnected ? (
+                  <button
+                    type="button"
+                    onClick={() => onDisconnectWorkspace()}
+                    className="h-8 px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 text-xs font-semibold text-neutral-700 dark:text-neutral-200 cursor-pointer whitespace-nowrap"
+                  >
+                    Disconnect
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={connectingWorkspace}
+                    onClick={() => onConnectWorkspace('all')}
+                    className="h-8 px-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {connectingWorkspace ? 'Authorizing...' : 'Connect Google Workspace'}
+                  </button>
+                )}
+              </div>
+            </div>
+
             {/* Search + Category Filter + Add Custom */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1 bg-neutral-100 dark:bg-neutral-900 p-1 rounded-xl border border-neutral-200/70 dark:border-neutral-800">
                 {(
                   [
                     { id: 'all', label: 'All' },
-                    { id: 'Workspace', label: 'Workspace' },
-                    { id: 'Banking', label: 'Banking' },
-                    { id: 'Accounting', label: 'Accounting' },
+                    { id: 'Google Workspace', label: 'Google Workspace' },
                     { id: 'custom', label: 'Custom MCP' },
                   ] as const
                 ).map((tab) => (
@@ -662,19 +663,22 @@ export const AgentStudioDrawers: React.FC<AgentStudioDrawersProps> = ({
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                 {filteredConnectors.map((conn) => {
                   const isTesting = testingConnId === conn.connectorId;
-                  const isConnected = conn.enabled || conn.status === 'connected';
+                  const isOAuth = conn.providerType === 'oauth' || conn.transport === 'oauth';
+                  const isConnected = isOAuth ? workspaceConnected : conn.enabled || conn.status === 'connected';
+                  const diag = conn.lastTestDiagnostic;
+
                   return (
                     <div
                       key={conn.connectorId}
                       className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 transition-colors ${
-                        conn.enabled
+                        conn.enabled && isConnected
                           ? 'border-indigo-500/40 bg-indigo-50/30 dark:bg-indigo-950/15'
                           : 'border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900/40 hover:border-neutral-300 dark:hover:border-neutral-700'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex items-start gap-3 min-w-0">
-                          <ConnectorGlyph slug={conn.slug} category={conn.category} />
+                          <ConnectorGlyph slug={conn.slug} />
                           <div className="min-w-0">
                             <h3 className="text-sm font-semibold text-neutral-900 dark:text-white truncate">
                               {conn.name}
@@ -691,8 +695,14 @@ export const AgentStudioDrawers: React.FC<AgentStudioDrawersProps> = ({
                                     : ''
                                 }
                               >
-                                {conn.status === 'error'
-                                  ? 'Check URL'
+                                {isOAuth
+                                  ? workspaceConnected
+                                    ? conn.enabled
+                                      ? 'Active in prompts'
+                                      : 'Authorized (paused)'
+                                    : 'OAuth required'
+                                  : conn.status === 'error'
+                                  ? 'Connection error'
                                   : conn.enabled
                                   ? 'Connected'
                                   : 'Available'}
@@ -701,25 +711,35 @@ export const AgentStudioDrawers: React.FC<AgentStudioDrawersProps> = ({
                           </div>
                         </div>
 
-                        {/* Clean Pill Switch */}
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={conn.enabled}
-                          aria-label={`Toggle ${conn.name}`}
-                          onClick={() => onToggleConnector(conn.connectorId, !conn.enabled)}
-                          className={`relative inline-flex h-6 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
-                            conn.enabled
-                              ? 'bg-indigo-600'
-                              : 'bg-neutral-200 dark:bg-neutral-700'
-                          }`}
-                        >
-                          <span
-                            className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow-xs transform transition-transform ${
-                              conn.enabled ? 'translate-x-4' : 'translate-x-0'
+                        {isOAuth && !workspaceConnected ? (
+                          <button
+                            type="button"
+                            disabled={connectingWorkspace}
+                            onClick={() => onConnectWorkspace(conn.connectorId)}
+                            className="h-8 px-3 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 text-[11px] font-bold hover:opacity-90 cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-50"
+                          >
+                            Connect
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={conn.enabled}
+                            aria-label={`Toggle ${conn.name}`}
+                            onClick={() => onToggleConnector(conn.connectorId, !conn.enabled)}
+                            className={`relative inline-flex h-6 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                              conn.enabled
+                                ? 'bg-indigo-600'
+                                : 'bg-neutral-200 dark:bg-neutral-700'
                             }`}
-                          />
-                        </button>
+                          >
+                            <span
+                              className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow-xs transform transition-transform ${
+                                conn.enabled ? 'translate-x-4' : 'translate-x-0'
+                              }`}
+                            />
+                          </button>
+                        )}
                       </div>
 
                       {conn.description && (
@@ -728,10 +748,32 @@ export const AgentStudioDrawers: React.FC<AgentStudioDrawersProps> = ({
                         </p>
                       )}
 
+                      {diag && (
+                        <div
+                          className={`px-3 py-2 rounded-xl border text-[11px] leading-snug ${
+                            diag.ok
+                              ? 'bg-emerald-50/80 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800/70 text-emerald-800 dark:text-emerald-200'
+                              : 'bg-rose-50/80 dark:bg-rose-950/35 border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-200'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 font-semibold">
+                            <span>{diag.ok ? '✓ Verified live' : '✕ Probe failed'}</span>
+                            <span className="font-mono text-[10px] opacity-80">
+                              {typeof diag.latencyMs === 'number' ? `${diag.latencyMs}ms` : ''}
+                              {diag.protocolVersion ? ` · MCP ${diag.protocolVersion}` : ''}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 break-words">{diag.message}</p>
+                        </div>
+                      )}
+
                       <div className="flex items-center justify-between gap-2 pt-2 border-t border-neutral-100 dark:border-neutral-800/80 text-[11px]">
                         <span className="font-mono text-neutral-400 dark:text-neutral-500 truncate">
-                          {conn.toolsList?.length ? `${conn.toolsList.length} tools` : conn.transport.toUpperCase()}
-                          {conn.authCredentialMasked ? ` · ${conn.authCredentialMasked}` : ''}
+                          {isOAuth
+                            ? conn.accountEmail || workspaceEmail || 'Google OAuth 2.0'
+                            : `${conn.toolsList?.length ? `${conn.toolsList.length} tools` : conn.transport.toUpperCase()}${
+                                conn.endpointUrl ? ` · ${conn.endpointUrl.replace(/^https?:\/\//i, '')}` : ''
+                              }`}
                         </span>
                         <div className="flex items-center gap-2 shrink-0">
                           {conn.providerType === 'custom' && (

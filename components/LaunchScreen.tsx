@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 interface LaunchScreenProps {
   onComplete: () => void;
@@ -6,32 +6,65 @@ interface LaunchScreenProps {
 
 export const LaunchScreen: React.FC<LaunchScreenProps> = ({ onComplete }) => {
   const [phase, setPhase] = useState<'enter' | 'reveal' | 'zoomOut'>('enter');
+  const onCompleteRef = useRef(onComplete);
+  const completedRef = useRef(false);
 
   useEffect(() => {
-    const timer1 = setTimeout(() => {
+    onCompleteRef.current = onComplete;
+  }, [onComplete]);
+
+  const finish = useCallback(() => {
+    if (completedRef.current) return;
+    completedRef.current = true;
+    onCompleteRef.current();
+  }, []);
+
+  useEffect(() => {
+    const timer1 = window.setTimeout(() => {
       setPhase('reveal');
-    }, 320);
+    }, 180);
 
-    const timer2 = setTimeout(() => {
+    const timer2 = window.setTimeout(() => {
       setPhase('zoomOut');
-    }, 780);
+    }, 1350);
 
-    const timer3 = setTimeout(() => {
-      onComplete();
-    }, 1050);
+    const timer3 = window.setTimeout(() => {
+      finish();
+    }, 1700);
+
+    const failsafeTimer = window.setTimeout(() => {
+      finish();
+    }, 1950);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPhase('zoomOut');
+        finish();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
 
     return () => {
-      clearTimeout(timer1);
-      clearTimeout(timer2);
-      clearTimeout(timer3);
+      window.clearTimeout(timer1);
+      window.clearTimeout(timer2);
+      window.clearTimeout(timer3);
+      window.clearTimeout(failsafeTimer);
+      window.removeEventListener('keydown', onKeyDown);
     };
-  }, [onComplete]);
+  }, [finish]);
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex flex-col items-center justify-center bg-neutral-950 text-white select-none overflow-hidden transition-all duration-300 ease-out ${
+      onClick={() => {
+        setPhase('zoomOut');
+        finish();
+      }}
+      role="status"
+      aria-label="Loading Liddy workspace"
+      translate="no"
+      className={`notranslate fixed inset-0 z-50 flex flex-col items-center justify-center bg-neutral-950 text-white select-none overflow-hidden transition-all duration-300 ease-out cursor-pointer ${
         phase === 'zoomOut'
-          ? 'opacity-0 scale-105 blur-xs pointer-events-none'
+          ? 'opacity-0 scale-105 blur-sm pointer-events-none'
           : 'opacity-100 scale-100'
       }`}
     >
@@ -39,7 +72,7 @@ export const LaunchScreen: React.FC<LaunchScreenProps> = ({ onComplete }) => {
 
       <div className="relative z-10 flex flex-col items-center text-center px-6 max-w-sm">
         <div
-          className={`relative mb-6 flex items-center justify-center transition-all duration-400 ease-out ${
+          className={`relative mb-6 flex items-center justify-center transition-all duration-300 ease-out ${
             phase === 'enter' ? 'scale-90 opacity-70' : 'scale-100 opacity-100'
           }`}
         >
@@ -76,7 +109,7 @@ export const LaunchScreen: React.FC<LaunchScreenProps> = ({ onComplete }) => {
         </h1>
 
         <div
-          className={`transition-all duration-400 ease-out ${
+          className={`transition-all duration-300 ease-out ${
             phase === 'enter' ? 'opacity-0 translate-y-2' : 'opacity-100 translate-y-0'
           }`}
         >

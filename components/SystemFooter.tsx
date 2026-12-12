@@ -164,7 +164,7 @@ export const SystemFooter: React.FC<SystemFooterProps> = ({ onNavigateWindow }) 
                   onClick={() => onNavigateWindow('pricing')}
                   className="hover:text-indigo-600 dark:hover:text-sky-400 transition-colors text-left cursor-pointer"
                 >
-                  Free, Day Pass &amp; Pro Plans
+                  Free, Pro &amp; Enterprise Plans
                 </button>
               </li>
               <li>

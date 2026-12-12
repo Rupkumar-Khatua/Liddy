@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { editGoalVisualImage } from '../services/geminiService';
 import type { VisualAspectRatio } from '../types';
+import { acquireBodyScrollLock } from '../utils/scrollLock';
 
 export type EditorFilterPreset = 'original' | 'crisp' | 'warm_gold' | 'cool_slate' | 'mono';
 export type EditorFrameStyle = 'none' | 'swiss' | 'mat' | 'obsidian';
@@ -90,11 +91,7 @@ export const GoalImageEditorModal: React.FC<GoalImageEditorModalProps> = ({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prevOverflow;
-    };
+    return acquireBodyScrollLock();
   }, []);
 
   useEffect(() => {

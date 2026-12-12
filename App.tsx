@@ -13,6 +13,8 @@ import PricingWindow from './components/PricingWindow';
 import AdminAnalyticsPortal from './components/AdminAnalyticsPortal';
 import { LaunchScreen } from './components/LaunchScreen';
 import { FinMindProvider, useFinMind } from './context/FinMindContext';
+import { VoiceProvider, useVoiceOrchestrator } from './context/VoiceContext';
+import LiveAdvisor from './components/LiveAdvisor';
 import { WindowId } from './types';
 import {
   parsePathToWindow,
@@ -23,14 +25,177 @@ import {
   getWindowRouteMeta,
   syncDocumentSeo,
 } from './utils/router';
+import {
+  acquireBodyScrollLock,
+  forceResetBodyScrollLock,
+  getActiveScrollLockCount,
+} from './utils/scrollLock';
+
+interface RootErrorBoundaryState {
+  hasError: boolean;
+  message: string;
+}
+
+class RootErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  RootErrorBoundaryState
+> {
+  declare props: { children: React.ReactNode };
+  declare setState: (state: Partial<RootErrorBoundaryState>) => void;
+  state: RootErrorBoundaryState = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: Error): RootErrorBoundaryState {
+    return {
+      hasError: true,
+      message: error?.message || 'Unexpected rendering error.',
+    };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error('Workspace render boundary caught error:', error, info);
+    forceResetBodyScrollLock();
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen w-full bg-[#F6F6F4] dark:bg-[#09090B] text-neutral-900 dark:text-neutral-100 flex items-center justify-center p-6 font-sans">
+          <div className="max-w-md w-full rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-white/10 p-8 space-y-5 text-center shadow-xl">
+            <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-600 dark:text-amber-400 mx-auto flex items-center justify-center font-mono text-lg font-bold">
+              !
+            </div>
+            <div className="space-y-1.5">
+              <p className="text-xs font-mono uppercase tracking-[0.16em] text-indigo-600 dark:text-sky-400 font-semibold">
+                Workspace Recovery
+              </p>
+              <h1 className="text-xl font-extrabold tracking-tight">
+                View hit a temporary issue
+              </h1>
+              <p className="text-xs text-neutral-600 dark:text-neutral-400 leading-relaxed">
+                {this.state.message}
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false, message: '' })}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Recover View
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="flex-1 py-2.5 px-4 rounded-xl border border-neutral-200 dark:border-neutral-700 text-xs font-bold cursor-pointer"
+              >
+                Reload Tab
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+interface WorkspaceViewErrorBoundaryProps {
+  resetKey: string;
+  onReturnHome: () => void;
+  children: React.ReactNode;
+}
+
+class WorkspaceViewErrorBoundary extends React.Component<
+  WorkspaceViewErrorBoundaryProps,
+  RootErrorBoundaryState
+> {
+  declare props: WorkspaceViewErrorBoundaryProps;
+  declare setState: (state: Partial<RootErrorBoundaryState>) => void;
+  state: RootErrorBoundaryState = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: Error): RootErrorBoundaryState {
+    return {
+      hasError: true,
+      message: error?.message || 'This workspace view ran into a rendering issue.',
+    };
+  }
+
+  componentDidUpdate(prevProps: WorkspaceViewErrorBoundaryProps) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false, message: '' });
+    }
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error('Workspace view boundary caught error:', error, info);
+    forceResetBodyScrollLock();
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-[60vh] w-full flex items-center justify-center p-6 font-sans">
+          <div className="max-w-md w-full rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-white/10 p-7 space-y-4 text-center shadow-lg">
+            <div className="w-11 h-11 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-600 dark:text-amber-400 mx-auto flex items-center justify-center font-mono text-base font-bold">
+              !
+            </div>
+            <div className="space-y-1">
+              <p className="text-[11px] font-mono uppercase tracking-[0.16em] text-indigo-600 dark:text-sky-400 font-semibold">
+                Workspace Recovery
+              </p>
+              <h2 className="text-lg font-extrabold tracking-tight">
+                View hit a temporary issue
+              </h2>
+              <p className="text-xs text-neutral-600 dark:text-neutral-400 leading-relaxed">
+                {this.state.message}
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false, message: '' })}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Retry View
+              </button>
+              <button
+                type="button"
+                onClick={this.props.onReturnHome}
+                className="flex-1 py-2.5 px-4 rounded-xl border border-neutral-200 dark:border-neutral-700 text-xs font-bold cursor-pointer"
+              >
+                Return Home
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const InitialVoiceRouteTrigger: React.FC<{ shouldAutoOpen: boolean }> = ({ shouldAutoOpen }) => {
+  const { openVoiceMode } = useVoiceOrchestrator();
+  const triggeredRef = React.useRef(false);
+
+  useEffect(() => {
+    if (shouldAutoOpen && !triggeredRef.current) {
+      triggeredRef.current = true;
+      openVoiceMode({ expanded: true });
+    }
+  }, [shouldAutoOpen, openVoiceMode]);
+
+  return null;
+};
 
 const AppContent: React.FC = () => {
-  const [showLaunchScreen, setShowLaunchScreen] = useState<boolean>(() =>
-    !(
-      typeof window !== 'undefined' &&
-      Boolean(parseRoomCodeFromLocation(window.location.pathname, window.location.search, window.location.hash))
-    )
-  );
+  const [showLaunchScreen, setShowLaunchScreen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return !Boolean(parseRoomCodeFromLocation(window.location.pathname, window.location.search, window.location.hash));
+  });
+  const handleLaunchComplete = useCallback(() => {
+    setShowLaunchScreen(false);
+  }, []);
   const [activeWindow, setActiveWindow] = useState<WindowId>(() =>
     typeof window !== 'undefined'
       ? parsePathToWindow(window.location.pathname, window.location.search, window.location.hash)
@@ -71,7 +236,26 @@ const AppContent: React.FC = () => {
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
   }, []);
 
+  const shouldShowUpgradeModal =
+    isUpgradeModalOpen &&
+    planTier === 'free' &&
+    !isAdminUser &&
+    !isAuthModalOpen &&
+    activeWindow !== 'pricing' &&
+    activeWindow !== 'admin';
+
   useEffect(() => {
+    if (!shouldShowUpgradeModal) return;
+    return acquireBodyScrollLock();
+  }, [shouldShowUpgradeModal]);
+
+  useEffect(() => {
+    forceResetBodyScrollLock();
+    const rafId = window.requestAnimationFrame(() => {
+      if (getActiveScrollLockCount() === 0) {
+        forceResetBodyScrollLock();
+      }
+    });
     syncDocumentSeo(activeWindow, paymentRegion);
     const meta = getWindowRouteMeta(activeWindow, paymentRegion);
     const canonical = document.querySelector('link[rel="canonical"]');
@@ -79,10 +263,12 @@ const AppContent: React.FC = () => {
       canonical.setAttribute('href', `${window.location.origin}${meta.path}`);
     }
     logAnalyticsEvent('feature_view', activeWindow);
+    return () => window.cancelAnimationFrame(rafId);
   }, [activeWindow, paymentRegion, logAnalyticsEvent]);
 
   useEffect(() => {
     const onPopState = () => {
+      forceResetBodyScrollLock();
       const pathRegion = parseRegionFromPath(window.location.pathname);
       if (pathRegion) {
         setPaymentRegion(pathRegion, false);
@@ -94,8 +280,6 @@ const AppContent: React.FC = () => {
           ? parseRoomCodeFromLocation(window.location.pathname, window.location.search, window.location.hash)
           : null
       );
-      document.body.style.overflow = '';
-      document.documentElement.style.overflow = '';
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
     };
     window.addEventListener('popstate', onPopState);
@@ -121,8 +305,7 @@ const AppContent: React.FC = () => {
   }, []);
 
   const navigateToWindow = useCallback((windowId: WindowId) => {
-    document.body.style.overflow = '';
-    document.documentElement.style.overflow = '';
+    forceResetBodyScrollLock();
     const nextPath = windowToPath(windowId, paymentRegion);
     if (window.location.pathname !== nextPath || (windowId !== 'vision' && window.location.search)) {
       window.history.pushState({ windowId, region: paymentRegion }, '', nextPath);
@@ -148,7 +331,7 @@ const AppContent: React.FC = () => {
         return <Markets />;
       case 'agent':
         return (
-          <div className="min-h-[75vh]">
+          <div className="h-[calc(100vh-10rem)] min-h-[560px]">
             <ChatAssistant initialVoiceMode={launchVoiceInsideAgent} />
           </div>
         );
@@ -239,87 +422,98 @@ const AppContent: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen w-full bg-[#F6F6F4] dark:bg-[#09090B] text-neutral-900 dark:text-neutral-100 font-sans selection:bg-indigo-600 selection:text-white relative transition-colors duration-200 overflow-x-clip">
-      {showLaunchScreen && (
-        <LaunchScreen onComplete={() => setShowLaunchScreen(false)} />
-      )}
-
-      {activeWindow === 'home' ? (
-        <LandingPage onNavigateWindow={navigateToWindow} />
-      ) : activeWindow === 'admin' ? (
-        <AdminAnalyticsPortal
-          onExitAdmin={() => navigateToWindow('home')}
-        />
-      ) : (
-        <FullScreenWindowShell
-          activeWindow={activeWindow}
-          onNavigateWindow={navigateToWindow}
-          onCloseToHome={() => navigateToWindow('home')}
-          hideBottomAd={activeWindow === 'pricing' || activeWindow === 'vision'}
-        >
-          {renderWorkspace()}
-        </FullScreenWindowShell>
-      )}
-
-      {isAuthModalOpen && (
-        <Login
-          isModal={true}
-          forceLock={false}
-          featureReason={
-            authModalReason ||
-            (isGuestLocked ? 'Your guest preview has ended — Create a free account to continue' : undefined)
-          }
-          onDismiss={closeAuthModal}
-          onSuccess={closeAuthModal}
-          onReturnHome={() => {
-            closeAuthModal();
-            navigateToWindow('home');
-          }}
-        />
-      )}
-
-      {isUpgradeModalOpen &&
-        planTier === 'free' &&
-        !isAdminUser &&
-        !isAuthModalOpen &&
-        activeWindow !== 'pricing' &&
-        activeWindow !== 'admin' && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-neutral-950/40 dark:bg-black/65 backdrop-blur-sm overflow-y-auto"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) closeUpgradeModal();
-            }}
-          >
-            <div className="relative w-full max-w-5xl rounded-3xl bg-[#F6F6F4] dark:bg-[#0B0C11] border border-neutral-200 dark:border-white/10 shadow-2xl p-5 sm:p-8 my-auto max-h-[92vh] overflow-y-auto animate-enter">
-              <button
-                type="button"
-                onClick={closeUpgradeModal}
-                aria-label="Close payments window"
-                className="hidden md:flex absolute top-5 right-5 w-9 h-9 rounded-full bg-neutral-200/80 dark:bg-neutral-800 hover:bg-neutral-300 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-200 items-center justify-center text-lg font-bold transition-colors cursor-pointer z-10"
-              >
-                &times;
-              </button>
-              <PricingWindow
-                isModal={true}
-                modalReason={upgradeModalReason}
-                onCloseModal={closeUpgradeModal}
-                onNavigateWindow={(win) => {
-                  closeUpgradeModal();
-                  navigateToWindow(win);
-                }}
-              />
-            </div>
-          </div>
+    <VoiceProvider activeWindow={activeWindow} onNavigateWindow={navigateToWindow}>
+      <InitialVoiceRouteTrigger shouldAutoOpen={launchVoiceInsideAgent} />
+      <div className="min-h-screen w-full bg-[#F6F6F4] dark:bg-[#09090B] text-neutral-900 dark:text-neutral-100 font-sans selection:bg-indigo-600 selection:text-white relative transition-colors duration-200 overflow-x-clip">
+        {showLaunchScreen && (
+          <LaunchScreen onComplete={handleLaunchComplete} />
         )}
-    </div>
+
+        {activeWindow === 'home' ? (
+          <WorkspaceViewErrorBoundary resetKey="home" onReturnHome={() => navigateToWindow('overview')}>
+            <LandingPage onNavigateWindow={navigateToWindow} />
+          </WorkspaceViewErrorBoundary>
+        ) : activeWindow === 'admin' ? (
+          <WorkspaceViewErrorBoundary resetKey="admin" onReturnHome={() => navigateToWindow('home')}>
+            <AdminAnalyticsPortal
+              onExitAdmin={() => navigateToWindow('home')}
+            />
+          </WorkspaceViewErrorBoundary>
+        ) : (
+          <FullScreenWindowShell
+            activeWindow={activeWindow}
+            onNavigateWindow={navigateToWindow}
+            onCloseToHome={() => navigateToWindow('home')}
+            hideBottomAd={activeWindow === 'pricing' || activeWindow === 'vision'}
+          >
+            <WorkspaceViewErrorBoundary
+              resetKey={`${paymentRegion}-${activeWindow}`}
+              onReturnHome={() => navigateToWindow('home')}
+            >
+              {renderWorkspace()}
+            </WorkspaceViewErrorBoundary>
+          </FullScreenWindowShell>
+        )}
+
+        <LiveAdvisor />
+
+        {isAuthModalOpen && (
+          <Login
+            isModal={true}
+            forceLock={false}
+            featureReason={
+              authModalReason ||
+              (isGuestLocked ? 'Your guest preview has ended — Create a free account to continue' : undefined)
+            }
+            onDismiss={closeAuthModal}
+            onSuccess={closeAuthModal}
+            onReturnHome={() => {
+              closeAuthModal();
+              navigateToWindow('home');
+            }}
+          />
+        )}
+
+        {shouldShowUpgradeModal && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-neutral-950/40 dark:bg-black/65 backdrop-blur-sm overflow-y-auto"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) closeUpgradeModal();
+              }}
+            >
+              <div className="relative w-full max-w-5xl rounded-3xl bg-[#F6F6F4] dark:bg-[#0B0C11] border border-neutral-200 dark:border-white/10 shadow-2xl p-5 sm:p-8 my-auto max-h-[92vh] overflow-y-auto animate-enter">
+                <button
+                  type="button"
+                  onClick={closeUpgradeModal}
+                  aria-label="Close payments window"
+                  className="hidden md:flex absolute top-5 right-5 w-9 h-9 rounded-full bg-neutral-200/80 dark:bg-neutral-800 hover:bg-neutral-300 dark:hover:bg-neutral-700 text-neutral-700 dark:text-neutral-200 items-center justify-center text-lg font-bold transition-colors cursor-pointer z-10"
+                >
+                  &times;
+                </button>
+                <PricingWindow
+                  isModal={true}
+                  modalReason={upgradeModalReason}
+                  onCloseModal={closeUpgradeModal}
+                  onNavigateWindow={(win) => {
+                    closeUpgradeModal();
+                    navigateToWindow(win);
+                  }}
+                />
+              </div>
+            </div>
+          )}
+      </div>
+    </VoiceProvider>
   );
 };
 
 const App: React.FC = () => {
   return (
-    <FinMindProvider>
-      <AppContent />
-    </FinMindProvider>
+    <RootErrorBoundary>
+      <FinMindProvider>
+        <AppContent />
+      </FinMindProvider>
+    </RootErrorBoundary>
   );
 };
 

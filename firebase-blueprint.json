@@ -69,7 +69,7 @@
         },
         "planTier": {
           "type": "string",
-          "enum": ["free", "day", "pro", "team"]
+          "enum": ["free", "pro", "enterprise"]
         },
         "planExpiresAt": {
           "type": "string",
@@ -250,6 +250,10 @@
         "paypalId": {
           "type": "string",
           "maxLength": 254
+        },
+        "paypalOrderId": {
+          "type": "string",
+          "maxLength": 120
         },
         "paymentRegion": {
           "type": "string",
@@ -472,11 +476,11 @@
         },
         "planTier": {
           "type": "string",
-          "enum": ["free", "day", "pro", "team"]
+          "enum": ["free", "pro", "enterprise"]
         },
         "billingCycle": {
           "type": "string",
-          "enum": ["daily", "monthly", "annual"]
+          "enum": ["monthly", "quarterly", "annual", "lifetime"]
         },
         "region": {
           "type": "string",
@@ -494,7 +498,7 @@
         },
         "paymentRail": {
           "type": "string",
-          "enum": ["UPI_QR", "UPI_ID", "PAYPAL", "CARD", "WALLET"]
+          "enum": ["DIRECT_UPI", "PROMO_KEY", "UPI_QR", "UPI_ID", "RAZORPAY_UPI", "PAYPAL", "CARD", "WALLET"]
         },
         "connector": {
           "type": "string",
@@ -503,12 +507,28 @@
         },
         "status": {
           "type": "string",
-          "enum": ["succeeded", "processing", "requires_action", "failed"]
+          "enum": ["succeeded", "processing", "requires_action", "pending_review", "rejected", "failed"]
         },
         "referenceCode": {
           "type": "string",
           "minLength": 1,
           "maxLength": 120
+        },
+        "utrReference": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "promoCodeUsed": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "reviewedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reviewedAt": {
+          "type": "string",
+          "format": "date-time"
         },
         "createdAt": {
           "type": "string",
@@ -596,6 +616,9 @@
           "type": "string",
           "maxLength": 120
         },
+        "directUpiEnabled": {
+          "type": "boolean"
+        },
         "payeeName": {
           "type": "string",
           "minLength": 1,
@@ -636,6 +659,25 @@
           "type": "string",
           "maxLength": 254
         },
+        "razorpayEnabled": {
+          "type": "boolean"
+        },
+        "razorpayEnvironment": {
+          "type": "string",
+          "enum": ["test", "live"]
+        },
+        "razorpayKeyId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "razorpayKeySecret": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "razorpayWebhookSecret": {
+          "type": "string",
+          "maxLength": 200
+        },
         "updatedBy": {
           "type": "string",
           "minLength": 1,
@@ -650,12 +692,15 @@
     },
     "PlatformPayoutPublic": {
       "title": "PlatformPayoutPublic",
-      "description": "Non-sensitive checkout routing metadata (UPI ID, payee name, bank name, last 4 digits and public PayPal Client ID)",
+      "description": "Non-sensitive checkout routing metadata (UPI ID, payee name, bank name, Razorpay public Key ID, last 4 digits and public PayPal Client ID)",
       "type": "object",
       "properties": {
         "upiId": {
           "type": "string",
           "maxLength": 120
+        },
+        "directUpiEnabled": {
+          "type": "boolean"
         },
         "payeeName": {
           "type": "string",
@@ -688,6 +733,20 @@
         "hasPaypalConfigured": {
           "type": "boolean"
         },
+        "razorpayEnabled": {
+          "type": "boolean"
+        },
+        "razorpayEnvironment": {
+          "type": "string",
+          "enum": ["test", "live"]
+        },
+        "razorpayKeyId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "hasRazorpayConfigured": {
+          "type": "boolean"
+        },
         "hasPayoutConfigured": {
           "type": "boolean"
         },
@@ -697,6 +756,217 @@
         }
       },
       "required": ["payeeName", "hasPayoutConfigured", "updatedAt"]
+    },
+    "PlatformNotificationsPrivate": {
+      "title": "PlatformNotificationsPrivate",
+      "description": "Admin-only Resend/SMTP email and Twilio SMS delivery credentials for post-payment receipts",
+      "type": "object",
+      "properties": {
+        "emailProvider": {
+          "type": "string",
+          "enum": ["none", "gmail_smtp", "smtp", "resend"]
+        },
+        "resendApiKey": {
+          "type": "string",
+          "maxLength": 250
+        },
+        "smtpHost": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "smtpPort": {
+          "type": "number"
+        },
+        "smtpSecure": {
+          "type": "boolean"
+        },
+        "smtpUser": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "smtpPass": {
+          "type": "string",
+          "maxLength": 250
+        },
+        "emailFrom": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "ntfyEnabled": {
+          "type": "boolean"
+        },
+        "ntfyServerUrl": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "ntfyTopic": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "telegramEnabled": {
+          "type": "boolean"
+        },
+        "telegramBotToken": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "telegramChatId": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["emailProvider", "updatedBy", "updatedAt"]
+    },
+    "PlatformNotificationsPublic": {
+      "title": "PlatformNotificationsPublic",
+      "description": "Non-sensitive email and free push (ntfy/Telegram) channel availability flags",
+      "type": "object",
+      "properties": {
+        "emailProvider": {
+          "type": "string",
+          "enum": ["none", "gmail_smtp", "smtp", "resend"]
+        },
+        "hasEmailConfigured": {
+          "type": "boolean"
+        },
+        "hasResendConfigured": {
+          "type": "boolean"
+        },
+        "hasSmtpConfigured": {
+          "type": "boolean"
+        },
+        "emailFrom": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "ntfyEnabled": {
+          "type": "boolean"
+        },
+        "hasNtfyConfigured": {
+          "type": "boolean"
+        },
+        "telegramEnabled": {
+          "type": "boolean"
+        },
+        "hasTelegramConfigured": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["emailProvider", "hasEmailConfigured", "updatedAt"]
+    },
+    "PlatformAiRuntimePrivate": {
+      "title": "PlatformAiRuntimePrivate",
+      "description": "Admin-managed free cloud and local Ollama AI routing preferences",
+      "type": "object",
+      "properties": {
+        "preferredProvider": {
+          "type": "string",
+          "enum": ["auto", "gemini", "ollama", "groq", "openrouter"]
+        },
+        "ollamaEnabled": {
+          "type": "boolean"
+        },
+        "ollamaBaseUrl": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "ollamaModel": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "ollamaVisionModel": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["preferredProvider", "ollamaEnabled", "ollamaBaseUrl", "ollamaModel", "updatedBy", "updatedAt"]
+    },
+    "PlatformAiRuntimePublic": {
+      "title": "PlatformAiRuntimePublic",
+      "description": "Signed-in readable free AI routing mode flags",
+      "type": "object",
+      "properties": {
+        "preferredProvider": {
+          "type": "string",
+          "enum": ["auto", "gemini", "ollama", "groq", "openrouter"]
+        },
+        "ollamaEnabled": {
+          "type": "boolean"
+        },
+        "ollamaModel": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["preferredProvider", "ollamaEnabled", "ollamaModel", "updatedAt"]
+    },
+    "PromoKey": {
+      "title": "PromoKey",
+      "description": "Admin-minted zero-cost license/promo activation keys",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64
+        },
+        "planTier": {
+          "type": "string",
+          "enum": ["pro", "enterprise"]
+        },
+        "billingCycle": {
+          "type": "string",
+          "enum": ["monthly", "quarterly", "annual", "lifetime"]
+        },
+        "maxUses": {
+          "type": "number"
+        },
+        "usedCount": {
+          "type": "number"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["code", "planTier", "billingCycle", "maxUses", "usedCount", "active", "createdAt"]
     },
     "PlatformAiImagePrivate": {
       "title": "PlatformAiImagePrivate",
@@ -1014,7 +1284,7 @@
         },
         "providerType": {
           "type": "string",
-          "enum": ["builtin", "catalog", "custom"]
+          "enum": ["builtin", "oauth", "catalog", "custom"]
         },
         "category": {
           "type": "string",
@@ -1031,15 +1301,19 @@
         },
         "transport": {
           "type": "string",
-          "enum": ["builtin", "http", "sse"]
+          "enum": ["builtin", "oauth", "http", "sse"]
         },
         "authType": {
           "type": "string",
-          "enum": ["none", "bearer", "api_key"]
+          "enum": ["none", "bearer", "api_key", "oauth"]
         },
         "authCredentialMasked": {
           "type": "string",
           "maxLength": 120
+        },
+        "accountEmail": {
+          "type": "string",
+          "maxLength": 254
         },
         "toolsList": {
           "type": "array",
@@ -1062,6 +1336,71 @@
         }
       },
       "required": ["connectorId", "userId", "name", "slug", "providerType", "category", "transport", "status", "enabled", "createdAt", "updatedAt"]
+    },
+    "PlatformAdSensePrivate": {
+      "title": "PlatformAdSensePrivate",
+      "description": "Admin-managed Google AdSense publisher client ID and slot IDs",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "autoAds": {
+          "type": "boolean"
+        },
+        "clientId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "landingSlotId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "workspaceSlotId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["enabled", "autoAds", "clientId", "landingSlotId", "workspaceSlotId", "updatedBy", "updatedAt"]
+    },
+    "PlatformAdSensePublic": {
+      "title": "PlatformAdSensePublic",
+      "description": "Publicly readable Google AdSense placement IDs for free-tier visitors",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "autoAds": {
+          "type": "boolean"
+        },
+        "clientId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "landingSlotId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "workspaceSlotId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["enabled", "autoAds", "clientId", "landingSlotId", "workspaceSlotId", "updatedAt"]
     }
   },
   "firestore": {
@@ -1121,6 +1460,34 @@
       "schema": "PlatformAiImagePublic",
       "description": "Publicly readable AI image engine availability flags"
     },
+    "/platform_config/notifications": {
+      "schema": "PlatformNotificationsPrivate",
+      "description": "Admin-only Gmail SMTP, Resend, ntfy and Telegram post-payment notification secrets"
+    },
+    "/platform_config/notifications_public": {
+      "schema": "PlatformNotificationsPublic",
+      "description": "Signed-in readable email, push and alert confirmation capability flags"
+    },
+    "/platform_config/ai_runtime": {
+      "schema": "PlatformAiRuntimePrivate",
+      "description": "Admin-only AI routing and local Ollama configuration"
+    },
+    "/platform_config/ai_runtime_public": {
+      "schema": "PlatformAiRuntimePublic",
+      "description": "Signed-in readable AI routing capability flags"
+    },
+    "/platform_config/adsense": {
+      "schema": "PlatformAdSensePrivate",
+      "description": "Admin-only Google AdSense publisher ID and ad unit configuration"
+    },
+    "/platform_config/adsense_public": {
+      "schema": "PlatformAdSensePublic",
+      "description": "Publicly readable Google AdSense publisher and slot IDs for free-tier placements"
+    },
+    "/promo_keys/{codeId}": {
+      "schema": "PromoKey",
+      "description": "Admin-managed zero-cost promo activation keys"
+    },
     "/organizations/{orgId}": {
       "schema": "Organization",
       "description": "Tracked organizations and freelancer workspaces managed in admin console"
@@ -1131,7 +1498,7 @@
     },
     "/payments/{paymentId}": {
       "schema": "GatewayPayment",
-      "description": "Hyperswitch payment records readable by payment owner and platform admins"
+      "description": "Payment and UTR review records readable by payment owner and platform admins"
     },
     "/ideation_boards/{boardId}": {
       "schema": "IdeationBoard",

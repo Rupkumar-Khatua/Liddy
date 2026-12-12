@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import QRCode from 'qrcode';
 import {
@@ -11,6 +11,7 @@ import {
 import { useFinMind } from '../context/FinMindContext';
 import { generateInvoiceFromPrompt, perfectInvoiceWithAI } from '../services/geminiService';
 import { UPIPaymentModal } from './UPIPaymentModal';
+import { PayPalPaymentModal } from './PayPalPaymentModal';
 import {
   buildPrintableInvoiceHtml,
   PAPER_FORMAT_SPECS,
@@ -18,9 +19,14 @@ import {
   TEMPLATE_LABELS,
 } from '../utils/invoicePrint';
 import { triggerFileDownload } from '../services/emailReceiptService';
+import {
+  useInvoicePaymentStatus,
+  resolveCurrencyCodeForSymbol,
+} from '../hooks/useInvoicePaymentStatus';
+import { generatePayPalBrandedQr, resolvePayPalCheckoutUrl } from '../utils/paypalQr';
 
 interface InvoiceGeneratorProps {
-  onSaved?: () => void;
+  onSaved?: (createdInvoice?: Invoice) => void;
   onCancel?: () => void;
 }
 
@@ -84,6 +90,13 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
   const [notes, setNotes] = useState(INDUSTRY_CONFIGS['SERVICES'].sampleNotes);
   const [items, setItems] = useState<InvoiceLineItem[]>([]);
 
+  const touchedPayoutFieldsRef = useRef({
+    upiId: false,
+    paypalId: false,
+    payeeName: false,
+    senderName: false,
+  });
+
   useEffect(() => {
     if (!currencyTouched) {
       setCurrency(paymentRegion === 'IN' ? '₹' : currencySymbol === '₹' ? '$' : currencySymbol || '$');
@@ -91,22 +104,30 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
   }, [paymentRegion, currencySymbol, currencyTouched]);
 
   useEffect(() => {
-    if (payoutConfig.upiId && !upiId) setUpiId(payoutConfig.upiId);
-    if (payoutConfig.paypalMerchantEmail && !paypalId) setPaypalId(payoutConfig.paypalMerchantEmail);
-    if (payoutConfig.payeeName && !payeeName) setPayeeName(payoutConfig.payeeName);
-    if (payoutConfig.payeeName && !senderName) setSenderName(payoutConfig.payeeName);
-  }, [payoutConfig, upiId, paypalId, payeeName, senderName]);
+    if (payoutConfig.upiId && !touchedPayoutFieldsRef.current.upiId) {
+      setUpiId((prev) => prev || payoutConfig.upiId || '');
+    }
+    if (payoutConfig.paypalMerchantEmail && !touchedPayoutFieldsRef.current.paypalId) {
+      setPaypalId((prev) => prev || payoutConfig.paypalMerchantEmail || '');
+    }
+    if (payoutConfig.payeeName && !touchedPayoutFieldsRef.current.payeeName) {
+      setPayeeName((prev) => prev || payoutConfig.payeeName || '');
+    }
+    if (payoutConfig.payeeName && !touchedPayoutFieldsRef.current.senderName) {
+      setSenderName((prev) => prev || payoutConfig.payeeName || '');
+    }
+  }, [payoutConfig.upiId, payoutConfig.paypalMerchantEmail, payoutConfig.payeeName]);
 
   const [aiPrompt, setAiPrompt] = useState('');
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
   const [aiStatusMessage, setAiStatusMessage] = useState<string | null>(null);
 
   const [isUpiModalOpen, setIsUpiModalOpen] = useState(false);
-  const [isPaypalSettleOpen, setIsPaypalSettleOpen] = useState(false);
-  const [paypalRefInput, setPaypalRefInput] = useState('');
+  const [isPaypalModalOpen, setIsPaypalModalOpen] = useState(false);
   const [isPreviewOverlayOpen, setIsPreviewOverlayOpen] = useState(false);
   const [embeddedQr, setEmbeddedQr] = useState<string>('');
   const [savedSuccessMsg, setSavedSuccessMsg] = useState<string | null>(null);
+  const [isInitializingOrder, setIsInitializingOrder] = useState(false);
 
   const subtotal = useMemo(() => {
     return items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
@@ -131,22 +152,7 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
     return subtotal - discountTotal + taxTotal;
   }, [subtotal, discountTotal, taxTotal]);
 
-  useEffect(() => {
-    if (paymentRegion !== 'IN') {
-      setEmbeddedQr('');
-      return;
-    }
-    const activeUpi = upiId.trim() || payoutConfig.upiId?.trim() || '';
-    if (!activeUpi) {
-      setEmbeddedQr('');
-      return;
-    }
-    const activePayee = payeeName.trim() || senderName.trim() || payoutConfig.payeeName || 'Billing Desk';
-    const uri = `upi://pay?pa=${encodeURIComponent(activeUpi)}&pn=${encodeURIComponent(activePayee)}&am=${grandTotal.toFixed(2)}&tn=${encodeURIComponent(invoiceNumber)}&cu=INR`;
-    QRCode.toDataURL(uri, { width: 140, margin: 1 })
-      .then((url) => setEmbeddedQr(url))
-      .catch(() => {});
-  }, [paymentRegion, upiId, payeeName, senderName, payoutConfig.upiId, payoutConfig.payeeName, grandTotal, invoiceNumber]);
+  // QR generation handled after draftPaypalCheckoutUrl resolution below
 
   const draftInvoiceObject: Invoice = useMemo(
     () => ({
@@ -218,9 +224,89 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
     ]
   );
 
+  const paymentStatusHook = useInvoicePaymentStatus(draftInvoiceObject, { autoFetchOrder: false });
+
+  const draftPaypalCheckoutUrl = useMemo(
+    () =>
+      resolvePayPalCheckoutUrl({
+        approveUrl: paymentStatusHook.approveUrl,
+        orderId: paymentStatusHook.orderId,
+        paypalEnvironment: payoutConfig.paypalEnvironment,
+        paypalId: paypalId.trim() || payoutConfig.paypalMerchantEmail?.trim() || '',
+        amount: grandTotal,
+        currencyCode: resolveCurrencyCodeForSymbol(currency, paymentRegion),
+        invoiceNumber,
+      }),
+    [
+      paymentStatusHook.approveUrl,
+      paymentStatusHook.orderId,
+      payoutConfig.paypalEnvironment,
+      payoutConfig.paypalMerchantEmail,
+      paypalId,
+      grandTotal,
+      currency,
+      paymentRegion,
+      invoiceNumber,
+    ]
+  );
+
+  useEffect(() => {
+    let active = true;
+    if (paymentRegion === 'IN') {
+      const activeUpi = upiId.trim() || payoutConfig.upiId?.trim() || '';
+      if (!activeUpi) {
+        setEmbeddedQr('');
+        return;
+      }
+      const activePayee = payeeName.trim() || senderName.trim() || payoutConfig.payeeName || 'Billing Desk';
+      const uri = `upi://pay?pa=${encodeURIComponent(activeUpi)}&pn=${encodeURIComponent(activePayee)}&am=${grandTotal.toFixed(2)}&tn=${encodeURIComponent(invoiceNumber)}&cu=INR`;
+      QRCode.toDataURL(uri, { width: 140, margin: 1 })
+        .then((url) => {
+          if (active) setEmbeddedQr(url);
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }
+
+    if (!draftPaypalCheckoutUrl) {
+      setEmbeddedQr('');
+      return;
+    }
+    generatePayPalBrandedQr(draftPaypalCheckoutUrl, 180)
+      .then((url) => {
+        if (active) setEmbeddedQr(url);
+      })
+      .catch(() => {
+        if (active) setEmbeddedQr('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    paymentRegion,
+    upiId,
+    payeeName,
+    senderName,
+    payoutConfig.upiId,
+    payoutConfig.payeeName,
+    grandTotal,
+    invoiceNumber,
+    draftPaypalCheckoutUrl,
+  ]);
+
   const previewHtml = useMemo(
-    () => buildPrintableInvoiceHtml(draftInvoiceObject, embeddedQr, templateStyle, paperFormat, paymentRegion),
-    [draftInvoiceObject, embeddedQr, templateStyle, paperFormat, paymentRegion]
+    () =>
+      buildPrintableInvoiceHtml(
+        draftInvoiceObject,
+        embeddedQr,
+        templateStyle,
+        paperFormat,
+        paymentRegion,
+        draftPaypalCheckoutUrl
+      ),
+    [draftInvoiceObject, embeddedQr, templateStyle, paperFormat, paymentRegion, draftPaypalCheckoutUrl]
   );
 
   const handleIndustryChange = (newIndustry: IndustryTheme) => {
@@ -340,7 +426,11 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
     }
   };
 
-  const handleSaveInvoice = (settlement?: { method: string; upiRef: string }) => {
+  const handleSaveInvoice = async (settlement?: {
+    method: string;
+    upiRef: string;
+    paypalOrderId?: string;
+  }) => {
     if (!senderName.trim() && !clientName.trim() && items.length === 0) {
       setAiStatusMessage('Enter recipient name or add a line item to save this invoice.');
       setTimeout(() => setAiStatusMessage(null), 3000);
@@ -388,6 +478,7 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
       notes,
       upiId: paymentRegion === 'IN' ? upiId || undefined : undefined,
       paypalId: paymentRegion === 'INTL' ? paypalId || undefined : undefined,
+      paypalOrderId: settlement?.paypalOrderId || paymentStatusHook.orderId || undefined,
       paymentRegion,
       payeeName: payeeName || undefined,
       paymentStatus: isSettled ? 'paid' : 'unpaid',
@@ -408,15 +499,31 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
       });
     }
 
+    let initializedOrderId: string | null = null;
+    if (!isSettled && paymentRegion !== 'IN' && grandTotal > 0) {
+      setIsInitializingOrder(true);
+      try {
+        initializedOrderId = await paymentStatusHook.fetchUniqueOrderId(true, created);
+      } finally {
+        setIsInitializingOrder(false);
+      }
+    }
+
+    const enrichedCreated: Invoice = initializedOrderId
+      ? { ...created, paypalOrderId: initializedOrderId }
+      : created;
+
     setSavedSuccessMsg(
       isSettled
         ? '✓ Invoice settled and recorded into your ledger.'
+        : initializedOrderId
+        ? `✓ Invoice saved & PayPal Order ${initializedOrderId} initialized.`
         : '✓ Invoice saved cleanly. Preview, export PDF or collect payment anytime.'
     );
     setTimeout(() => {
       setSavedSuccessMsg(null);
-      if (onSaved) onSaved();
-    }, 800);
+      if (onSaved) onSaved(enrichedCreated);
+    }, 650);
   };
 
   return (
@@ -453,10 +560,11 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
           </button>
           <button
             type="button"
-            onClick={() => handleSaveInvoice()}
-            className="px-6 py-2.5 bg-neutral-900 hover:bg-neutral-800 dark:bg-white dark:hover:bg-neutral-100 text-white dark:text-neutral-900 rounded-xl text-xs font-bold transition-all shadow-sm active:scale-95 cursor-pointer whitespace-nowrap"
+            disabled={isInitializingOrder}
+            onClick={() => void handleSaveInvoice()}
+            className="px-6 py-2.5 bg-neutral-900 hover:bg-neutral-800 dark:bg-white dark:hover:bg-neutral-100 text-white dark:text-neutral-900 rounded-xl text-xs font-bold transition-all shadow-sm active:scale-95 cursor-pointer whitespace-nowrap disabled:opacity-60"
           >
-            Save Invoice
+            {isInitializingOrder ? 'Initializing Order...' : 'Save Invoice'}
           </button>
         </div>
       </header>
@@ -600,7 +708,10 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
             <input
               type="text"
               value={senderName}
-              onChange={(e) => setSenderName(e.target.value)}
+              onChange={(e) => {
+                touchedPayoutFieldsRef.current.senderName = true;
+                setSenderName(e.target.value);
+              }}
               placeholder="Your Name or Store Name"
               className="w-full bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-xl p-3 text-sm font-bold text-neutral-900 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500"
             />
@@ -846,7 +957,10 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
                     <input
                       type="text"
                       value={upiId}
-                      onChange={(e) => setUpiId(e.target.value)}
+                      onChange={(e) => {
+                        touchedPayoutFieldsRef.current.upiId = true;
+                        setUpiId(e.target.value);
+                      }}
                       placeholder="merchant@okhdfcbank"
                       className="w-full mt-0.5 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg px-2.5 py-1 text-xs font-mono font-medium text-neutral-900 dark:text-white"
                     />
@@ -856,7 +970,10 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
                     <input
                       type="text"
                       value={payeeName}
-                      onChange={(e) => setPayeeName(e.target.value)}
+                      onChange={(e) => {
+                        touchedPayoutFieldsRef.current.payeeName = true;
+                        setPayeeName(e.target.value);
+                      }}
                       placeholder="Billing Name"
                       className="w-full mt-0.5 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg px-2.5 py-1 text-xs font-medium text-neutral-900 dark:text-white"
                     />
@@ -868,83 +985,62 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
             <div className="p-5 rounded-2xl bg-neutral-50 dark:bg-neutral-800/60 border border-neutral-200 dark:border-neutral-700 space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <span className="w-8 h-8 rounded-xl bg-[#003087]/10 text-[#003087] dark:text-sky-400 font-bold flex items-center justify-center text-xs">
+                  <span className="w-8 h-8 rounded-xl bg-[#003087] text-white font-extrabold flex items-center justify-center text-[11px] tracking-tight">
                     PP
                   </span>
                   <div>
-                    <h5 className="text-xs font-bold text-neutral-900 dark:text-white">PayPal Settlement Gateway</h5>
-                    <p className="text-[10px] text-neutral-400">PayPal ID embedded on exported PDF &amp; link</p>
+                    <h5 className="text-xs font-bold text-neutral-900 dark:text-white">PayPal Card &amp; QR Gateway</h5>
+                    <p className="text-[10px] text-neutral-400">Embedded directly on printed PDF</p>
                   </div>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setIsPaypalSettleOpen((prev) => !prev)}
+                  onClick={() => setIsPaypalModalOpen(true)}
                   className="px-3 py-1.5 bg-[#003087] hover:bg-[#002569] text-white rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer whitespace-nowrap"
                 >
-                  {isPaypalSettleOpen ? 'Hide Settle' : 'Settle via PayPal'}
+                  Pay using PayPal
                 </button>
               </div>
 
-              <div className="space-y-2.5">
-                <div>
-                  <label className="text-[10px] font-bold text-neutral-400 uppercase font-mono">
-                    Receiver PayPal ID (Email or @handle)
-                  </label>
-                  <input
-                    type="text"
-                    value={paypalId}
-                    onChange={(e) => setPaypalId(e.target.value)}
-                    placeholder="billing@company.com or @handle"
-                    className="w-full mt-0.5 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-mono font-medium text-neutral-900 dark:text-white"
-                  />
+              <div className="flex items-center gap-4">
+                <div className="p-2 bg-white rounded-xl border border-neutral-200/80 shadow-2xs shrink-0">
+                  {embeddedQr ? (
+                    <img src={embeddedQr} alt="PayPal QR" className="w-24 h-24 object-contain" />
+                  ) : (
+                    <div className="w-24 h-24 flex items-center justify-center text-[10px] text-neutral-400">QR</div>
+                  )}
                 </div>
-                <div>
-                  <label className="text-[10px] font-bold text-neutral-400 uppercase font-mono">Beneficiary Name</label>
-                  <input
-                    type="text"
-                    value={payeeName}
-                    onChange={(e) => setPayeeName(e.target.value)}
-                    placeholder="Account / Studio Name"
-                    className="w-full mt-0.5 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg px-3 py-1.5 text-xs font-medium text-neutral-900 dark:text-white"
-                  />
-                </div>
-              </div>
-
-              {isPaypalSettleOpen && (
-                <div className="p-3 rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="text-neutral-500">
-                      Amount due: <strong className="font-mono text-neutral-900 dark:text-white">{grandTotal.toFixed(2)} {currency}</strong>
-                    </span>
-                    {paypalId.trim() && (
-                      <a
-                        href={`https://www.paypal.com/cgi-bin/webscr?cmd=_xclick&business=${encodeURIComponent(paypalId.trim())}&amount=${grandTotal.toFixed(2)}&currency_code=${currency === '€' ? 'EUR' : currency === '£' ? 'GBP' : 'USD'}&item_name=${encodeURIComponent(`Invoice ${invoiceNumber}`)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-xs font-bold text-[#003087] dark:text-sky-400 hover:underline"
-                      >
-                        Open PayPal Checkout &rarr;
-                      </a>
-                    )}
-                  </div>
-                  <div className="flex gap-2">
+                <div className="flex-1 space-y-2">
+                  <div>
+                    <label className="text-[10px] font-bold text-neutral-400 uppercase font-mono">
+                      Receiver PayPal ID (Email or @handle)
+                    </label>
                     <input
                       type="text"
-                      value={paypalRefInput}
-                      onChange={(e) => setPaypalRefInput(e.target.value)}
-                      placeholder="PayPal Transaction ID (e.g. 9AB12345CD)"
-                      className="flex-1 bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                      value={paypalId}
+                      onChange={(e) => {
+                        touchedPayoutFieldsRef.current.paypalId = true;
+                        setPaypalId(e.target.value);
+                      }}
+                      placeholder="billing@company.com or @handle"
+                      className="w-full mt-0.5 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg px-2.5 py-1 text-xs font-mono font-medium text-neutral-900 dark:text-white"
                     />
-                    <button
-                      type="button"
-                      onClick={() => handleSaveInvoice({ method: 'PAYPAL', upiRef: paypalRefInput.trim() || paypalId.trim() })}
-                      className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
-                    >
-                      Save &amp; Mark Paid
-                    </button>
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-neutral-400 uppercase font-mono">Payee Name</label>
+                    <input
+                      type="text"
+                      value={payeeName}
+                      onChange={(e) => {
+                        touchedPayoutFieldsRef.current.payeeName = true;
+                        setPayeeName(e.target.value);
+                      }}
+                      placeholder="Billing Name"
+                      className="w-full mt-0.5 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg px-2.5 py-1 text-xs font-medium text-neutral-900 dark:text-white"
+                    />
                   </div>
                 </div>
-              )}
+              </div>
             </div>
           )}
 
@@ -1089,6 +1185,55 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
           invoiceNumber={invoiceNumber}
           onPaymentSuccess={(method, upiRef) => {
             handleSaveInvoice({ method, upiRef });
+          }}
+        />
+      )}
+
+      {/* PayPal Payment Modal (International) */}
+      {isPaypalModalOpen && (
+        <PayPalPaymentModal
+          isOpen={isPaypalModalOpen}
+          onClose={() => setIsPaypalModalOpen(false)}
+          invoice={draftInvoiceObject}
+          externalPaymentStatus={paymentStatusHook}
+          onPayeeChange={(nextPaypalId, nextPayeeName) => {
+            touchedPayoutFieldsRef.current.paypalId = true;
+            touchedPayoutFieldsRef.current.payeeName = true;
+            setPaypalId(nextPaypalId);
+            setPayeeName(nextPayeeName);
+          }}
+          onApplyQuickAmount={(amt) => {
+            setItems((prev) =>
+              prev.length > 0
+                ? prev.map((it, idx) =>
+                    idx === 0
+                      ? {
+                          ...it,
+                          quantity: Math.max(1, Number(it.quantity) || 1),
+                          unitPrice: amt,
+                          total: Math.round(Math.max(1, Number(it.quantity) || 1) * amt * 100) / 100,
+                        }
+                      : it
+                  )
+                : [
+                    {
+                      id: 'item-' + Date.now().toString(),
+                      description: clientName ? `Services for ${clientName}` : 'Consulting / Service Fee',
+                      quantity: 1,
+                      unitPrice: amt,
+                      discountPercent: 0,
+                      taxPercent: 0,
+                      total: amt,
+                    },
+                  ]
+            );
+          }}
+          onPaymentSuccess={(method, refCode, ppOrderId) => {
+            void handleSaveInvoice({
+              method,
+              upiRef: refCode,
+              paypalOrderId: ppOrderId,
+            });
           }}
         />
       )}

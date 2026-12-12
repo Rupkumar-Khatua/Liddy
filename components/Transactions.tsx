@@ -6,6 +6,7 @@ import { InvoicesHub } from './InvoicesHub';
 import TransactionModal from './TransactionModal';
 import { ICONS } from '../constants';
 import { Transaction } from '../types';
+import { GLOBAL_CURRENCY_OPTIONS } from '../utils/financeMath';
 
 type ActiveTab = 'LIST' | 'INVOICE';
 type InvoiceSubView = 'HUB' | 'CREATE' | 'SCAN_BILL';
@@ -38,12 +39,14 @@ const Transactions: React.FC<TransactionsProps> = ({
     clearAllTransactions,
     formatAmount,
     currencySymbol,
+    setCurrencySymbol,
     paymentRegion,
   } = useFinMind();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>(initialTab);
   const [invoiceSubView, setInvoiceSubView] = useState<InvoiceSubView>(initialInvoiceView);
   const [selectedTransaction, setSelectedTransaction] = useState<Transaction | null>(null);
+  const [lastGeneratedInvoiceId, setLastGeneratedInvoiceId] = useState<string | null>(null);
 
   React.useEffect(() => {
     setActiveTab(initialTab);
@@ -182,7 +185,10 @@ const Transactions: React.FC<TransactionsProps> = ({
     return (
       <div className="space-y-6 animate-enter">
         {/* Clean Swiss Invoice Workspace Header & Unified 3-Mode Switcher */}
-        <div className="rounded-3xl border border-[#E5E5E5] dark:border-neutral-800 bg-white dark:bg-neutral-900 p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div
+          className="no-print rounded-3xl border border-[#E5E5E5] dark:border-neutral-800 bg-white dark:bg-neutral-900 p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+          data-non-essential="true"
+        >
           <div>
             <p className="text-[11px] font-mono uppercase tracking-[0.16em] text-neutral-500 font-semibold">
               Invoicing &amp; Paper-to-Digital Studio
@@ -226,7 +232,10 @@ const Transactions: React.FC<TransactionsProps> = ({
 
         {invoiceSubView === 'CREATE' && (
           <InvoiceGenerator
-            onSaved={() => setInvoiceSubView('HUB')}
+            onSaved={(created) => {
+              if (created?.id) setLastGeneratedInvoiceId(created.id);
+              setInvoiceSubView('HUB');
+            }}
             onCancel={() => setInvoiceSubView('HUB')}
           />
         )}
@@ -243,6 +252,8 @@ const Transactions: React.FC<TransactionsProps> = ({
           <InvoicesHub
             onCreateNew={() => setInvoiceSubView('CREATE')}
             onScanPaperBill={() => setInvoiceSubView('SCAN_BILL')}
+            initialSelectedInvoiceId={lastGeneratedInvoiceId}
+            onConsumeSelectedInvoiceId={() => setLastGeneratedInvoiceId(null)}
           />
         )}
       </div>
@@ -266,6 +277,19 @@ const Transactions: React.FC<TransactionsProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <select
+            aria-label="Daily Expenses Currency"
+            value={currencySymbol}
+            onChange={(e) => setCurrencySymbol(e.target.value)}
+            className="px-3 py-2.5 rounded-xl border border-[#E5E5E5] dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs font-bold text-neutral-800 dark:text-neutral-200 outline-none cursor-pointer"
+          >
+            {GLOBAL_CURRENCY_OPTIONS.map((c) => (
+              <option key={c.code} value={c.symbol}>
+                {c.code} ({c.symbol})
+              </option>
+            ))}
+          </select>
+
           <button
             type="button"
             onClick={() => setIsAddExpenseOpen((p) => !p)}
@@ -319,16 +343,30 @@ const Transactions: React.FC<TransactionsProps> = ({
               <label className="text-[10px] font-mono uppercase text-neutral-500 font-bold">
                 Amount ({currencySymbol}) *
               </label>
-              <input
-                type="number"
-                required
-                step="0.01"
-                min="0.01"
-                value={newAmount}
-                onChange={(e) => setNewAmount(e.target.value)}
-                placeholder="0.00"
-                className="w-full mt-1 bg-[#FAFAFA] dark:bg-neutral-800 border border-[#E5E5E5] dark:border-neutral-700 rounded-xl px-3 py-2 text-xs font-mono font-bold outline-none"
-              />
+              <div className="flex gap-1.5 mt-1">
+                <select
+                  aria-label="Expense Currency"
+                  value={currencySymbol}
+                  onChange={(e) => setCurrencySymbol(e.target.value)}
+                  className="bg-[#FAFAFA] dark:bg-neutral-800 border border-[#E5E5E5] dark:border-neutral-700 rounded-xl px-2 py-2 text-xs font-bold outline-none cursor-pointer shrink-0"
+                >
+                  {GLOBAL_CURRENCY_OPTIONS.map((c) => (
+                    <option key={c.code} value={c.symbol}>
+                      {c.code} ({c.symbol})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  required
+                  step="0.01"
+                  min="0.01"
+                  value={newAmount}
+                  onChange={(e) => setNewAmount(e.target.value)}
+                  placeholder="0.00"
+                  className="w-full min-w-0 bg-[#FAFAFA] dark:bg-neutral-800 border border-[#E5E5E5] dark:border-neutral-700 rounded-xl px-3 py-2 text-xs font-mono font-bold outline-none"
+                />
+              </div>
             </div>
             <div>
               <label className="text-[10px] font-mono uppercase text-neutral-500 font-bold">Category</label>
@@ -363,9 +401,15 @@ const Transactions: React.FC<TransactionsProps> = ({
                 className="w-full mt-1 bg-[#FAFAFA] dark:bg-neutral-800 border border-[#E5E5E5] dark:border-neutral-700 rounded-xl px-3 py-2 text-xs font-semibold outline-none"
               >
                 {paymentRegion === 'IN' ? (
-                  <option value="UPI">UPI</option>
+                  <>
+                    <option value="UPI">UPI</option>
+                    <option value="PAYPAL">PayPal</option>
+                  </>
                 ) : (
-                  <option value="PAYPAL">PayPal</option>
+                  <>
+                    <option value="PAYPAL">PayPal</option>
+                    <option value="UPI">UPI</option>
+                  </>
                 )}
                 <option value="CARD">Card</option>
                 <option value="CASH">Cash</option>
@@ -500,9 +544,15 @@ const Transactions: React.FC<TransactionsProps> = ({
             >
               <option value="All">All Methods</option>
               {paymentRegion === 'IN' ? (
-                <option value="UPI">UPI</option>
+                <>
+                  <option value="UPI">UPI</option>
+                  <option value="PAYPAL">PayPal</option>
+                </>
               ) : (
-                <option value="PAYPAL">PayPal</option>
+                <>
+                  <option value="PAYPAL">PayPal</option>
+                  <option value="UPI">UPI</option>
+                </>
               )}
               <option value="CARD">Card</option>
               <option value="CASH">Cash</option>

@@ -4,6 +4,7 @@ import { ListedCompany } from '../types';
 import { CompanyLogo } from './CompanyLogos';
 import { useFinMind } from '../context/FinMindContext';
 import { useTranslationSync } from '../services/localization';
+import { acquireBodyScrollLock } from '../utils/scrollLock';
 
 interface CompanyDetailModalProps {
   company: ListedCompany | null;
@@ -19,11 +20,7 @@ export const CompanyDetailModal: React.FC<CompanyDetailModalProps> = ({ company,
   // Lock body scroll when modal is open to ensure clean viewport presentation
   useEffect(() => {
     if (company) {
-      const originalOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = originalOverflow;
-      };
+      return acquireBodyScrollLock();
     }
   }, [company]);
 

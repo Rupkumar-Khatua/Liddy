@@ -1,21 +1,20 @@
 import React from 'react';
+import { cleanGeneratedText, cleanReportLine } from '../utils/textClean';
 
 interface FormattedMessageProps {
   text: string;
   className?: string;
 }
 
-// Parses inline bold, italic, inline code, and clean text
+// Parses paired inline emphasis or code while guaranteeing zero stray asterisks ever appear in rendered UI
 const renderInlineContent = (content: string): React.ReactNode[] => {
-  // Regex to split on bold (**text**), inline code (`code`), or italic (*text*)
-  const tokens = content.split(/(\*\*[^*]+?\*\*|`[^`]+?`|\*[^*]+?\*)/g);
+  const tokens = content.split(/(\*\*[^*]+?\*\*|`[^`]+?`|\*[^*\s][^*]*?\*)/g);
 
   return tokens.map((token, idx) => {
     if (!token) return null;
 
-    // Bold: **text**
     if (token.startsWith('**') && token.endsWith('**') && token.length >= 4) {
-      const boldText = token.slice(2, -2);
+      const boldText = token.slice(2, -2).replace(/\*/g, '');
       return (
         <strong key={idx} className="font-bold text-neutral-900 dark:text-white">
           {boldText}
@@ -23,12 +22,11 @@ const renderInlineContent = (content: string): React.ReactNode[] => {
       );
     }
 
-    // Inline code / metric: `code`
     if (token.startsWith('`') && token.endsWith('`') && token.length >= 2) {
-      const codeText = token.slice(1, -1);
+      const codeText = token.slice(1, -1).replace(/\*/g, '');
       return (
-        <code 
-          key={idx} 
+        <code
+          key={idx}
           className="font-mono text-xs px-1.5 py-0.5 rounded-md bg-neutral-100 dark:bg-neutral-800 text-indigo-600 dark:text-indigo-400 font-semibold"
         >
           {codeText}
@@ -36,9 +34,8 @@ const renderInlineContent = (content: string): React.ReactNode[] => {
       );
     }
 
-    // Italic: *text*
     if (token.startsWith('*') && token.endsWith('*') && token.length >= 2) {
-      const italicText = token.slice(1, -1);
+      const italicText = token.slice(1, -1).replace(/\*/g, '');
       return (
         <em key={idx} className="italic text-neutral-700 dark:text-neutral-300">
           {italicText}
@@ -46,17 +43,16 @@ const renderInlineContent = (content: string): React.ReactNode[] => {
       );
     }
 
-    // Clean any stray asterisks or hashes
-    const cleaned = token.replace(/^\*+\s*/, '').replace(/\*+$/, '');
-    return <span key={idx}>{cleaned}</span>;
+    const cleaned = token.replace(/\*/g, '');
+    return cleaned ? <span key={idx}>{cleaned}</span> : null;
   });
 };
 
 export const FormattedMessage: React.FC<FormattedMessageProps> = ({ text, className = '' }) => {
   if (!text) return null;
 
-  // Split into lines to parse markdown blocks
-  const lines = text.split('\n');
+  const cleanedText = cleanGeneratedText(text);
+  const lines = cleanedText.split('\n');
   const elements: React.ReactNode[] = [];
   let tableRows: string[] = [];
   let inCodeBlock = false;
@@ -86,14 +82,13 @@ export const FormattedMessage: React.FC<FormattedMessageProps> = ({ text, classN
 
   const flushTable = () => {
     if (tableRows.length >= 2) {
-      // Parse markdown table
       const headerLine = tableRows[0];
-      const dataLines = tableRows.slice(1).filter(r => !/^[|\s-:]+$/.test(r.trim()));
+      const dataLines = tableRows.slice(1).filter((r) => !/^[|\s-:]+$/.test(r.trim()));
 
       const parseRow = (rowStr: string) =>
         rowStr
           .split('|')
-          .map(c => c.trim())
+          .map((c) => cleanReportLine(c))
           .filter((_, i, arr) => i > 0 && i < arr.length - 1);
 
       const headers = parseRow(headerLine);
@@ -117,8 +112,8 @@ export const FormattedMessage: React.FC<FormattedMessageProps> = ({ text, classN
                   {row.map((cell, ci) => {
                     const isNumeric = /^[$€₹£]?\s*[-+]?[0-9,.]+%?$/.test(cell.trim());
                     return (
-                      <td 
-                        key={ci} 
+                      <td
+                        key={ci}
                         className={`px-3.5 py-2 text-neutral-800 dark:text-neutral-200 ${
                           isNumeric ? 'font-mono tabular-nums text-right font-medium' : ''
                         }`}
@@ -141,7 +136,6 @@ export const FormattedMessage: React.FC<FormattedMessageProps> = ({ text, classN
     const rawLine = lines[i];
     const line = rawLine.trim();
 
-    // 1. Triple backtick code block boundary
     if (line.startsWith('```')) {
       flushList();
       flushTable();
@@ -164,7 +158,6 @@ export const FormattedMessage: React.FC<FormattedMessageProps> = ({ text, classN
       continue;
     }
 
-    // 2. Table row detection
     if (line.startsWith('|') && line.endsWith('|')) {
       flushList();
       tableRows.push(line);
@@ -173,11 +166,10 @@ export const FormattedMessage: React.FC<FormattedMessageProps> = ({ text, classN
       flushTable();
     }
 
-    // 3. Headers (# H1, ## H2, ### H3, #### H4)
     if (line.startsWith('#')) {
       flushList();
       const level = line.match(/^#+/)?.[0].length || 1;
-      const titleText = line.replace(/^#+\s*/, '').trim();
+      const titleText = cleanReportLine(line.replace(/^#+\s*/, ''));
 
       if (level === 1) {
         elements.push(
@@ -202,45 +194,45 @@ export const FormattedMessage: React.FC<FormattedMessageProps> = ({ text, classN
       continue;
     }
 
-    // 4. Bullet list items (* item or - item)
-    if (/^[-*]\s+/.test(line)) {
+    if (/^[-*•·]\s+/.test(line)) {
       if (currentListType !== 'ul') {
         flushList();
         currentListType = 'ul';
       }
-      const itemText = line.replace(/^[-*]\s+/, '').trim();
-      currentListItems.push(
-        <li key={`li-${i}`} className="text-sm leading-relaxed text-neutral-800 dark:text-neutral-200">
-          {renderInlineContent(itemText)}
-        </li>
-      );
+      const itemText = cleanReportLine(line.replace(/^[-*•·]+\s+/, ''));
+      if (itemText) {
+        currentListItems.push(
+          <li key={`li-${i}`} className="text-sm leading-relaxed text-neutral-800 dark:text-neutral-200">
+            {renderInlineContent(itemText)}
+          </li>
+        );
+      }
       continue;
     }
 
-    // 5. Numbered list items (1. item)
     if (/^\d+\.\s+/.test(line)) {
       if (currentListType !== 'ol') {
         flushList();
         currentListType = 'ol';
       }
-      const itemText = line.replace(/^\d+\.\s+/, '').trim();
-      currentListItems.push(
-        <li key={`li-${i}`} className="text-sm leading-relaxed text-neutral-800 dark:text-neutral-200">
-          {renderInlineContent(itemText)}
-        </li>
-      );
+      const itemText = cleanReportLine(line.replace(/^\d+\.\s+/, ''));
+      if (itemText) {
+        currentListItems.push(
+          <li key={`li-${i}`} className="text-sm leading-relaxed text-neutral-800 dark:text-neutral-200">
+            {renderInlineContent(itemText)}
+          </li>
+        );
+      }
       continue;
     }
 
-    // Not a list line -> flush any open list
     flushList();
 
-    // 6. Blockquote or Callout (> text)
     if (line.startsWith('>')) {
-      const quoteText = line.replace(/^>\s*/, '').trim();
+      const quoteText = cleanReportLine(line.replace(/^>\s*/, ''));
       elements.push(
-        <div 
-          key={`quote-${i}`} 
+        <div
+          key={`quote-${i}`}
           className="my-2.5 p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border-l-2 border-indigo-500 text-xs sm:text-sm text-indigo-950 dark:text-indigo-200 font-medium"
         >
           {renderInlineContent(quoteText)}
@@ -249,7 +241,6 @@ export const FormattedMessage: React.FC<FormattedMessageProps> = ({ text, classN
       continue;
     }
 
-    // 7. Divider line (--- or ***)
     if (/^[-*_]{3,}$/.test(line)) {
       elements.push(
         <hr key={`hr-${i}`} className="my-3 border-neutral-200 dark:border-neutral-800" />
@@ -257,13 +248,11 @@ export const FormattedMessage: React.FC<FormattedMessageProps> = ({ text, classN
       continue;
     }
 
-    // 8. Empty lines
     if (!line) {
       elements.push(<div key={`sp-${i}`} className="h-1.5" />);
       continue;
     }
 
-    // 9. Standard paragraph
     elements.push(
       <p key={`p-${i}`} className="text-sm leading-relaxed text-neutral-800 dark:text-neutral-200 font-normal">
         {renderInlineContent(line)}

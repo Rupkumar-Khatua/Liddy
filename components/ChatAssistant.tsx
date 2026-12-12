@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { acquireBodyScrollLock, forceResetBodyScrollLock } from '../utils/scrollLock';
 import {
   ResponsiveContainer,
   BarChart,
@@ -26,7 +27,19 @@ import {
   serverTimestamp,
   Timestamp,
 } from 'firebase/firestore';
-import { auth, db, OperationType, handleFirestoreError } from '../firebase';
+import {
+  auth,
+  db,
+  OperationType,
+  handleFirestoreError,
+  connectGoogleWorkspace,
+  disconnectGoogleWorkspace,
+  getWorkspaceAccessToken,
+  getWorkspaceConnectedEmail,
+  hasWorkspaceAccessToken,
+  testGoogleWorkspaceConnector,
+  fetchGoogleWorkspaceContext,
+} from '../firebase';
 import {
   ChatMessage,
   ChatSessionRecord,
@@ -35,6 +48,7 @@ import {
   AgentPdfReportSpec,
   AiSkillRecord,
   McpConnectorRecord,
+  McpConnectorDiagnostic,
   SkillsShCatalogItem,
 } from '../types';
 import {
@@ -46,15 +60,15 @@ import {
 import {
   buildDefaultSkills,
   buildDefaultConnectors,
-  MCP_CONNECTOR_TEMPLATES,
 } from '../services/agentExtensionsData';
 import { AgentStudioDrawers, AgentStudioDrawerMode } from './AgentStudioDrawers';
 import { triggerFileDownload } from '../services/emailReceiptService';
 import { downloadAgentPdfReport } from '../utils/agentPdfBuilder';
-import LiveAdvisor from './LiveAdvisor';
 import { Logo } from './Logo';
 import { useFinMind } from '../context/FinMindContext';
+import { useVoiceOrchestrator } from '../context/VoiceContext';
 import { FormattedMessage } from './FormattedMessage';
+import { cleanGeneratedText, cleanReportLine } from '../utils/textClean';
 
 const LOCAL_CHAT_SESSIONS_KEY = 'liddy_chat_sessions_v1';
 const LOCAL_SKILLS_KEY = 'liddy_ai_skills_v1';
@@ -149,7 +163,7 @@ function createWelcomeMessage(): ChatMessageExtended {
   return {
     id: `welcome_${Date.now()}`,
     role: 'model',
-    text: 'Hello, I am Liddy. Ask me about your spending, cashflow, or portfolio — or switch to **Agent Mode** and upload a bill PDF or CSV to generate inline analytics charts, a CSV dashboard file, and an executive PDF report.',
+    text: 'Hello. Ask about your spending, cashflow, or portfolio — or switch to Agent Mode and upload a bill PDF or CSV to generate inline analytics charts, a CSV dashboard file, and an executive PDF report.',
     timestamp: new Date(),
   };
 }
@@ -180,8 +194,8 @@ function serializeMessagesForStorage(
   return msgs.slice(-80).map((m) => {
     const safeCsv = m.csvExport
       ? {
-          filename: String(m.csvExport.filename || 'liddy-dashboard.csv').slice(0, 120),
-          title: String(m.csvExport.title || 'CSV Dashboard').slice(0, 160),
+          filename: String(m.csvExport.filename || 'financial-dashboard.csv').slice(0, 120),
+          title: cleanReportLine(m.csvExport.title || 'CSV Dashboard').slice(0, 160),
           headers: (m.csvExport.headers || []).slice(0, 16),
           rows: (m.csvExport.rows || []).slice(0, 80),
           csvContent: String(m.csvExport.csvContent || '').slice(0, 120000),
@@ -213,10 +227,19 @@ function hydrateSessionMessages(
   if (!Array.isArray(rawMsgs) || rawMsgs.length === 0) {
     return [createWelcomeMessage()];
   }
-  return rawMsgs.map((m) => ({
-    ...m,
-    timestamp: new Date(m.timestamp || Date.now()),
-  }));
+  const valid = rawMsgs
+    .filter((m): m is NonNullable<typeof m> => Boolean(m && typeof m === 'object'))
+    .map((m, idx) => {
+      const parsedDate = m.timestamp ? new Date(m.timestamp) : new Date();
+      return {
+        ...m,
+        id: String(m.id || `msg_${Date.now()}_${idx}`),
+        role: (m.role === 'user' ? 'user' : 'model') as 'user' | 'model',
+        text: String(m.text || ''),
+        timestamp: Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate,
+      };
+    });
+  return valid.length > 0 ? valid : [createWelcomeMessage()];
 }
 
 function deriveSessionTitle(msgs: ChatMessageExtended[]): string {
@@ -261,18 +284,22 @@ const AgentChartCard: React.FC<{ spec: AgentChartSpec; fallbackCurrency: string 
   spec,
   fallbackCurrency,
 }) => {
-  const cur = spec.currencySymbol ?? fallbackCurrency;
+  const cur = spec?.currencySymbol ?? fallbackCurrency;
+  const safeGradId = useMemo(
+    () => `grad_${String(spec?.id || 'chart').replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+    [spec?.id]
+  );
   const chartData = useMemo(
     () =>
-      (spec.data || []).map((d) => ({
-        name: String(d.label || '').slice(0, 22),
-        value: Number(d.value) || 0,
-        secondaryValue: d.secondaryValue !== undefined ? Number(d.secondaryValue) || 0 : undefined,
+      (Array.isArray(spec?.data) ? spec.data : []).map((d) => ({
+        name: String(d?.label || '').slice(0, 22),
+        value: Number(d?.value) || 0,
+        secondaryValue: d?.secondaryValue !== undefined ? Number(d.secondaryValue) || 0 : undefined,
       })),
-    [spec.data]
+    [spec?.data]
   );
 
-  if (chartData.length === 0) return null;
+  if (!spec || chartData.length === 0) return null;
 
   return (
     <div className="rounded-2xl border border-[#E5E5E5] dark:border-neutral-800 bg-[#FAFAFA] dark:bg-neutral-950/70 p-4">
@@ -292,8 +319,8 @@ const AgentChartCard: React.FC<{ spec: AgentChartSpec; fallbackCurrency: string 
         </span>
       </div>
 
-      <div className="w-full h-56">
-        <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+      <div className="w-full h-56 min-h-[224px]">
+        <ResponsiveContainer width="100%" height={224} minWidth={0}>
           {spec.chartType === 'pie' ? (
             <PieChart>
               <Pie
@@ -324,7 +351,7 @@ const AgentChartCard: React.FC<{ spec: AgentChartSpec; fallbackCurrency: string 
           ) : spec.chartType === 'trend' ? (
             <AreaChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}>
               <defs>
-                <linearGradient id={`grad_${spec.id}`} x1="0" y1="0" x2="0" y2="1">
+                <linearGradient id={safeGradId} x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor="#2563EB" stopOpacity={0.28} />
                   <stop offset="95%" stopColor="#2563EB" stopOpacity={0.02} />
                 </linearGradient>
@@ -348,7 +375,7 @@ const AgentChartCard: React.FC<{ spec: AgentChartSpec; fallbackCurrency: string 
                 stroke="#2563EB"
                 strokeWidth={2}
                 fillOpacity={1}
-                fill={`url(#grad_${spec.id})`}
+                fill={`url(#${safeGradId})`}
               />
             </AreaChart>
           ) : (
@@ -493,12 +520,17 @@ const AgentPdfCard: React.FC<{ spec: AgentPdfReportSpec }> = ({ spec }) => {
               PDF BRIEF
             </span>
             <h4 className="text-xs font-bold text-neutral-900 dark:text-white truncate">
-              {spec.title}
+              {cleanReportLine(spec.title) || 'Executive Financial Report'}
             </h4>
+            {spec.watermarked && (
+              <span className="text-[10px] font-mono uppercase font-bold px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                Preview
+              </span>
+            )}
           </div>
-          {spec.subtitle && (
+          {spec.subtitle && cleanReportLine(spec.subtitle) && (
             <p className="text-[11px] text-neutral-500 dark:text-neutral-400 mt-1">
-              {spec.subtitle}
+              {cleanReportLine(spec.subtitle)}
             </p>
           )}
           <p className="text-[11px] font-mono text-neutral-400 mt-1 tabular-nums">
@@ -542,7 +574,7 @@ const AgentPdfCard: React.FC<{ spec: AgentPdfReportSpec }> = ({ spec }) => {
 const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false }) => {
   const {
     currentUser,
-    trackEngagement,
+    consumeFeatureRun,
     transactions,
     invoices,
     watchlist,
@@ -551,6 +583,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
     currencySymbol,
     applyAgentLedgerOperations,
   } = useFinMind();
+  const { openVoiceMode } = useVoiceOrchestrator();
 
   const [activeSessionId, setActiveSessionId] = useState<string>(() => createSessionId());
   const [sessions, setSessions] = useState<ChatSessionRecord[]>([]);
@@ -561,20 +594,36 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
   const [messages, setMessages] = useState<ChatMessageExtended[]>(() => [createWelcomeMessage()]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [isVoiceMode, setIsVoiceMode] = useState(initialVoiceMode);
+  const initialVoiceTriggeredRef = useRef(false);
   const [activeMode, setActiveMode] = useState<AgentMode>('chat');
   const [isModeDropdownOpen, setIsModeDropdownOpen] = useState(false);
   const [attachment, setAttachment] = useState<AgentAttachment | null>(null);
 
-  // Studio Drawer State & Extensions (Skills & MCP Connectors)
+  useEffect(() => {
+    if (initialVoiceMode && !initialVoiceTriggeredRef.current) {
+      initialVoiceTriggeredRef.current = true;
+      openVoiceMode({ expanded: true });
+    }
+  }, [initialVoiceMode, openVoiceMode]);
+
+  // Studio Drawer State & Extensions (Skills & Connectors)
   const [studioDrawer, setStudioDrawer] = useState<AgentStudioDrawerMode>('none');
   const [aiSkills, setAiSkills] = useState<AiSkillRecord[]>(() => buildDefaultSkills('guest'));
   const [mcpConnectors, setMcpConnectors] = useState<McpConnectorRecord[]>(() =>
     buildDefaultConnectors('guest')
   );
+  const [workspaceConnected, setWorkspaceConnected] = useState<boolean>(() =>
+    hasWorkspaceAccessToken()
+  );
+  const [workspaceEmail, setWorkspaceEmail] = useState<string>(
+    () => getWorkspaceConnectedEmail() || ''
+  );
+  const [connectingWorkspace, setConnectingWorkspace] = useState<boolean>(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const modeDropdownRef = useRef<HTMLDivElement>(null);
+  const chatInputRef = useRef<HTMLInputElement>(null);
+  const pickerMenuRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const isInitialMount = useRef(true);
@@ -582,6 +631,25 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
   const persistedSkillIdsRef = useRef<Set<string>>(new Set());
   const persistedConnectorIdsRef = useRef<Set<string>>(new Set());
   const seededExtensionsUidRef = useRef<string | null>(null);
+
+  const [commandPicker, setCommandPicker] = useState<{
+    trigger: '/' | '@';
+    query: string;
+    startIdx: number;
+    endIdx: number;
+  } | null>(null);
+  const [pickerHighlightIdx, setPickerHighlightIdx] = useState<number>(0);
+
+  useEffect(() => {
+    if (!mobileSidebarOpen) return;
+    return acquireBodyScrollLock();
+  }, [mobileSidebarOpen]);
+
+  useEffect(() => {
+    return () => {
+      forceResetBodyScrollLock();
+    };
+  }, []);
 
   const authenticatedUid =
     currentUser?.uid &&
@@ -599,7 +667,19 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
         if (raw) {
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed)) {
-            setSessions(parsed);
+            const safeSessions: ChatSessionRecord[] = parsed
+              .filter((s: any) => s && typeof s === 'object' && typeof s.sessionId === 'string')
+              .map((s: any) => ({
+                sessionId: String(s.sessionId),
+                userId: String(s.userId || 'guest'),
+                title: String(s.title || 'Financial Advisory'),
+                mode: (['chat', 'agent', 'ocr', 'web'].includes(s.mode) ? s.mode : 'chat') as AgentMode,
+                preview: typeof s.preview === 'string' ? s.preview : '',
+                messages: Array.isArray(s.messages) ? s.messages : [],
+                createdAt: typeof s.createdAt === 'string' ? s.createdAt : new Date().toISOString(),
+                updatedAt: typeof s.updatedAt === 'string' ? s.updatedAt : new Date().toISOString(),
+              }));
+            setSessions(safeSessions);
             return;
           }
         }
@@ -611,41 +691,45 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
     }
 
     const sessionsPath = `users/${authenticatedUid}/chat_sessions`;
-    const q = query(
-      collection(db, 'users', authenticatedUid, 'chat_sessions'),
-      orderBy('updatedAt', 'desc'),
-      limit(40)
-    );
+    try {
+      const q = query(
+        collection(db, 'users', authenticatedUid, 'chat_sessions'),
+        orderBy('updatedAt', 'desc'),
+        limit(40)
+      );
 
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const loaded: ChatSessionRecord[] = [];
-        const ids = new Set<string>();
-        snapshot.forEach((docSnap) => {
-          const d = docSnap.data();
-          const id = String(d.sessionId || docSnap.id);
-          ids.add(id);
-          loaded.push({
-            sessionId: id,
-            userId: String(d.userId || authenticatedUid),
-            title: String(d.title || 'Financial Advisory'),
-            mode: (['chat', 'agent', 'ocr', 'web'].includes(d.mode) ? d.mode : 'chat') as AgentMode,
-            preview: typeof d.preview === 'string' ? d.preview : '',
-            messages: Array.isArray(d.messages) ? d.messages : [],
-            createdAt: toIsoString(d.createdAt),
-            updatedAt: toIsoString(d.updatedAt),
+      const unsubscribe = onSnapshot(
+        q,
+        (snapshot) => {
+          const loaded: ChatSessionRecord[] = [];
+          const ids = new Set<string>();
+          snapshot.forEach((docSnap) => {
+            const d = docSnap.data();
+            const id = String(d.sessionId || docSnap.id);
+            ids.add(id);
+            loaded.push({
+              sessionId: id,
+              userId: String(d.userId || authenticatedUid),
+              title: String(d.title || 'Financial Advisory'),
+              mode: (['chat', 'agent', 'ocr', 'web'].includes(d.mode) ? d.mode : 'chat') as AgentMode,
+              preview: typeof d.preview === 'string' ? d.preview : '',
+              messages: Array.isArray(d.messages) ? d.messages : [],
+              createdAt: toIsoString(d.createdAt),
+              updatedAt: toIsoString(d.updatedAt),
+            });
           });
-        });
-        persistedFirestoreIdsRef.current = ids;
-        setSessions(loaded);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, sessionsPath);
-      }
-    );
+          persistedFirestoreIdsRef.current = ids;
+          setSessions(loaded);
+        },
+        (error) => {
+          console.warn('Firestore sessions listener error:', sessionsPath, error);
+        }
+      );
 
-    return () => unsubscribe();
+      return () => unsubscribe();
+    } catch (err) {
+      console.warn('Could not attach sessions listener:', sessionsPath, err);
+    }
   }, [authenticatedUid]);
 
   // Subscribe & sync AI Skills + MCP Connectors (Firestore for signed-in users, localStorage for guests)
@@ -668,13 +752,31 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
         if (rawConns) {
           const parsed = JSON.parse(rawConns);
           if (Array.isArray(parsed)) {
-            const cleaned = parsed.filter(
-              (c: any) =>
-                c &&
-                c.providerType !== 'builtin' &&
-                !String(c.connectorId || '').startsWith('mcp_liddy_') &&
-                c.connectorId !== 'mcp_cat_workspace'
-            );
+            const hasLiveToken = hasWorkspaceAccessToken();
+            const liveEmail = getWorkspaceConnectedEmail() || '';
+            const cleaned = parsed
+              .filter(
+                (c: any) =>
+                  c &&
+                  c.providerType !== 'builtin' &&
+                  c.providerType !== 'catalog' &&
+                  !String(c.connectorId || '').startsWith('mcp_liddy_') &&
+                  !String(c.connectorId || '').startsWith('mcp_cat_')
+              )
+              .map((c: any) => {
+                if (c.providerType === 'oauth' || c.transport === 'oauth') {
+                  return {
+                    ...c,
+                    providerType: 'oauth' as const,
+                    transport: 'oauth' as const,
+                    authType: 'oauth' as const,
+                    status: hasLiveToken ? ('connected' as const) : ('disconnected' as const),
+                    enabled: hasLiveToken ? Boolean(c.enabled) : false,
+                    accountEmail: hasLiveToken ? liveEmail || c.accountEmail : undefined,
+                  };
+                }
+                return c;
+              });
             const existingIds = new Set(cleaned.map((c: any) => c.connectorId));
             const catalogExtras = buildDefaultConnectors('guest').filter(
               (tpl) => !existingIds.has(tpl.connectorId)
@@ -697,8 +799,12 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
     const skillsPath = `users/${authenticatedUid}/ai_skills`;
     const connectorsPath = `users/${authenticatedUid}/mcp_connectors`;
 
-    const unsubSkills = onSnapshot(
-      collection(db, 'users', authenticatedUid, 'ai_skills'),
+    let unsubSkills: () => void = () => {};
+    let unsubConnectors: () => void = () => {};
+
+    try {
+      unsubSkills = onSnapshot(
+        collection(db, 'users', authenticatedUid, 'ai_skills'),
       async (snapshot) => {
         if (snapshot.empty && seededExtensionsUidRef.current !== `${authenticatedUid}_skills`) {
           seededExtensionsUidRef.current = `${authenticatedUid}_skills`;
@@ -726,7 +832,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
                 updatedAt: serverTimestamp(),
               });
             } catch (err) {
-              handleFirestoreError(err, OperationType.CREATE, docPath);
+              console.warn('Could not seed skill doc:', docPath, err);
             }
           }
           return;
@@ -758,11 +864,11 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
         persistedSkillIdsRef.current = ids;
         setAiSkills(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, skillsPath)
-    );
+        (err) => console.warn('Firestore skills listener error:', skillsPath, err)
+      );
 
-    const unsubConnectors = onSnapshot(
-      collection(db, 'users', authenticatedUid, 'mcp_connectors'),
+      unsubConnectors = onSnapshot(
+        collection(db, 'users', authenticatedUid, 'mcp_connectors'),
       async (snapshot) => {
         if (snapshot.empty && seededExtensionsUidRef.current !== `${authenticatedUid}_conns`) {
           seededExtensionsUidRef.current = `${authenticatedUid}_conns`;
@@ -782,7 +888,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
                 description: c.description || '',
                 endpointUrl: c.endpointUrl || '',
                 transport: c.transport,
-                authType: c.authType || 'none',
+                authType: c.authType || 'oauth',
                 toolsList: c.toolsList || [],
                 status: c.status,
                 enabled: c.enabled,
@@ -790,43 +896,78 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
                 updatedAt: serverTimestamp(),
               });
             } catch (err) {
-              handleFirestoreError(err, OperationType.CREATE, docPath);
+              console.warn('Could not seed connector doc:', docPath, err);
             }
           }
           return;
         }
+        const hasLiveToken = hasWorkspaceAccessToken();
+        const liveEmail = getWorkspaceConnectedEmail() || '';
         const ids = new Set<string>();
         const list: McpConnectorRecord[] = [];
+        const staleIds: string[] = [];
         snapshot.forEach((dSnap) => {
           const d = dSnap.data();
           const id = String(d.connectorId || dSnap.id);
-          const pType = ['builtin', 'catalog', 'custom'].includes(d.providerType)
-            ? (d.providerType as McpConnectorRecord['providerType'])
-            : 'custom';
-          // Exclude legacy internal Liddy MCP records from the external Connectors directory
-          if (pType === 'builtin' || id.startsWith('mcp_liddy_') || id === 'mcp_cat_workspace') {
+          // Exclude and clean up legacy hardcoded catalog/builtin MCP records
+          if (
+            d.providerType === 'builtin' ||
+            d.providerType === 'catalog' ||
+            id.startsWith('mcp_liddy_') ||
+            id.startsWith('mcp_cat_')
+          ) {
+            staleIds.push(dSnap.id);
             return;
           }
+          const pType = (['oauth', 'custom'].includes(d.providerType)
+            ? d.providerType
+            : 'custom') as McpConnectorRecord['providerType'];
+          const transport = (['oauth', 'http', 'sse'].includes(d.transport)
+            ? d.transport
+            : 'http') as McpConnectorRecord['transport'];
+          const authType = (['none', 'bearer', 'api_key', 'oauth'].includes(d.authType)
+            ? d.authType
+            : 'none') as McpConnectorRecord['authType'];
+
           ids.add(id);
+          const isOAuth = pType === 'oauth' || transport === 'oauth';
           list.push({
             connectorId: id,
             userId: String(d.userId || authenticatedUid),
             name: String(d.name || 'MCP Server'),
             slug: String(d.slug || id),
             providerType: pType,
-            category: String(d.category || 'Workspace'),
+            category: String(d.category || (isOAuth ? 'Google Workspace' : 'Custom')),
             description: typeof d.description === 'string' ? d.description : '',
             endpointUrl: typeof d.endpointUrl === 'string' ? d.endpointUrl : '',
-            transport: (['http', 'sse'].includes(d.transport) ? d.transport : 'http') as McpConnectorRecord['transport'],
-            authType: (['none', 'bearer', 'api_key'].includes(d.authType) ? d.authType : 'none') as McpConnectorRecord['authType'],
+            transport,
+            authType,
             authCredentialMasked: typeof d.authCredentialMasked === 'string' ? d.authCredentialMasked : undefined,
+            accountEmail: isOAuth
+              ? hasLiveToken
+                ? liveEmail || (typeof d.accountEmail === 'string' ? d.accountEmail : undefined)
+                : typeof d.accountEmail === 'string'
+                ? d.accountEmail
+                : undefined
+              : undefined,
             toolsList: Array.isArray(d.toolsList) ? d.toolsList.map(String) : [],
-            status: (['connected', 'disconnected', 'error'].includes(d.status) ? d.status : 'disconnected') as McpConnectorRecord['status'],
-            enabled: Boolean(d.enabled),
+            status: (isOAuth
+              ? hasLiveToken
+                ? 'connected'
+                : 'disconnected'
+              : ['connected', 'disconnected', 'error'].includes(d.status)
+              ? d.status
+              : 'disconnected') as McpConnectorRecord['status'],
+            enabled: isOAuth ? (hasLiveToken ? Boolean(d.enabled) : false) : Boolean(d.enabled),
             createdAt: toIsoString(d.createdAt),
             updatedAt: toIsoString(d.updatedAt),
           });
         });
+
+        for (const staleId of staleIds) {
+          deleteDoc(doc(db, 'users', authenticatedUid, 'mcp_connectors', staleId)).catch(() => {});
+        }
+
         const existingIds = new Set(list.map((c) => c.connectorId));
         const catalogBackfill = buildDefaultConnectors(authenticatedUid).filter(
           (tpl) => !existingIds.has(tpl.connectorId)
@@ -834,12 +975,23 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
         persistedConnectorIdsRef.current = ids;
         setMcpConnectors([...list, ...catalogBackfill]);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, connectorsPath)
-    );
+        (err) => console.warn('Firestore connectors listener error:', connectorsPath, err)
+      );
+    } catch (err) {
+      console.warn('Could not attach skills/connectors listeners:', err);
+    }
 
     return () => {
-      unsubSkills();
-      unsubConnectors();
+      try {
+        unsubSkills();
+      } catch {
+        // ignore unsubscribe error
+      }
+      try {
+        unsubConnectors();
+      } catch {
+        // ignore unsubscribe error
+      }
     };
   }, [authenticatedUid]);
 
@@ -1175,116 +1327,267 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
     }
   };
 
-  const handleToggleConnector = async (connectorId: string, enabled: boolean) => {
-    const nowIso = new Date().toISOString();
-    const target = mcpConnectors.find((c) => c.connectorId === connectorId);
-    setMcpConnectors((prev) => {
-      const next = prev.map((c) =>
-        c.connectorId === connectorId
-          ? { ...c, enabled, status: enabled && c.status === 'disconnected' ? 'connected' : c.status, updatedAt: nowIso }
-          : c
+  const upsertConnectorDoc = async (conn: McpConnectorRecord) => {
+    if (!authenticatedUid) return;
+    const docPath = `users/${authenticatedUid}/mcp_connectors/${conn.connectorId}`;
+    try {
+      await setDoc(
+        doc(db, 'users', authenticatedUid, 'mcp_connectors', conn.connectorId),
+        {
+          connectorId: conn.connectorId,
+          userId: authenticatedUid,
+          name: conn.name,
+          slug: conn.slug,
+          providerType: conn.providerType,
+          category: conn.category,
+          description: conn.description || '',
+          endpointUrl: conn.endpointUrl || '',
+          transport: conn.transport,
+          authType: conn.authType || 'none',
+          ...(conn.authCredentialMasked ? { authCredentialMasked: conn.authCredentialMasked } : {}),
+          ...(conn.accountEmail ? { accountEmail: conn.accountEmail } : {}),
+          toolsList: conn.toolsList || [],
+          status: conn.status,
+          enabled: conn.enabled,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
       );
+      persistedConnectorIdsRef.current.add(conn.connectorId);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, docPath);
+    }
+  };
+
+  const handleConnectGoogleWorkspace = async (connectorId?: string) => {
+    setConnectingWorkspace(true);
+    try {
+      const { accessToken, email } = await connectGoogleWorkspace();
+      setWorkspaceConnected(true);
+      setWorkspaceEmail(email);
+
+      const nowIso = new Date().toISOString();
+      const targetConn = mcpConnectors.find((c) => c.connectorId === connectorId);
+      const probeRes = await testGoogleWorkspaceConnector(
+        targetConn?.slug || 'google-drive-mcp',
+        accessToken
+      );
+
+      const probeDiagnostic: McpConnectorDiagnostic = {
+        ok: probeRes.ok,
+        checkedAt: nowIso,
+        message: probeRes.message,
+        latencyMs: probeRes.latencyMs,
+        toolsCount: probeRes.toolsCount,
+      };
+
+      const updatedList: McpConnectorRecord[] = mcpConnectors.map((c) => {
+        if (c.providerType !== 'oauth' && c.transport !== 'oauth') return c;
+        const enableThis = !connectorId || connectorId === 'all' || c.connectorId === connectorId;
+        return {
+          ...c,
+          status: 'connected' as const,
+          accountEmail: probeRes.accountEmail || email || c.accountEmail,
+          enabled: enableThis ? true : c.enabled,
+          lastTestDiagnostic:
+            connectorId === c.connectorId || (!connectorId && c.slug.includes('drive'))
+              ? probeDiagnostic
+              : {
+                  ok: true,
+                  checkedAt: nowIso,
+                  message: `Authorized via Google Workspace OAuth (${email || 'connected'}). Click Test to probe API.`,
+                },
+          updatedAt: nowIso,
+        };
+      });
+
+      setMcpConnectors(updatedList);
+      saveConnectorsLocal(updatedList);
+
+      if (authenticatedUid) {
+        await Promise.all(
+          updatedList
+            .filter((c) => c.providerType === 'oauth')
+            .map((c) => upsertConnectorDoc(c))
+        );
+      }
+    } catch (err: any) {
+      const nowIso = new Date().toISOString();
+      const errMsg = err?.message || 'Google Workspace OAuth authorization did not complete.';
+      if (connectorId && connectorId !== 'all') {
+        setMcpConnectors((prev) =>
+          prev.map((c) =>
+            c.connectorId === connectorId
+              ? {
+                  ...c,
+                  status: 'error',
+                  lastTestDiagnostic: { ok: false, checkedAt: nowIso, message: errMsg },
+                }
+              : c
+          )
+        );
+      }
+    } finally {
+      setConnectingWorkspace(false);
+    }
+  };
+
+  const handleDisconnectGoogleWorkspace = async () => {
+    disconnectGoogleWorkspace();
+    setWorkspaceConnected(false);
+    setWorkspaceEmail('');
+    const nowIso = new Date().toISOString();
+    const next = mcpConnectors.map((c) => {
+      if (c.providerType !== 'oauth' && c.transport !== 'oauth') return c;
+      return {
+        ...c,
+        enabled: false,
+        status: 'disconnected' as const,
+        accountEmail: undefined,
+        lastTestDiagnostic: undefined,
+        updatedAt: nowIso,
+      };
+    });
+    setMcpConnectors(next);
+    saveConnectorsLocal(next);
+    if (authenticatedUid) {
+      await Promise.all(
+        next
+          .filter((c) => c.providerType === 'oauth')
+          .map((c) => upsertConnectorDoc(c))
+      );
+    }
+  };
+
+  const handleToggleConnector = async (connectorId: string, enabled: boolean) => {
+    const target = mcpConnectors.find((c) => c.connectorId === connectorId);
+    if (!target) return;
+
+    if (
+      enabled &&
+      (target.providerType === 'oauth' || target.transport === 'oauth') &&
+      !hasWorkspaceAccessToken()
+    ) {
+      await handleConnectGoogleWorkspace(connectorId);
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedTarget: McpConnectorRecord = {
+      ...target,
+      enabled,
+      status:
+        target.providerType === 'oauth'
+          ? hasWorkspaceAccessToken()
+            ? 'connected'
+            : 'disconnected'
+          : enabled && target.status === 'disconnected'
+          ? 'connected'
+          : target.status,
+      updatedAt: nowIso,
+    };
+
+    setMcpConnectors((prev) => {
+      const next = prev.map((c) => (c.connectorId === connectorId ? updatedTarget : c));
       saveConnectorsLocal(next);
       return next;
     });
-    if (authenticatedUid && target) {
-      const docPath = `users/${authenticatedUid}/mcp_connectors/${connectorId}`;
-      try {
-        if (persistedConnectorIdsRef.current.has(connectorId)) {
-          await updateDoc(doc(db, 'users', authenticatedUid, 'mcp_connectors', connectorId), {
-            enabled,
-            ...(enabled && target.status === 'disconnected' ? { status: 'connected' } : {}),
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          persistedConnectorIdsRef.current.add(connectorId);
-          await setDoc(doc(db, 'users', authenticatedUid, 'mcp_connectors', connectorId), {
-            connectorId: target.connectorId,
-            userId: authenticatedUid,
-            name: target.name,
-            slug: target.slug,
-            providerType: target.providerType,
-            category: target.category,
-            description: target.description || '',
-            endpointUrl: target.endpointUrl || '',
-            transport: target.transport,
-            authType: target.authType || 'bearer',
-            toolsList: target.toolsList || [],
-            status: enabled ? 'connected' : target.status,
-            enabled,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, docPath);
-      }
-    }
+    await upsertConnectorDoc(updatedTarget);
   };
 
   const handleInspectConnector = async (connectorId: string, rawToken?: string) => {
     const target = mcpConnectors.find((c) => c.connectorId === connectorId);
     if (!target) return;
-    const result = await inspectMcpConnector({
-      endpointUrl: target.endpointUrl || MCP_CONNECTOR_TEMPLATES.find((t) => t.connectorId === connectorId)?.endpointUrl || '',
-      transport: target.transport,
-      authType: target.authType,
-      authToken: rawToken,
-    });
-    const nextStatus: McpConnectorRecord['status'] = result.ok ? 'connected' : 'error';
-    const nextTools = result.tools.length > 0 ? result.tools : target.toolsList || [];
     const nowIso = new Date().toISOString();
 
+    if (target.providerType === 'oauth' || target.transport === 'oauth') {
+      const token = getWorkspaceAccessToken();
+      if (!token) {
+        const diag: McpConnectorDiagnostic = {
+          ok: false,
+          checkedAt: nowIso,
+          message: 'Not authorized yet. Click "Connect with Google" to authorize OAuth access.',
+          latencyMs: 0,
+          toolsCount: 0,
+        };
+        const updatedErr: McpConnectorRecord = {
+          ...target,
+          status: 'error',
+          enabled: false,
+          lastTestDiagnostic: diag,
+          updatedAt: nowIso,
+        };
+        setMcpConnectors((prev) => {
+          const next = prev.map((c) => (c.connectorId === connectorId ? updatedErr : c));
+          saveConnectorsLocal(next);
+          return next;
+        });
+        return;
+      }
+
+      const probe = await testGoogleWorkspaceConnector(target.slug, token);
+      const diag: McpConnectorDiagnostic = {
+        ok: probe.ok,
+        checkedAt: nowIso,
+        message: probe.message,
+        latencyMs: probe.latencyMs,
+        toolsCount: probe.toolsCount,
+      };
+      const updatedOAuth: McpConnectorRecord = {
+        ...target,
+        status: probe.ok ? 'connected' : 'error',
+        enabled: probe.ok ? true : target.enabled,
+        accountEmail: probe.accountEmail || workspaceEmail || target.accountEmail,
+        lastTestDiagnostic: diag,
+        updatedAt: nowIso,
+      };
+      setMcpConnectors((prev) => {
+        const next = prev.map((c) => (c.connectorId === connectorId ? updatedOAuth : c));
+        saveConnectorsLocal(next);
+        return next;
+      });
+      await upsertConnectorDoc(updatedOAuth);
+      return;
+    }
+
+    const result = await inspectMcpConnector({
+      endpointUrl: target.endpointUrl || '',
+      transport: target.transport === 'sse' ? 'sse' : 'http',
+      authType: target.authType === 'bearer' || target.authType === 'api_key' ? target.authType : 'none',
+      authToken: rawToken,
+    });
+
+    const diag: McpConnectorDiagnostic = {
+      ok: result.ok,
+      checkedAt: nowIso,
+      message:
+        result.error ||
+        (result.ok
+          ? `Handshake OK (${result.tools.length} tools)`
+          : 'Unable to complete MCP JSON-RPC 2.0 handshake.'),
+      latencyMs: result.latencyMs,
+      toolsCount: result.tools.length,
+      protocolVersion: result.protocolVersion,
+    };
+
+    const nextStatus: McpConnectorRecord['status'] = result.ok ? 'connected' : 'error';
+    const nextTools = result.tools.length > 0 ? result.tools : target.toolsList || [];
+    const updatedCustom: McpConnectorRecord = {
+      ...target,
+      status: nextStatus,
+      toolsList: nextTools,
+      enabled: result.ok ? true : target.enabled,
+      lastTestDiagnostic: diag,
+      updatedAt: nowIso,
+    };
+
     setMcpConnectors((prev) => {
-      const next = prev.map((c) =>
-        c.connectorId === connectorId
-          ? {
-              ...c,
-              status: nextStatus,
-              toolsList: nextTools,
-              enabled: result.ok ? true : c.enabled,
-              updatedAt: nowIso,
-            }
-          : c
-      );
+      const next = prev.map((c) => (c.connectorId === connectorId ? updatedCustom : c));
       saveConnectorsLocal(next);
       return next;
     });
-
-    if (authenticatedUid) {
-      const docPath = `users/${authenticatedUid}/mcp_connectors/${connectorId}`;
-      try {
-        if (persistedConnectorIdsRef.current.has(connectorId)) {
-          await updateDoc(doc(db, 'users', authenticatedUid, 'mcp_connectors', connectorId), {
-            status: nextStatus,
-            toolsList: nextTools,
-            enabled: result.ok ? true : target.enabled,
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          persistedConnectorIdsRef.current.add(connectorId);
-          await setDoc(doc(db, 'users', authenticatedUid, 'mcp_connectors', connectorId), {
-            connectorId: target.connectorId,
-            userId: authenticatedUid,
-            name: target.name,
-            slug: target.slug,
-            providerType: target.providerType,
-            category: target.category,
-            description: target.description || '',
-            endpointUrl: target.endpointUrl || '',
-            transport: target.transport,
-            authType: target.authType || 'bearer',
-            toolsList: nextTools,
-            status: nextStatus,
-            enabled: result.ok ? true : target.enabled,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, docPath);
-      }
-    }
+    await upsertConnectorDoc(updatedCustom);
   };
 
   const handleAddCustomConnector = async (payload: {
@@ -1329,7 +1632,17 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
       authCredentialMasked: maskedCred,
       toolsList: inspectRes.tools,
       status: inspectRes.ok ? 'connected' : 'error',
-      enabled: true,
+      enabled: inspectRes.ok,
+      lastTestDiagnostic: {
+        ok: inspectRes.ok,
+        checkedAt: nowIso,
+        message:
+          inspectRes.error ||
+          (inspectRes.ok ? `Handshake OK (${inspectRes.tools.length} tools)` : 'Handshake failed.'),
+        latencyMs: inspectRes.latencyMs,
+        toolsCount: inspectRes.tools.length,
+        protocolVersion: inspectRes.protocolVersion,
+      },
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -1340,32 +1653,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
       return next;
     });
 
-    if (authenticatedUid) {
-      const docPath = `users/${authenticatedUid}/mcp_connectors/${connectorId}`;
-      persistedConnectorIdsRef.current.add(connectorId);
-      try {
-        await setDoc(doc(db, 'users', authenticatedUid, 'mcp_connectors', connectorId), {
-          connectorId,
-          userId: authenticatedUid,
-          name: newRec.name,
-          slug: newRec.slug,
-          providerType: 'custom',
-          category: newRec.category,
-          description: newRec.description || '',
-          endpointUrl: newRec.endpointUrl || '',
-          transport: newRec.transport,
-          authType: newRec.authType || 'none',
-          ...(maskedCred ? { authCredentialMasked: maskedCred } : {}),
-          toolsList: newRec.toolsList || [],
-          status: newRec.status,
-          enabled: true,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, docPath);
-      }
-    }
+    await upsertConnectorDoc(newRec);
   };
 
   const handleDeleteConnector = async (connectorId: string) => {
@@ -1385,16 +1673,104 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
     }
   };
 
-  // Close mode dropdown on click outside
+  // Close mode dropdown & command picker on click outside
   useEffect(() => {
     const handleOutsideClick = (e: MouseEvent) => {
       if (modeDropdownRef.current && !modeDropdownRef.current.contains(e.target as Node)) {
         setIsModeDropdownOpen(false);
       }
+      if (
+        pickerMenuRef.current &&
+        !pickerMenuRef.current.contains(e.target as Node) &&
+        chatInputRef.current &&
+        !chatInputRef.current.contains(e.target as Node)
+      ) {
+        setCommandPicker(null);
+      }
     };
     document.addEventListener('mousedown', handleOutsideClick);
     return () => document.removeEventListener('mousedown', handleOutsideClick);
   }, []);
+
+  const detectCommandTrigger = useCallback((val: string, cursorPos: number) => {
+    const beforeCursor = val.slice(0, Math.max(0, cursorPos));
+    const match = beforeCursor.match(/(?:^|\s)([/@])([a-zA-Z0-9_-]*)$/);
+    if (!match || match.index === undefined) return null;
+    const prefix = match[1] as '/' | '@';
+    const q = match[2] || '';
+    const leadingWhitespace = match[0].length - 1 - q.length;
+    const startIdx = match.index + leadingWhitespace;
+    return {
+      trigger: prefix,
+      query: q.toLowerCase(),
+      startIdx,
+      endIdx: cursorPos,
+    };
+  }, []);
+
+  const pickerSkillMatches = useMemo(() => {
+    if (!commandPicker || commandPicker.trigger !== '/') return [];
+    const q = commandPicker.query;
+    return aiSkills
+      .filter((s) => {
+        if (!q) return true;
+        return (
+          s.slug.toLowerCase().includes(q) ||
+          s.name.toLowerCase().includes(q) ||
+          s.category.toLowerCase().includes(q) ||
+          String(s.triggers || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => Number(b.enabled) - Number(a.enabled))
+      .slice(0, 8);
+  }, [commandPicker, aiSkills]);
+
+  const pickerConnectorMatches = useMemo(() => {
+    if (!commandPicker || commandPicker.trigger !== '@') return [];
+    const q = commandPicker.query;
+    return mcpConnectors
+      .filter((c) => {
+        if (!q) return true;
+        return (
+          c.slug.toLowerCase().includes(q) ||
+          c.name.toLowerCase().includes(q) ||
+          c.category.toLowerCase().includes(q) ||
+          (Array.isArray(c.toolsList) && c.toolsList.some((t) => t.toLowerCase().includes(q)))
+        );
+      })
+      .sort((a, b) => Number(b.enabled) - Number(a.enabled))
+      .slice(0, 8);
+  }, [commandPicker, mcpConnectors]);
+
+  const pickerCount =
+    commandPicker?.trigger === '/'
+      ? pickerSkillMatches.length
+      : commandPicker?.trigger === '@'
+      ? pickerConnectorMatches.length
+      : 0;
+
+  const insertCommandToken = useCallback(
+    (tokenSlug: string, kind: '/' | '@') => {
+      if (!commandPicker) return;
+      const before = input.slice(0, commandPicker.startIdx);
+      const after = input.slice(commandPicker.endIdx);
+      const insertion = `${kind}${tokenSlug} `;
+      const nextVal = `${before}${insertion}${after.replace(/^\s+/, '')}`;
+      setInput(nextVal);
+      setCommandPicker(null);
+      setPickerHighlightIdx(0);
+      const nextCaret = before.length + insertion.length;
+      window.requestAnimationFrame(() => {
+        if (chatInputRef.current) {
+          chatInputRef.current.focus();
+          try {
+            chatInputRef.current.setSelectionRange(nextCaret, nextCaret);
+          } catch {}
+        }
+      });
+    },
+    [commandPicker, input]
+  );
 
   const scrollToBottom = () => {
     if (messagesContainerRef.current) {
@@ -1451,7 +1827,8 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
 
     const trimmed = textToSend.trim();
     if (!trimmed && !attachment) return;
-    if (!trackEngagement('AI Assistant')) return;
+    const featureRun = consumeFeatureRun('AI Assistant');
+    if (!featureRun.allowed) return;
 
     const currentAttachment = attachment;
     const userMsg: ChatMessageExtended = {
@@ -1469,6 +1846,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
     const messagesWithUser = [...messages, userMsg];
     setMessages(messagesWithUser);
     setInput('');
+    setCommandPicker(null);
     setAttachment(null);
     setIsLoading(true);
 
@@ -1478,8 +1856,18 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
         text: m.text,
       }));
 
+      const explicitSkillTokens = Array.from(
+        trimmed.matchAll(/(?:^|\s)\/([a-z0-9_-]{2,48})/gi)
+      ).map((m) => String(m[1] || '').toLowerCase());
+      const explicitConnectorTokens = Array.from(
+        trimmed.matchAll(/(?:^|\s)@([a-z0-9_-]{2,48})/gi)
+      ).map((m) => String(m[1] || '').toLowerCase());
+
+      const explicitSkillSet = new Set(explicitSkillTokens);
+      const explicitConnSet = new Set(explicitConnectorTokens);
+
       const enabledSkillsPayload = aiSkills
-        .filter((s) => s.enabled)
+        .filter((s) => s.enabled || explicitSkillSet.has(s.slug.toLowerCase()))
         .map((s) => ({
           name: s.name,
           slug: s.slug,
@@ -1488,16 +1876,39 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
           instructionsMarkdown: s.instructionsMarkdown,
         }));
 
+      const relevantOAuthSlugs = mcpConnectors
+        .filter(
+          (c) =>
+            (c.providerType === 'oauth' || c.transport === 'oauth') &&
+            (c.enabled || explicitConnSet.has(c.slug.toLowerCase()))
+        )
+        .map((c) => c.slug);
+      const liveWorkspaceSnippets =
+        relevantOAuthSlugs.length > 0 && hasWorkspaceAccessToken()
+          ? await fetchGoogleWorkspaceContext(relevantOAuthSlugs, getWorkspaceAccessToken())
+          : '';
+
+      let attachedWorkspaceSnippets = false;
       const enabledConnectorsPayload = mcpConnectors
-        .filter((c) => c.enabled)
-        .map((c) => ({
-          name: c.name,
-          slug: c.slug,
-          category: c.category,
-          transport: c.transport,
-          endpointUrl: c.endpointUrl,
-          toolsList: c.toolsList,
-        }));
+        .filter((c) => c.enabled || explicitConnSet.has(c.slug.toLowerCase()))
+        .map((c) => {
+          const isOAuth = c.providerType === 'oauth' || c.transport === 'oauth';
+          const includeSnippets = isOAuth && Boolean(liveWorkspaceSnippets) && !attachedWorkspaceSnippets;
+          if (includeSnippets) attachedWorkspaceSnippets = true;
+          return {
+            name: c.name,
+            slug: c.slug,
+            category: c.category,
+            transport: c.transport,
+            endpointUrl: c.endpointUrl,
+            toolsList: c.toolsList,
+            accountEmail: c.accountEmail || workspaceEmail || undefined,
+            ...(includeSnippets ? { workspaceSnippets: liveWorkspaceSnippets } : {}),
+          };
+        });
+
+      const streamMsgId = (Date.now() + 1).toString();
+      let hasInsertedStreamMsg = false;
 
       const result = await queryFinanceAgent(
         trimmed,
@@ -1513,7 +1924,31 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
           goalsCount: goals.length,
         },
         enabledSkillsPayload,
-        enabledConnectorsPayload
+        enabledConnectorsPayload,
+        explicitSkillTokens,
+        explicitConnectorTokens,
+        (partialRaw) => {
+          const cleanPartial = cleanGeneratedText(partialRaw);
+          if (!cleanPartial) return;
+          hasInsertedStreamMsg = true;
+          setMessages((prev) => {
+            const idx = prev.findIndex((m) => m.id === streamMsgId);
+            if (idx === -1) {
+              return [
+                ...prev,
+                {
+                  id: streamMsgId,
+                  role: 'model',
+                  text: cleanPartial,
+                  timestamp: new Date(),
+                },
+              ];
+            }
+            const next = [...prev];
+            next[idx] = { ...next[idx], text: cleanPartial };
+            return next;
+          });
+        }
       );
 
       let appliedSummary: string | undefined;
@@ -1529,17 +1964,44 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
         }
       }
 
+      const cleanedText = cleanGeneratedText(result.text);
+      const cleanedCharts = result.charts?.map((ch) => ({
+        ...ch,
+        title: cleanReportLine(ch.title) || 'Financial Breakdown',
+        subtitle: ch.subtitle ? cleanReportLine(ch.subtitle) : undefined,
+        data: (ch.data || []).map((pt) => ({
+          ...pt,
+          label: cleanReportLine(pt.label) || pt.label,
+        })),
+      }));
+      const cleanedCsv = result.csvExport
+        ? {
+            ...result.csvExport,
+            filename: String(result.csvExport.filename || 'financial-dashboard.csv').replace(/liddy-/gi, ''),
+            title: cleanReportLine(result.csvExport.title) || 'Financial CSV Dashboard',
+          }
+        : undefined;
+      const cleanedPdf = result.pdfReport
+        ? {
+            ...result.pdfReport,
+            filename: String(result.pdfReport.filename || 'executive-report.pdf').replace(/liddy-/gi, ''),
+            title: cleanReportLine(result.pdfReport.title) || 'Executive Financial Report',
+            subtitle: result.pdfReport.subtitle ? cleanReportLine(result.pdfReport.subtitle) : undefined,
+            watermarked: featureRun.watermarked,
+          }
+        : undefined;
+
       const modelMsg: ChatMessageExtended = {
-        id: (Date.now() + 1).toString(),
+        id: hasInsertedStreamMsg ? streamMsgId : (Date.now() + 1).toString(),
         role: 'model',
-        text: result.text,
+        text: cleanedText,
         timestamp: new Date(),
         groundingUrls: result.groundingUrls,
         activatedTools: result.activatedTools,
         appliedSummary,
-        charts: result.charts,
-        csvExport: result.csvExport || undefined,
-        pdfReport: result.pdfReport || undefined,
+        charts: cleanedCharts,
+        csvExport: cleanedCsv,
+        pdfReport: cleanedPdf,
       };
 
       const finalMessages = [...messagesWithUser, modelMsg];
@@ -1567,13 +2029,47 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
     handleSendText(action.prompt, action.mode);
   };
 
+  const voiceAgentSendRef = useRef(handleSendText);
+  voiceAgentSendRef.current = handleSendText;
+  const lastConsumedVoiceCmdIdRef = useRef<string>('');
+
+  useEffect(() => {
+    const consumeCommand = (detail: any) => {
+      if (!detail) return;
+      const cmdId = String(detail.id || '');
+      if (cmdId && lastConsumedVoiceCmdIdRef.current === cmdId) return;
+      const promptText = String(detail.prompt || '').trim();
+      const requestedMode = ['chat', 'web', 'agent', 'ocr'].includes(String(detail.mode || '').toLowerCase())
+        ? (String(detail.mode).toLowerCase() as AgentMode)
+        : 'agent';
+      if (promptText) {
+        if (cmdId) lastConsumedVoiceCmdIdRef.current = cmdId;
+        if ((window as any).__liddyPendingVoiceAgentCommand?.id === cmdId) {
+          delete (window as any).__liddyPendingVoiceAgentCommand;
+        }
+        void voiceAgentSendRef.current(promptText, requestedMode);
+      }
+    };
+
+    const pending = (window as any).__liddyPendingVoiceAgentCommand;
+    if (pending) {
+      consumeCommand(pending);
+    }
+
+    const onVoiceAgentCommand = (ev: Event) => {
+      consumeCommand((ev as CustomEvent)?.detail);
+    };
+    window.addEventListener('liddy:voice-agent-command', onVoiceAgentCommand);
+    return () => window.removeEventListener('liddy:voice-agent-command', onVoiceAgentCommand);
+  }, []);
+
   const filteredSessions = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
     if (!q) return sessions;
     return sessions.filter(
       (s) =>
-        s.title.toLowerCase().includes(q) ||
-        (s.preview || '').toLowerCase().includes(q)
+        String(s?.title || '').toLowerCase().includes(q) ||
+        String(s?.preview || '').toLowerCase().includes(q)
     );
   }, [sessions, historySearch]);
 
@@ -1753,7 +2249,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
           <aside className="relative w-72 max-w-[85vw] h-full bg-white dark:bg-neutral-900 border-r border-neutral-200 dark:border-neutral-800 z-10 flex flex-col">
             <div className="px-4 py-3 border-b border-neutral-100 dark:border-neutral-800 flex items-center justify-between">
               <span className="text-xs font-bold text-neutral-900 dark:text-white">
-                Liddy AI History
+                Chat History
               </span>
               <button
                 type="button"
@@ -1794,7 +2290,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h2 className="font-bold text-neutral-900 dark:text-white text-base truncate">
-                  Liddy AI CFO
+                  AI Financial Studio
                 </h2>
                 <span className="text-[10px] font-mono text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200/50 dark:border-indigo-800/50 px-2 py-0.5 rounded-md font-semibold shrink-0">
                   {activeModeObj.badge}
@@ -1816,7 +2312,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
             </button>
             <button
               type="button"
-              onClick={() => setIsVoiceMode(true)}
+              onClick={() => openVoiceMode({ expanded: true })}
               className="px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer bg-neutral-100 dark:bg-neutral-800 text-neutral-800 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-neutral-700"
             >
               <span className="flex items-center gap-0.5 h-3.5">
@@ -1828,10 +2324,6 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
             </button>
           </div>
         </div>
-
-        {isVoiceMode && (
-          <LiveAdvisor autoConnect={true} onClose={() => setIsVoiceMode(false)} />
-        )}
 
         {/* Quick GenAI Automation Chips Bar */}
         <div className="px-4 sm:px-6 py-2.5 bg-neutral-50/70 dark:bg-neutral-900 border-b border-neutral-100 dark:border-neutral-800 flex items-center gap-2 overflow-x-auto no-scrollbar">
@@ -1980,10 +2472,15 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
                     msg.role === 'user' ? 'text-neutral-300' : 'text-neutral-400'
                   }`}
                 >
-                  {new Date(msg.timestamp).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
+                  {(() => {
+                    const d = new Date(msg.timestamp);
+                    return Number.isNaN(d.getTime())
+                      ? ''
+                      : d.toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        });
+                  })()}
                 </span>
               </div>
             </div>
@@ -1996,7 +2493,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
                 <span className="w-2 h-2 rounded-full bg-indigo-500 animate-bounce [animation-delay:0.2s]"></span>
                 <span className="w-2 h-2 rounded-full bg-indigo-500 animate-bounce [animation-delay:0.4s]"></span>
                 <span className="text-xs text-neutral-600 dark:text-neutral-300 font-medium ml-2">
-                  Liddy is executing {activeModeObj.label}...
+                  Running {activeModeObj.label}...
                 </span>
               </div>
             </div>
@@ -2050,6 +2547,112 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
             }}
             className="flex items-center gap-1.5 sm:gap-2.5 bg-neutral-50 dark:bg-neutral-800/80 border border-neutral-200/80 dark:border-neutral-700/80 rounded-2xl p-1.5 focus-within:ring-2 focus-within:ring-indigo-500 focus-within:bg-white dark:focus-within:bg-neutral-800 transition-all relative"
           >
+            {/* Interactive / Skills & @ MCP Command Picker Popup */}
+            {commandPicker && (
+              <div
+                ref={pickerMenuRef}
+                role="listbox"
+                aria-label={commandPicker.trigger === '/' ? 'Select AI Skill' : 'Select MCP Connector'}
+                className="absolute bottom-full left-0 right-0 sm:right-auto sm:w-[420px] mb-2 rounded-2xl bg-white dark:bg-[#141418] border border-neutral-200 dark:border-neutral-700 shadow-2xl p-2 z-50 animate-enter"
+              >
+                <div className="px-2.5 py-1.5 border-b border-neutral-100 dark:border-neutral-800 flex items-center justify-between">
+                  <span className="text-[10px] font-mono uppercase font-bold tracking-wider text-neutral-500 dark:text-neutral-400">
+                    {commandPicker.trigger === '/'
+                      ? 'Invoke Skill (/)'
+                      : 'Tag MCP Connector (@) · auto-selects if skipped'}
+                  </span>
+                  <span className="text-[10px] font-mono text-neutral-400">↑↓ · Enter</span>
+                </div>
+
+                <div className="max-h-60 overflow-y-auto py-1 space-y-1">
+                  {commandPicker.trigger === '/' ? (
+                    pickerSkillMatches.length > 0 ? (
+                      pickerSkillMatches.map((sk, idx) => {
+                        const isActive = idx === pickerHighlightIdx;
+                        return (
+                          <button
+                            key={sk.skillId}
+                            type="button"
+                            onMouseEnter={() => setPickerHighlightIdx(idx)}
+                            onClick={() => insertCommandToken(sk.slug, '/')}
+                            className={`w-full flex items-start justify-between gap-3 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer ${
+                              isActive
+                                ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-950 dark:text-white'
+                                : 'hover:bg-neutral-100 dark:hover:bg-neutral-800/70 text-neutral-800 dark:text-neutral-200'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                                  /{sk.slug}
+                                </span>
+                                <span className="text-xs font-semibold truncate">{sk.name}</span>
+                              </div>
+                              <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
+                                {sk.category} · {sk.triggers || 'Financial Playbook'}
+                              </p>
+                            </div>
+                            <span
+                              className={`text-[9px] font-mono uppercase px-1.5 py-0.5 rounded shrink-0 ${
+                                sk.enabled
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                  : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-500'
+                              }`}
+                            >
+                              {sk.enabled ? 'active' : 'use'}
+                            </span>
+                          </button>
+                        );
+                      })
+                    ) : (
+                      <p className="px-3 py-2 text-xs text-neutral-500">No matching skills found.</p>
+                    )
+                  ) : pickerConnectorMatches.length > 0 ? (
+                    pickerConnectorMatches.map((conn, idx) => {
+                      const isActive = idx === pickerHighlightIdx;
+                      return (
+                        <button
+                          key={conn.connectorId}
+                          type="button"
+                          onMouseEnter={() => setPickerHighlightIdx(idx)}
+                          onClick={() => insertCommandToken(conn.slug, '@')}
+                          className={`w-full flex items-start justify-between gap-3 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer ${
+                            isActive
+                              ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-950 dark:text-white'
+                              : 'hover:bg-neutral-100 dark:hover:bg-neutral-800/70 text-neutral-800 dark:text-neutral-200'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-mono font-bold text-sky-600 dark:text-sky-400">
+                                @{conn.slug}
+                              </span>
+                              <span className="text-xs font-semibold truncate">{conn.name}</span>
+                            </div>
+                            <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
+                              {conn.category} · {conn.transport.toUpperCase()}
+                              {conn.toolsList && conn.toolsList.length > 0 ? ` · ${conn.toolsList.length} tools` : ''}
+                            </p>
+                          </div>
+                          <span
+                            className={`text-[9px] font-mono uppercase px-1.5 py-0.5 rounded shrink-0 ${
+                              conn.enabled
+                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-500'
+                            }`}
+                          >
+                            {conn.enabled ? 'ready' : 'tag'}
+                          </span>
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <p className="px-3 py-2 text-xs text-neutral-500">No matching MCP connectors found.</p>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* + Icon for Uploading Files, Photos, Docs */}
             <button
               type="button"
@@ -2140,19 +2743,55 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
               )}
             </div>
 
-            {/* Chat Input Field */}
+            {/* Chat Input Field (/ Skills & @ MCP picker enabled) */}
             <input
+              ref={chatInputRef}
               type="text"
               value={input}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setInput(nextVal);
+                const caret = e.target.selectionStart ?? nextVal.length;
+                const detected = detectCommandTrigger(nextVal, caret);
+                setCommandPicker(detected);
+                setPickerHighlightIdx(0);
+              }}
+              onClick={(e) => {
+                const target = e.currentTarget;
+                const caret = target.selectionStart ?? target.value.length;
+                const detected = detectCommandTrigger(target.value, caret);
+                setCommandPicker(detected);
+              }}
+              onKeyDown={(e) => {
+                if (!commandPicker || pickerCount === 0) return;
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setPickerHighlightIdx((prev) => (prev + 1) % pickerCount);
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setPickerHighlightIdx((prev) => (prev - 1 + pickerCount) % pickerCount);
+                } else if (e.key === 'Tab' || e.key === 'Enter') {
+                  e.preventDefault();
+                  if (commandPicker.trigger === '/') {
+                    const item = pickerSkillMatches[pickerHighlightIdx];
+                    if (item) insertCommandToken(item.slug, '/');
+                  } else {
+                    const item = pickerConnectorMatches[pickerHighlightIdx];
+                    if (item) insertCommandToken(item.slug, '@');
+                  }
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setCommandPicker(null);
+                }
+              }}
               placeholder={
                 activeMode === 'web'
-                  ? 'Search live market figures, economic news or stock symbols...'
+                  ? 'Search markets... (/ skill · @ MCP auto-selects)'
                   : activeMode === 'ocr'
-                  ? 'Attach document or ask to parse financial statements...'
+                  ? 'Attach bill or type / skill · @ MCP...'
                   : activeMode === 'agent'
-                  ? 'Upload bill PDF or ask for charts, CSV dashboard & PDF report...'
-                  : 'Ask Liddy to audit transactions, run ratio analysis or compute burn rate...'
+                  ? 'Ask for charts, CSV & PDF, or type / skill · @ MCP...'
+                  : 'Ask anything, / for skills, @ for MCP (auto-selects when omitted)...'
               }
               className="flex-1 bg-transparent px-2 sm:px-3 py-2 text-xs sm:text-sm text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none min-w-0"
             />
@@ -2178,7 +2817,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
             {/* Integrated Voice Mode Trigger */}
             <button
               type="button"
-              onClick={() => setIsVoiceMode(true)}
+              onClick={() => openVoiceMode({ expanded: true })}
               title="Switch to Voice Mode"
               aria-label="Switch to Voice Mode"
               className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-tr from-cyan-400 via-indigo-500 to-fuchsia-500 p-[1.5px] hover:scale-105 active:scale-95 transition-all shadow-md shrink-0 cursor-pointer group"
@@ -2202,6 +2841,11 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
           onClose={() => setStudioDrawer('none')}
           skills={aiSkills}
           connectors={mcpConnectors}
+          workspaceConnected={workspaceConnected}
+          workspaceEmail={workspaceEmail}
+          connectingWorkspace={connectingWorkspace}
+          onConnectWorkspace={handleConnectGoogleWorkspace}
+          onDisconnectWorkspace={handleDisconnectGoogleWorkspace}
           onToggleSkill={handleToggleSkill}
           onSaveCustomSkill={handleSaveCustomSkill}
           onInstallCatalogSkill={handleInstallCatalogSkill}

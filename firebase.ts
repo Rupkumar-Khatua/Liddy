@@ -9,9 +9,6 @@ import {
   updateProfile,
   sendPasswordResetEmail,
   onAuthStateChanged,
-  RecaptchaVerifier,
-  signInWithPhoneNumber,
-  type ConfirmationResult,
 } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
 import firebaseConfig from './firebase-applet-config.json';
@@ -26,25 +23,49 @@ export const gmailProvider = new GoogleAuthProvider();
 gmailProvider.addScope('https://www.googleapis.com/auth/gmail.send');
 gmailProvider.setCustomParameters({ prompt: 'consent', include_granted_scopes: 'true' });
 
+export const workspaceProvider = new GoogleAuthProvider();
+workspaceProvider.addScope('https://www.googleapis.com/auth/gmail.send');
+workspaceProvider.addScope('https://www.googleapis.com/auth/gmail.readonly');
+workspaceProvider.addScope('https://www.googleapis.com/auth/drive.readonly');
+workspaceProvider.addScope('https://www.googleapis.com/auth/spreadsheets.readonly');
+workspaceProvider.setCustomParameters({ prompt: 'consent', include_granted_scopes: 'true' });
+
 // Strictly in-memory OAuth access token (never stored in localStorage or sessionStorage)
-let inMemoryGmailAccessToken: string | null = null;
-let inMemoryGmailTokenEmail: string | null = null;
+let inMemoryWorkspaceAccessToken: string | null = null;
+let inMemoryWorkspaceTokenEmail: string | null = null;
 
 if (typeof window !== 'undefined') {
   onAuthStateChanged(auth, (user) => {
     if (!user) {
-      inMemoryGmailAccessToken = null;
-      inMemoryGmailTokenEmail = null;
+      inMemoryWorkspaceAccessToken = null;
+      inMemoryWorkspaceTokenEmail = null;
     }
   });
 }
 
-export const getGmailAccessToken = (): string | null => inMemoryGmailAccessToken;
-export const getGmailTokenEmail = (): string | null => inMemoryGmailTokenEmail;
-export const hasGmailAccessToken = (): boolean => Boolean(inMemoryGmailAccessToken);
-export const clearGmailAccessToken = () => {
-  inMemoryGmailAccessToken = null;
-  inMemoryGmailTokenEmail = null;
+export const getWorkspaceAccessToken = (): string | null => inMemoryWorkspaceAccessToken;
+export const getWorkspaceConnectedEmail = (): string | null => inMemoryWorkspaceTokenEmail;
+export const hasWorkspaceAccessToken = (): boolean => Boolean(inMemoryWorkspaceAccessToken);
+export const disconnectGoogleWorkspace = () => {
+  inMemoryWorkspaceAccessToken = null;
+  inMemoryWorkspaceTokenEmail = null;
+};
+
+export const getGmailAccessToken = getWorkspaceAccessToken;
+export const getGmailTokenEmail = getWorkspaceConnectedEmail;
+export const hasGmailAccessToken = hasWorkspaceAccessToken;
+export const clearGmailAccessToken = disconnectGoogleWorkspace;
+
+export const connectGoogleWorkspace = async (): Promise<{ accessToken: string; email: string }> => {
+  const result = await signInWithPopup(auth, workspaceProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  const token = credential?.accessToken;
+  if (!token) {
+    throw new Error('Google did not return an OAuth access token. Please allow access in the Google popup.');
+  }
+  inMemoryWorkspaceAccessToken = token;
+  inMemoryWorkspaceTokenEmail = result.user.email || '';
+  return { accessToken: token, email: inMemoryWorkspaceTokenEmail };
 };
 
 export const connectGmailForReceipts = async (): Promise<{ accessToken: string; email: string }> => {
@@ -54,10 +75,216 @@ export const connectGmailForReceipts = async (): Promise<{ accessToken: string; 
   if (!token) {
     throw new Error('Google did not return an OAuth access token for Gmail delivery.');
   }
-  inMemoryGmailAccessToken = token;
-  inMemoryGmailTokenEmail = result.user.email || '';
-  return { accessToken: token, email: inMemoryGmailTokenEmail };
+  inMemoryWorkspaceAccessToken = token;
+  inMemoryWorkspaceTokenEmail = result.user.email || '';
+  return { accessToken: token, email: inMemoryWorkspaceTokenEmail };
 };
+
+export async function testGoogleWorkspaceConnector(
+  slug: string,
+  accessToken: string
+): Promise<{ ok: boolean; message: string; latencyMs: number; toolsCount: number; accountEmail?: string }> {
+  const started = Date.now();
+  if (!accessToken) {
+    return {
+      ok: false,
+      message: 'Google Workspace OAuth session is not active. Click Connect with Google first.',
+      latencyMs: Date.now() - started,
+      toolsCount: 0,
+    };
+  }
+  const s = slug.toLowerCase();
+  try {
+    if (s.includes('gmail')) {
+      const resp = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      const latencyMs = Date.now() - started;
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        return {
+          ok: false,
+          message: data?.error?.message || `Gmail API check failed (HTTP ${resp.status}). Reconnect Google Workspace.`,
+          latencyMs,
+          toolsCount: 0,
+        };
+      }
+      return {
+        ok: true,
+        message: `Live Gmail API verified (${data.emailAddress || 'authorized mailbox'}, ${data.messagesTotal ?? 0} messages indexed).`,
+        latencyMs,
+        toolsCount: 3,
+        accountEmail: data.emailAddress || undefined,
+      };
+    }
+
+    if (s.includes('sheet')) {
+      const q = encodeURIComponent("mimeType='application/vnd.google-apps.spreadsheet' and trashed=false");
+      const resp = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=5&fields=files(id,name)`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      const latencyMs = Date.now() - started;
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        return {
+          ok: false,
+          message: data?.error?.message || `Google Sheets API check failed (HTTP ${resp.status}). Reconnect Google Workspace.`,
+          latencyMs,
+          toolsCount: 0,
+        };
+      }
+      const files = Array.isArray(data?.files) ? data.files : [];
+      return {
+        ok: true,
+        message: `Live Google Sheets API verified (${files.length} recent spreadsheet${files.length === 1 ? '' : 's'} accessible).`,
+        latencyMs,
+        toolsCount: 3,
+      };
+    }
+
+    // Google Drive default
+    const resp = await fetch('https://www.googleapis.com/drive/v3/about?fields=user', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    const latencyMs = Date.now() - started;
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return {
+        ok: false,
+        message: data?.error?.message || `Google Drive API check failed (HTTP ${resp.status}). Reconnect Google Workspace.`,
+        latencyMs,
+        toolsCount: 0,
+      };
+    }
+    return {
+      ok: true,
+      message: `Live Google Drive API verified (${data?.user?.emailAddress || 'authorized drive'}).`,
+      latencyMs,
+      toolsCount: 3,
+      accountEmail: data?.user?.emailAddress || undefined,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      message: err?.message || 'Unable to reach Google Workspace REST API.',
+      latencyMs: Date.now() - started,
+      toolsCount: 0,
+    };
+  }
+}
+
+export async function fetchGoogleWorkspaceContext(
+  enabledSlugs: string[],
+  accessToken: string | null
+): Promise<string> {
+  if (!accessToken || enabledSlugs.length === 0) return '';
+  const slugs = enabledSlugs.map((s) => s.toLowerCase());
+  const sections: string[] = [];
+
+  const tasks: Array<Promise<void>> = [];
+
+  if (slugs.some((s) => s.includes('gmail'))) {
+    tasks.push(
+      (async () => {
+        try {
+          const listResp = await fetch(
+            `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(
+              'invoice OR receipt OR payment OR billing OR statement'
+            )}&maxResults=5`,
+            { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(4500) }
+          );
+          if (!listResp.ok) return;
+          const listData = await listResp.json().catch(() => ({}));
+          const ids: string[] = Array.isArray(listData?.messages)
+            ? listData.messages.slice(0, 5).map((m: any) => String(m.id || '')).filter(Boolean)
+            : [];
+          if (ids.length === 0) {
+            sections.push('[Gmail]: Connected — no recent invoice/receipt threads matched.');
+            return;
+          }
+          const lines = await Promise.all(
+            ids.map(async (id) => {
+              try {
+                const msgResp = await fetch(
+                  `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date`,
+                  { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(3500) }
+                );
+                if (!msgResp.ok) return null;
+                const msg = await msgResp.json().catch(() => ({}));
+                const hdrs: Array<{ name: string; value: string }> = Array.isArray(msg?.payload?.headers)
+                  ? msg.payload.headers
+                  : [];
+                const subj = hdrs.find((h) => h.name === 'Subject')?.value || '(no subject)';
+                const from = hdrs.find((h) => h.name === 'From')?.value || 'unknown';
+                const snippet = String(msg?.snippet || '').slice(0, 120);
+                return `  - ${subj} (from ${from}): ${snippet}`;
+              } catch {
+                return null;
+              }
+            })
+          );
+          const clean = lines.filter(Boolean);
+          if (clean.length > 0) {
+            sections.push(`[Gmail Billing Threads]:\n${clean.join('\n')}`);
+          }
+        } catch {}
+      })()
+    );
+  }
+
+  if (slugs.some((s) => s.includes('drive'))) {
+    tasks.push(
+      (async () => {
+        try {
+          const resp = await fetch(
+            'https://www.googleapis.com/drive/v3/files?q=trashed%3Dfalse&pageSize=6&orderBy=modifiedTime%20desc&fields=files(name,mimeType,modifiedTime)',
+            { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(4500) }
+          );
+          if (!resp.ok) return;
+          const data = await resp.json().catch(() => ({}));
+          const files = Array.isArray(data?.files) ? data.files : [];
+          if (files.length > 0) {
+            const list = files
+              .map((f: any) => `  - ${f.name} (modified ${String(f.modifiedTime || '').slice(0, 10)})`)
+              .join('\n');
+            sections.push(`[Google Drive Recent Files]:\n${list}`);
+          } else {
+            sections.push('[Google Drive]: Connected — 0 recent files found.');
+          }
+        } catch {}
+      })()
+    );
+  }
+
+  if (slugs.some((s) => s.includes('sheet'))) {
+    tasks.push(
+      (async () => {
+        try {
+          const q = encodeURIComponent("mimeType='application/vnd.google-apps.spreadsheet' and trashed=false");
+          const resp = await fetch(
+            `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=5&orderBy=modifiedTime%20desc&fields=files(name,modifiedTime)`,
+            { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(4500) }
+          );
+          if (!resp.ok) return;
+          const data = await resp.json().catch(() => ({}));
+          const files = Array.isArray(data?.files) ? data.files : [];
+          if (files.length > 0) {
+            const list = files
+              .map((f: any) => `  - ${f.name} (updated ${String(f.modifiedTime || '').slice(0, 10)})`)
+              .join('\n');
+            sections.push(`[Google Sheets Workbooks]:\n${list}`);
+          } else {
+            sections.push('[Google Sheets]: Connected — 0 spreadsheets found.');
+          }
+        } catch {}
+      })()
+    );
+  }
+
+  await Promise.allSettled(tasks);
+  return sections.join('\n\n').slice(0, 2400);
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -129,8 +356,8 @@ export const signInWithGoogle = async () => {
     const userCredential = await signInWithPopup(auth, googleProvider);
     const credential = GoogleAuthProvider.credentialFromResult(userCredential);
     if (credential?.accessToken) {
-      inMemoryGmailAccessToken = credential.accessToken;
-      inMemoryGmailTokenEmail = userCredential.user.email || '';
+      inMemoryWorkspaceAccessToken = credential.accessToken;
+      inMemoryWorkspaceTokenEmail = userCredential.user.email || '';
     }
     return userCredential.user;
   } catch (error) {
@@ -186,74 +413,3 @@ export const logout = async () => {
     throw error;
   }
 };
-
-// ==========================================
-// ISOLATED FIREBASE PHONE AUTH (SMS OTP)
-// Runs on a dedicated secondary Firebase App so primary workspace sign-in is untouched.
-// ==========================================
-function getPhoneVerifyAuth() {
-  const existing = getApps().find((a) => a.name === 'phone-verify-app');
-  const secondaryApp = existing || initializeApp(firebaseConfig, 'phone-verify-app');
-  return getAuth(secondaryApp);
-}
-
-export function mapPhoneAuthError(err: any): string {
-  const code = String(err?.code || '');
-  const msg = String(err?.message || '');
-  if (code === 'auth/operation-not-allowed' || msg.includes('operation-not-allowed')) {
-    return 'SMS verification is not enabled in Firebase Authentication yet. Enable Phone sign-in under Firebase Console → Authentication → Sign-in method and authorize this domain.';
-  }
-  if (code === 'auth/invalid-phone-number') {
-    return 'Enter a valid mobile number with country code (for example +919876543210 or +14155552671).';
-  }
-  if (code === 'auth/too-many-requests' || code === 'auth/quota-exceeded') {
-    return 'Too many SMS attempts right now. Please wait a minute and try again.';
-  }
-  if (code === 'auth/captcha-check-failed' || code === 'auth/unauthorized-domain') {
-    return 'Security verification check failed for this domain. Add this app hostname to Firebase Console → Authentication → Settings → Authorized domains.';
-  }
-  if (code === 'auth/invalid-verification-code') {
-    return 'Incorrect 6-digit SMS verification code. Please check your messages and try again.';
-  }
-  if (code === 'auth/code-expired') {
-    return 'Your SMS verification code expired. Request a new code and try again.';
-  }
-  return msg || 'Could not complete SMS phone verification.';
-}
-
-export function createPhoneRecaptcha(containerEl: HTMLElement): RecaptchaVerifier {
-  const phoneAuth = getPhoneVerifyAuth();
-  const verifier = new RecaptchaVerifier(phoneAuth, containerEl, {
-    size: 'invisible',
-  });
-  return verifier;
-}
-
-export async function sendCheckoutPhoneOtp(
-  phoneE164: string,
-  verifier: RecaptchaVerifier
-): Promise<ConfirmationResult> {
-  try {
-    const phoneAuth = getPhoneVerifyAuth();
-    return await signInWithPhoneNumber(phoneAuth, phoneE164, verifier);
-  } catch (err: any) {
-    throw new Error(mapPhoneAuthError(err));
-  }
-}
-
-export async function verifyCheckoutPhoneOtp(
-  confirmation: ConfirmationResult,
-  smsCode: string
-): Promise<{ idToken: string; phoneNumber: string }> {
-  try {
-    const phoneAuth = getPhoneVerifyAuth();
-    const credential = await confirmation.confirm(smsCode.trim());
-    const idToken = await credential.user.getIdToken(true);
-    const phoneNumber = credential.user.phoneNumber || '';
-    // Sign out the temporary secondary app session immediately so workspace auth never changes
-    await signOut(phoneAuth).catch(() => {});
-    return { idToken, phoneNumber };
-  } catch (err: any) {
-    throw new Error(mapPhoneAuthError(err));
-  }
-}

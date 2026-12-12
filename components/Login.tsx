@@ -4,6 +4,7 @@ import { signInWithGoogle, signUpWithEmail, signInWithEmail, sendPasswordReset }
 import { Logo } from './Logo';
 import { useFinMind, LiddyUser } from '../context/FinMindContext';
 import architecturalBg from '../src/assets/images/architectural_wealth_glass_1792761653339.jpg';
+import { acquireBodyScrollLock, forceResetBodyScrollLock } from '../utils/scrollLock';
 
 interface LoginProps {
   onSuccess?: () => void;
@@ -61,8 +62,7 @@ export const Login: React.FC<LoginProps> = ({
   // Safe dismiss & return that guaranteed unlocks body scroll
   const handleReturnToDashboard = () => {
     if (isHardLocked) return;
-    document.body.style.overflow = '';
-    document.documentElement.style.overflow = '';
+    forceResetBodyScrollLock();
     if (onDismiss) onDismiss();
     else if (onSuccess) onSuccess();
     setTimeout(() => {
@@ -74,7 +74,7 @@ export const Login: React.FC<LoginProps> = ({
   // Safe body scroll locking and unconditional release on unmount
   useEffect(() => {
     if (isModal) {
-      document.body.style.overflow = 'hidden';
+      const releaseScrollLock = acquireBodyScrollLock();
       const onKeyDown = (e: KeyboardEvent) => {
         if (e.key === 'Escape' && !isHardLocked) {
           handleReturnToDashboard();
@@ -83,8 +83,7 @@ export const Login: React.FC<LoginProps> = ({
       window.addEventListener('keydown', onKeyDown);
 
       return () => {
-        document.body.style.overflow = '';
-        document.documentElement.style.overflow = '';
+        releaseScrollLock();
         window.removeEventListener('keydown', onKeyDown);
         window.dispatchEvent(new Event('resize'));
         window.dispatchEvent(new Event('scroll'));
@@ -328,8 +327,7 @@ export const Login: React.FC<LoginProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        document.body.style.overflow = '';
-                        document.documentElement.style.overflow = '';
+                        forceResetBodyScrollLock();
                         onReturnHome();
                       }}
                       className="text-xs font-semibold text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white transition-colors cursor-pointer"
