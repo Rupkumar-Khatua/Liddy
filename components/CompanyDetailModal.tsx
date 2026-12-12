@@ -5,6 +5,7 @@ import { CompanyLogo } from './CompanyLogos';
 import { useFinMind } from '../context/FinMindContext';
 import { useTranslationSync } from '../services/localization';
 import { acquireBodyScrollLock } from '../utils/scrollLock';
+import { getSafeExternalHref } from '../utils/security';
 
 interface CompanyDetailModalProps {
   company: ListedCompany | null;
@@ -197,8 +198,9 @@ export const CompanyDetailModal: React.FC<CompanyDetailModalProps> = ({ company,
           </button>
 
           <div className="flex items-center gap-2.5">
+            {getSafeExternalHref(investorUrl) && (
             <a
-              href={investorUrl}
+              href={getSafeExternalHref(investorUrl)}
               target="_blank"
               rel="noopener noreferrer"
               onClick={() => trackEngagement(`IR Visit: ${company.ticker}`)}
@@ -207,6 +209,7 @@ export const CompanyDetailModal: React.FC<CompanyDetailModalProps> = ({ company,
               <span>Investor Relations</span>
               <span>↗</span>
             </a>
+            )}
             <button
               onClick={onClose}
               className="px-6 py-2.5 bg-neutral-900 hover:bg-neutral-800 dark:bg-white dark:hover:bg-neutral-100 text-white dark:text-neutral-900 rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer"

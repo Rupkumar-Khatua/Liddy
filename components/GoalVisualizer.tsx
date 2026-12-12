@@ -15,6 +15,7 @@ import {
 import { useFinMind } from '../context/FinMindContext';
 import { acquireBodyScrollLock } from '../utils/scrollLock';
 import { cleanReportLine } from '../utils/textClean';
+import { generateSecureCode, generateSecureId } from '../utils/security';
 import {
   MindMapNode,
   MindMapShape,
@@ -459,15 +460,7 @@ async function ensureFirestoreSafeDataUrl(dataUrl: string, maxChars = 650000): P
 
 function generateUniqueSessionCode(): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let part1 = '';
-  let part2 = '';
-  for (let i = 0; i < 4; i++) {
-    part1 += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
-  }
-  for (let i = 0; i < 2; i++) {
-    part2 += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
-  }
-  return `MEET-${part1}-${part2}`;
+  return `MEET-${generateSecureCode(4, alphabet)}-${generateSecureCode(2, alphabet)}`;
 }
 
 interface GoalVisualizerProps {
@@ -774,11 +767,11 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
     try {
       const existing = localStorage.getItem('liddy_video_guest_key');
       if (existing) return existing;
-      const created = `gk_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+      const created = generateSecureId('gk_', 10);
       localStorage.setItem('liddy_video_guest_key', created);
       return created;
     } catch {
-      return `gk_${Math.random().toString(36).slice(2, 10)}`;
+      return generateSecureId('gk_', 10);
     }
   });
   const [isInviteMode, setIsInviteMode] = useState<boolean>(() => Boolean(initialRoomCode));

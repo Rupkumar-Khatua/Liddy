@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { acquireBodyScrollLock, forceResetBodyScrollLock } from '../utils/scrollLock';
+import { generateSecureId, getSafeExternalHref } from '../utils/security';
 import {
   ResponsiveContainer,
   BarChart,
@@ -156,7 +157,7 @@ interface ChatAssistantProps {
 }
 
 function createSessionId(): string {
-  return `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  return generateSecureId('sess_', 6);
 }
 
 function createWelcomeMessage(): ChatMessageExtended {
@@ -1165,7 +1166,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
   }) => {
     const nowIso = new Date().toISOString();
     const isEdit = Boolean(payload.skillId && aiSkills.some((s) => s.skillId === payload.skillId));
-    const skillId = payload.skillId || `skill_custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const skillId = payload.skillId || generateSecureId('skill_custom_', 6);
     const slug = payload.name
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
@@ -1600,7 +1601,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
     authToken?: string;
   }) => {
     const nowIso = new Date().toISOString();
-    const connectorId = `mcp_custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const connectorId = generateSecureId('mcp_custom_', 6);
     const slug = payload.name
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
@@ -2439,15 +2440,18 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
                       <span>Verified Live Market Grounding:</span>
                     </p>
                     <div className="flex flex-wrap gap-2">
-                      {msg.groundingUrls.map((url, i) => (
-                        <a
-                          key={i}
-                          href={url.uri}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 font-mono text-[11px] bg-neutral-100 dark:bg-neutral-800/80 px-2 py-1 rounded-md"
-                        >
-                          <span>{url.title}</span>
+                      {msg.groundingUrls.map((url, i) => {
+                        const safeHref = getSafeExternalHref(url.uri);
+                        if (!safeHref) return null;
+                        return (
+                          <a
+                            key={i}
+                            href={safeHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 font-mono text-[11px] bg-neutral-100 dark:bg-neutral-800/80 px-2 py-1 rounded-md"
+                          >
+                            <span>{url.title}</span>
                           <svg
                             className="w-3 h-3"
                             fill="none"
@@ -2460,9 +2464,10 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
                               strokeWidth={2}
                               d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"
                             />
-                          </svg>
-                        </a>
-                      ))}
+                            </svg>
+                          </a>
+                        );
+                      })}
                     </div>
                   </div>
                 )}

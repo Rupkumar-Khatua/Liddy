@@ -6,6 +6,7 @@ import { useFinMind } from '../context/FinMindContext';
 import { UPIPaymentModal } from './UPIPaymentModal';
 import { PayPalPaymentModal } from './PayPalPaymentModal';
 import { generatePayPalBrandedQr, resolvePayPalCheckoutUrl } from '../utils/paypalQr';
+import { getSafeExternalHref } from '../utils/security';
 import {
   buildPrintableInvoiceHtml,
   PAPER_FORMAT_SPECS,
@@ -625,10 +626,10 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
                       <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 pt-0.5">
                         ✓ Paid via PayPal{paymentStatusHook.captureRef ? ` (Ref: ${paymentStatusHook.captureRef})` : ''}
                       </p>
-                    ) : paypalCheckoutUrl ? (
+                    ) : getSafeExternalHref(paypalCheckoutUrl) ? (
                       <div className="no-print flex flex-wrap items-center gap-3 pt-0.5" data-non-essential="true">
                         <a
-                          href={paypalCheckoutUrl}
+                          href={getSafeExternalHref(paypalCheckoutUrl)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-xs font-bold text-[#003087] dark:text-sky-400 hover:underline"

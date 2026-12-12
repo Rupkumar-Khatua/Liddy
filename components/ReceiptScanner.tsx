@@ -11,6 +11,7 @@ import {
 import { ICONS } from '../constants';
 import { useFinMind } from '../context/FinMindContext';
 import { diagnoseMediaAccessFailure } from '../utils/mediaPermissions';
+import { generateSecureDigits } from '../utils/security';
 import {
   buildPrintableInvoiceHtml,
   PAPER_FORMAT_SPECS,
@@ -54,7 +55,7 @@ const ReceiptScanner: React.FC<ReceiptScannerProps> = ({
   // Extracted Paper / Handwritten Bill State
   const [merchant, setMerchant] = useState('');
   const [invoiceNumber, setInvoiceNumber] = useState(
-    `BILL-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`
+    () => `BILL-${new Date().getFullYear()}-${generateSecureDigits(1000, 9999)}`
   );
   const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
   const [category, setCategory] = useState('Retail');

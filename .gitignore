@@ -10,7 +10,13 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+.env
+.env.*
+!.env.example
 *.local
+*.pem
+*.key
+DRAFT_firestore.rules
 .liddy_data/
 .liddy_*.json
 

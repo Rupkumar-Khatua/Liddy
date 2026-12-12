@@ -23,7 +23,44 @@ import { CURATED_FINANCE_SKILLS } from './services/agentExtensionsData.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DATA_DIR = path.join(process.cwd(), '.liddy_data');
+const DATA_DIR = path.resolve(process.cwd(), '.liddy_data');
+const DATA_DIR_PREFIX = DATA_DIR.endsWith(path.sep) ? DATA_DIR : `${DATA_DIR}${path.sep}`;
+
+function resolveSafeDataFile(fileName: string): string {
+  const safeBase = path.basename(String(fileName || 'data.json')).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const resolved = path.resolve(DATA_DIR, safeBase);
+  if (!resolved.startsWith(DATA_DIR_PREFIX)) {
+    throw new Error('Invalid server data file path.');
+  }
+  return resolved;
+}
+
+function cryptoSecureId(prefix: string, byteLen = 6): string {
+  return `${prefix}${Date.now().toString(36)}_${crypto.randomBytes(Math.max(4, Math.min(16, byteLen))).toString('hex')}`;
+}
+
+function cryptoAlphaCode(len = 6): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    out += chars.charAt(crypto.randomInt(0, chars.length));
+  }
+  return out;
+}
+
+function stripDangerousKeys<T>(input: T, depth = 0): T {
+  if (depth > 14 || input === null || typeof input !== 'object') return input;
+  if (Array.isArray(input)) {
+    return input.map((item) => stripDangerousKeys(item, depth + 1)) as unknown as T;
+  }
+  const cleanObj: Record<string, any> = {};
+  for (const [key, value] of Object.entries(input as Record<string, any>)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    cleanObj[key] = stripDangerousKeys(value, depth + 1);
+  }
+  return cleanObj as T;
+}
+
 function ensureDataDir(): void {
   try {
     if (!fs.existsSync(DATA_DIR)) {
@@ -36,8 +73,14 @@ function ensureDataDir(): void {
 
 function migrateRootJsonToDataDir(rootFileName: string, destFileName: string): string {
   ensureDataDir();
-  const rootPath = path.join(process.cwd(), rootFileName);
-  const destPath = path.join(DATA_DIR, destFileName);
+  const safeRootBase = path.basename(String(rootFileName || '')).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const rootDir = path.resolve(process.cwd());
+  const rootPrefix = rootDir.endsWith(path.sep) ? rootDir : `${rootDir}${path.sep}`;
+  const rootPath = path.resolve(rootDir, safeRootBase);
+  const destPath = resolveSafeDataFile(destFileName);
+  if (!rootPath.startsWith(rootPrefix)) {
+    return destPath;
+  }
   try {
     if (fs.existsSync(rootPath)) {
       if (!fs.existsSync(destPath)) {
@@ -46,7 +89,7 @@ function migrateRootJsonToDataDir(rootFileName: string, destFileName: string): s
       fs.unlinkSync(rootPath);
     }
   } catch (err) {
-    console.warn(`[DataDir] Migration notice for ${rootFileName}:`, err);
+    console.warn(`[DataDir] Migration notice for ${safeRootBase}:`, err);
   }
   return destPath;
 }
@@ -210,8 +253,13 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('X-DNS-Prefetch-Control', 'off');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader('Permissions-Policy', 'microphone=*, camera=*, geolocation=*');
+  if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   res.setHeader(
     'Content-Security-Policy',
     "base-uri 'self'; object-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; connect-src 'self' https: ws: wss:; frame-src 'self' https://*.paypal.com https://*.sandbox.paypal.com https://*.paypalobjects.com https://accounts.google.com https:; form-action 'self' https://*.paypal.com https://*.sandbox.paypal.com;"
@@ -358,7 +406,18 @@ app.use(
 );
 app.use('/api/mcp', aiRateLimiter);
 
-// Enable JSON payloads up to 25MB and preserve rawBody for webhook HMAC signature verification
+// Reject oversized JSON payloads on control/admin/billing endpoints (AI multimodal endpoints allow up to 25MB)
+app.use(
+  ['/api/payments', '/api/admin', '/api/analytics', '/api/access', '/api/ops', '/api/adsense', '/api/mcp'],
+  express.json({
+    limit: '512kb',
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
+
+// Enable JSON payloads up to 25MB for multimodal OCR/AI routes and preserve rawBody
 app.use(
   express.json({
     limit: '25mb',
@@ -367,6 +426,14 @@ app.use(
     },
   })
 );
+
+// Recursively strip prototype-pollution keys from all parsed JSON bodies
+app.use((req, _res, next) => {
+  if (req.body && typeof req.body === 'object') {
+    req.body = stripDangerousKeys(req.body);
+  }
+  next();
+});
 
 // ==========================================
 // GEMINI CLIENT & QUOTA CIRCUIT BREAKER
@@ -708,7 +775,7 @@ function recordFailure(
     return;
   }
   runtimeIncidents.unshift({
-    id: `inc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    id: cryptoSecureId('inc_', 4),
     timestamp: new Date().toISOString(),
     severity,
     subsystem,
@@ -1157,16 +1224,24 @@ function computeRelativeTimeAgo(dateInput?: string | number): string {
 }
 
 function decodeHtmlEntities(str: string): string {
-  return str
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-    .replace(/<[^>]*>/g, '')
-    .replace(/&amp;/g, '&')
+  let out = String(str || '').slice(0, 8000);
+  // Multi-pass CDATA & HTML tag removal so nested/malformed fragments cannot survive
+  for (let pass = 0; pass < 4; pass++) {
+    const next = out
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+      .replace(/<[^>]{0,2000}>/g, '');
+    if (next === out) break;
+    out = next;
+  }
+  return out
+    .replace(/[<>]/g, '')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&apos;/g, "'")
     .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -2288,7 +2363,7 @@ app.post('/api/analytics/event', async (req, res) => {
       }
     }
     const evt: RuntimeAnalyticsEvent = {
-      id: `evt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: cryptoSecureId('evt-', 5),
       eventType: String(eventType),
       featureWindow: String(featureWindow || 'home').slice(0, 64),
       userId: resolvedUserId.slice(0, 128),
@@ -4034,9 +4109,9 @@ app.post('/api/payments/create-intent', async (req, res) => {
     );
     const eff = getEffectivePayoutConfig();
     const hasPaypal = Boolean(eff.paypalClientId && eff.paypalClientSecret);
-    const paymentId = `pay_usd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const paymentId = cryptoSecureId('pay_usd_', 5);
     const clientSecret = `${paymentId}_secret_${crypto.randomBytes(8).toString('hex')}`;
-    const referenceCode = `LID-USD-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+    const referenceCode = `LID-USD-${cryptoAlphaCode(6)}`;
 
     const intent: RuntimePaymentRecord & RuntimePaymentIntentExtra = {
       paymentId,
@@ -4174,7 +4249,7 @@ app.post('/api/payments/paypal/create-order', async (req, res) => {
       body.planTier,
       body.billingCycle
     );
-    const paymentId = String(body.paymentId || `pay_usd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`).slice(0, 80);
+    const paymentId = String(body.paymentId || cryptoSecureId('pay_usd_', 5)).slice(0, 80);
     const existing = runtimePaymentIntents.get(paymentId);
     if (existing && existing.userId !== authUser.uid) {
       return res.status(403).json({ error: 'Forbidden: payment session belongs to a different account.' });
@@ -4182,7 +4257,7 @@ app.post('/api/payments/paypal/create-order', async (req, res) => {
     const resolvedTier = existing?.planTier || planTier;
     const resolvedCycle = existing?.billingCycle || billingCycle;
     const resolvedUsd = existing?.amountUsdEquivalent || amountUsdEquivalent;
-    const referenceCode = existing?.referenceCode || `LID-USD-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+    const referenceCode = existing?.referenceCode || `LID-USD-${cryptoAlphaCode(6)}`;
 
     const accessToken = await generatePayPalAccessToken();
     const amountUsd = Number(resolvedUsd).toFixed(2);
@@ -5167,16 +5242,40 @@ Return raw JSON only with keys:
         fullRaw += piece;
 
         if (!emittedTitle) {
-          const titleMatch = fullRaw.match(/"title"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-          if (titleMatch) {
-            try {
-              const decodedTitle = sanitizeCleanLine(JSON.parse(`"${titleMatch[1]}"`)).slice(0, 76);
-              if (decodedTitle) {
-                resolvedTitle = decodedTitle;
-                emittedTitle = true;
-                writeSse({ type: 'title', title: resolvedTitle });
+          const titleKeyIdx = fullRaw.indexOf('"title"');
+          if (titleKeyIdx !== -1) {
+            const colonIdx = fullRaw.indexOf(':', titleKeyIdx + 7);
+            const openQuoteIdx = colonIdx !== -1 ? fullRaw.indexOf('"', colonIdx + 1) : -1;
+            if (openQuoteIdx !== -1) {
+              let endQuoteIdx = -1;
+              let esc = false;
+              const maxEnd = Math.min(fullRaw.length, openQuoteIdx + 240);
+              for (let k = openQuoteIdx + 1; k < maxEnd; k++) {
+                const ch = fullRaw[k];
+                if (esc) {
+                  esc = false;
+                  continue;
+                }
+                if (ch === '\\') {
+                  esc = true;
+                  continue;
+                }
+                if (ch === '"') {
+                  endQuoteIdx = k;
+                  break;
+                }
               }
-            } catch {}
+              if (endQuoteIdx !== -1) {
+                try {
+                  const decodedTitle = sanitizeCleanLine(JSON.parse(fullRaw.slice(openQuoteIdx, endQuoteIdx + 1))).slice(0, 76);
+                  if (decodedTitle) {
+                    resolvedTitle = decodedTitle;
+                    emittedTitle = true;
+                    writeSse({ type: 'title', title: resolvedTitle });
+                  }
+                } catch {}
+              }
+            }
           }
         }
 
@@ -6269,9 +6368,15 @@ app.post('/api/gemini/agent', async (req, res) => {
           }
 
           if (Object.keys(patch).length > 0) {
-            const merged = { ...pendingUpdatesMap.get(tx.id), ...patch };
+            const existingPending = pendingUpdatesMap.get(tx.id) || {};
+            const merged = { ...existingPending, ...patch };
             pendingUpdatesMap.set(tx.id, merged);
-            Object.assign(tx, merged);
+            if (merged.merchant !== undefined) tx.merchant = merged.merchant;
+            if (merged.category !== undefined) tx.category = merged.category;
+            if (merged.date !== undefined) tx.date = merged.date;
+            if (merged.amount !== undefined) tx.amount = merged.amount;
+            if (merged.isRecurring !== undefined) tx.isRecurring = merged.isRecurring;
+            if (merged.notes !== undefined) tx.notes = merged.notes;
             if (sampleChanges.length < 8) {
               sampleChanges.push(`Cleaned "${tx.merchant}" -> ${tx.category}`);
             }
@@ -6329,8 +6434,14 @@ app.post('/api/gemini/agent', async (req, res) => {
           if (upd.isRecurring !== undefined) patch.isRecurring = Boolean(upd.isRecurring);
           if (upd.notes !== undefined) patch.notes = String(upd.notes).slice(0, 400);
           if (Object.keys(patch).length > 0) {
-            pendingUpdatesMap.set(upd.id, { ...pendingUpdatesMap.get(upd.id), ...patch });
-            Object.assign(target, patch);
+            const existingPending = pendingUpdatesMap.get(upd.id) || {};
+            pendingUpdatesMap.set(upd.id, { ...existingPending, ...patch });
+            if (patch.merchant !== undefined) target.merchant = patch.merchant;
+            if (patch.amount !== undefined) target.amount = patch.amount;
+            if (patch.category !== undefined) target.category = patch.category;
+            if (patch.date !== undefined) target.date = patch.date;
+            if (patch.isRecurring !== undefined) target.isRecurring = patch.isRecurring;
+            if (patch.notes !== undefined) target.notes = patch.notes;
             updatedIds.push(upd.id);
           }
         }
@@ -7898,9 +8009,17 @@ Rules:
 - Do NOT wrap in markdown backticks. Do NOT use external image URLs or <script>.`,
       });
       const rawText = String(svgResp.text || '').trim().replace(/^```(?:svg|xml)?\s*/i, '').replace(/```$/i, '').trim();
-      const svgMatch = rawText.match(/<svg[\s\S]*<\/svg>/i);
-      if (svgMatch && !/<script/i.test(svgMatch[0])) {
-        const b64 = Buffer.from(svgMatch[0], 'utf8').toString('base64');
+      const svgStart = rawText.search(/<svg\b/i);
+      const svgEnd = rawText.toLowerCase().lastIndexOf('</svg>');
+      const extractedSvg = svgStart !== -1 && svgEnd > svgStart ? rawText.slice(svgStart, svgEnd + 6) : '';
+      const hasUnsafeSvgConstruct =
+        !extractedSvg ||
+        extractedSvg.length > 180_000 ||
+        /<\s*(script|foreignobject|iframe|object|embed|applet|link|meta|base|animate|set)\b/i.test(extractedSvg) ||
+        /\son[a-z]+\s*=/i.test(extractedSvg) ||
+        /(?:javascript|vbscript|data\s*:\s*text\/html|https?:\/\/)/i.test(extractedSvg);
+      if (extractedSvg && !hasUnsafeSvgConstruct) {
+        const b64 = Buffer.from(extractedSvg, 'utf8').toString('base64');
         return {
           imageUrl: `data:image/svg+xml;base64,${b64}`,
           format: 'vector-fallback',
@@ -8222,7 +8341,7 @@ app.post('/api/gemini/image-jobs', (req, res) => {
   const cleanPrompt = prompt.trim().slice(0, 800);
   const normStyle = normalizeStylePreset(style);
   const normRatio = normalizeAspectRatio(aspectRatio);
-  const jobId = `imgjob_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const jobId = cryptoSecureId('imgjob_', 5);
 
   const job: InternalImageJob = {
     jobId,
@@ -8249,8 +8368,14 @@ app.post('/api/gemini/image-jobs', (req, res) => {
   res.json(serializeImageJob(job));
 });
 
+const VALID_IMAGE_JOB_ID_REGEX = /^imgjob_[a-z0-9_]{6,48}$/i;
+
 app.get('/api/gemini/image-jobs/:jobId', (req, res) => {
-  const job = runtimeImageJobs.get(req.params.jobId);
+  const jobId = String(req.params.jobId || '');
+  if (!VALID_IMAGE_JOB_ID_REGEX.test(jobId)) {
+    return res.status(400).json({ error: 'Invalid image job identifier.' });
+  }
+  const job = runtimeImageJobs.get(jobId);
   if (!job) {
     return res.status(404).json({ error: 'Image render job not found or expired.' });
   }
@@ -8258,7 +8383,11 @@ app.get('/api/gemini/image-jobs/:jobId', (req, res) => {
 });
 
 app.post('/api/gemini/image-jobs/:jobId/fallback', async (req, res) => {
-  const job = runtimeImageJobs.get(req.params.jobId);
+  const jobId = String(req.params.jobId || '');
+  if (!VALID_IMAGE_JOB_ID_REGEX.test(jobId)) {
+    return res.status(400).json({ error: 'Invalid image job identifier.' });
+  }
+  const job = runtimeImageJobs.get(jobId);
   if (!job) {
     return res.status(404).json({ error: 'Image render job not found or expired.' });
   }
@@ -8277,7 +8406,11 @@ app.post('/api/gemini/image-jobs/:jobId/fallback', async (req, res) => {
 });
 
 app.delete('/api/gemini/image-jobs/:jobId', (req, res) => {
-  const job = runtimeImageJobs.get(req.params.jobId);
+  const jobId = String(req.params.jobId || '');
+  if (!VALID_IMAGE_JOB_ID_REGEX.test(jobId)) {
+    return res.status(400).json({ error: 'Invalid image job identifier.' });
+  }
+  const job = runtimeImageJobs.get(jobId);
   if (job) {
     job.cancelled = true;
     job.status = 'cancelled';
@@ -8761,7 +8894,7 @@ app.post('/api/gemini/generate-invoice', async (req, res) => {
     const today = new Date().toISOString().split('T')[0];
     const systemPrompt = `You are an expert digital accountant and billing architect.
 Convert the user's natural language request into a clean, complete, structured invoice object.
-Default date is today (${today}). Auto-generate a professional invoiceNumber (e.g., INV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}).
+Default date is today (${today}). Auto-generate a professional invoiceNumber (e.g., INV-${new Date().getFullYear()}-${crypto.randomInt(1000, 10000)}).
 Determine or respect the industry: 'RETAIL' | 'TECH' | 'DINING' | 'HEALTHCARE' | 'SERVICES'.
 Preferred industry if provided: ${preferredIndustry || 'SERVICES'}.
 For items, accurately calculate total = (quantity * unitPrice) * (1 - (discountPercent || 0)/100) * (1 + (taxPercent || 0)/100).
@@ -8868,8 +9001,8 @@ Return the updated invoice object as raw JSON.`;
 // ==========================================
 // 12. WEBSOCKET SERVER FOR GEMINI LIVE API & MARKET STREAM
 // ==========================================
-const wss = new WebSocketServer({ noServer: true });
-const marketWss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+const marketWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
 const LIVE_VOICE_TOOLS: FunctionDeclaration[] = [
   {
@@ -9301,7 +9434,8 @@ wss.on('connection', async (clientWs: WebSocket, req?: http.IncomingMessage) => 
   clientWs.on('message', (data: any) => {
     if (isClosed) return;
     try {
-      const payload = JSON.parse(data.toString());
+      const payload = stripDangerousKeys(JSON.parse(data.toString()));
+      if (!payload || typeof payload !== 'object') return;
       if (payload.type === 'context_sync' && payload.snapshot) {
         workspaceSnapshot = payload.snapshot;
         return;
@@ -9899,8 +10033,9 @@ interface ServerCollabRoomState {
   deniedKeys: Map<string, ServerCollabDeniedEntry>;
 }
 
-const collabWss = new WebSocketServer({ noServer: true });
+const collabWss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
 const activeCollabRooms = new Map<string, ServerCollabRoomState>();
+const MAX_ACTIVE_COLLAB_ROOMS = 200;
 
 function broadcastToRoom(room: ServerCollabRoomState, messageObj: any, excludeClientId?: string) {
   const encoded = JSON.stringify(messageObj);
@@ -10053,13 +10188,26 @@ collabWss.on('connection', (clientWs: WebSocket, req?: http.IncomingMessage) => 
     return;
   }
 
-  const clientId = `peer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const clientId = cryptoSecureId('peer_', 4);
   const guestKey = userId ? `uid:${userId}` : rawGuestKey ? `guest:${rawGuestKey}` : `sess:${clientId}`;
   const palette = ['#4F46E5', '#10B981', '#0284C7', '#D97706', '#E11D48', '#7C3AED'];
-  const color = palette[Math.floor(Math.random() * palette.length)];
+  const color = palette[crypto.randomInt(0, palette.length)];
 
   let room = activeCollabRooms.get(roomCode);
   if (!room) {
+    if (activeCollabRooms.size >= MAX_ACTIVE_COLLAB_ROOMS) {
+      for (const [k, existingRoom] of activeCollabRooms.entries()) {
+        if (existingRoom.participants.size === 0 && existingRoom.waitingPeers.size === 0) {
+          activeCollabRooms.delete(k);
+        }
+      }
+      if (activeCollabRooms.size >= MAX_ACTIVE_COLLAB_ROOMS) {
+        try {
+          clientWs.close(1013, 'Server room capacity reached');
+        } catch {}
+        return;
+      }
+    }
     room = {
       roomCode,
       hostClientId: null,
@@ -10151,8 +10299,8 @@ collabWss.on('connection', (clientWs: WebSocket, req?: http.IncomingMessage) => 
 
   clientWs.on('message', (raw: any) => {
     try {
-      const msg = JSON.parse(raw.toString());
-      if (!room) return;
+      const msg = stripDangerousKeys(JSON.parse(raw.toString()));
+      if (!msg || typeof msg !== 'object' || !room) return;
 
       // Host-only admission and moderation commands
       if (clientId === room.hostClientId && room.participants.has(clientId)) {
@@ -10308,7 +10456,7 @@ collabWss.on('connection', (clientWs: WebSocket, req?: http.IncomingMessage) => 
         const cleanEmoji = msg.emoji.slice(0, 12);
         broadcastToRoom(room, {
           type: 'room_reaction',
-          id: `react_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          id: cryptoSecureId('react_', 4),
           clientId,
           senderName: name,
           emoji: cleanEmoji,
@@ -10317,7 +10465,7 @@ collabWss.on('connection', (clientWs: WebSocket, req?: http.IncomingMessage) => 
         const cleanText = msg.text.trim().slice(0, 600);
         if (cleanText) {
           const entry = {
-            id: `chat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            id: cryptoSecureId('chat_', 4),
             clientId,
             senderName: name,
             senderColor: color,
@@ -10749,6 +10897,16 @@ function releaseWsSlot(ip: string, ws: WebSocket) {
 server.on('upgrade', (request, socket, head) => {
   const { pathname } = new URL(request.url || '', `http://${request.headers.host || 'localhost'}`);
   if (pathname !== '/api/live' && pathname !== '/api/market-stream' && pathname !== '/api/collab-room') {
+    socket.destroy();
+    return;
+  }
+
+  const originHeader = typeof request.headers.origin === 'string' ? request.headers.origin : undefined;
+  const hostHeader = typeof request.headers.host === 'string' ? request.headers.host : undefined;
+  if (originHeader && !isAllowedCorsOrigin(originHeader, hostHeader)) {
+    try {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    } catch {}
     socket.destroy();
     return;
   }

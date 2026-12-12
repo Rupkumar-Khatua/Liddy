@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { flushSync } from 'react-dom';
+import { generateSecureId } from '../utils/security';
 import {
   Transaction,
   Goal,
@@ -864,7 +865,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       // Mirror to Firestore analytics_events when signed in
       if (firebaseUid) {
-        const eventId = sanitizeDocId(`evt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+        const eventId = sanitizeDocId(generateSecureId('evt_', 6));
         const path = `analytics_events/${eventId}`;
         try {
           await setDoc(doc(db, 'analytics_events', eventId), {
@@ -1538,7 +1539,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (
       input: Omit<OrganizationRecord, 'orgId' | 'createdAt' | 'updatedAt' | 'ownerUserId'>
     ): Promise<OrganizationRecord | null> => {
-      const orgId = sanitizeDocId(`org-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`);
+      const orgId = sanitizeDocId(generateSecureId('org-', 6));
       const ownerId = firebaseUid || 'admin';
       const nowIso = new Date().toISOString();
       const record: OrganizationRecord = {
@@ -2950,7 +2951,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [currencySymbol, currencyPlacement]);
 
   const addTransaction = (t: Omit<Transaction, 'id' | 'status'> & { status?: 'completed' | 'pending' }) => {
-    const id = sanitizeDocId('tx-' + Date.now().toString() + '-' + Math.random().toString(36).substring(2, 6));
+    const id = sanitizeDocId(generateSecureId('tx-', 6));
     const newTransaction: Transaction = {
       ...t,
       id,
@@ -3024,7 +3025,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const updateMap = new Map(updates.map((u) => [u.id, u.updates]));
       const newlyAddedTx: Transaction[] = adds.map((item, idx) => ({
         ...item,
-        id: sanitizeDocId(`tx-${Date.now().toString()}-${idx}-${Math.random().toString(36).slice(2, 5)}`),
+        id: sanitizeDocId(generateSecureId(`tx-${idx}-`, 6)),
         status: item.status || 'completed',
       }));
 
@@ -3163,7 +3164,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       paidAt?: string;
     }
   ): Invoice => {
-    const id = sanitizeDocId('inv-' + Date.now().toString() + '-' + Math.random().toString(36).substring(2, 5));
+    const id = sanitizeDocId(generateSecureId('inv-', 6));
     const status = inv.paymentStatus || 'unpaid';
     const newInvoice: Invoice = {
       ...inv,
@@ -3388,7 +3389,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [pendingPaypalCapture, invoices]);
 
   const addGoal = (g: Omit<Goal, 'id' | 'createdAt'>) => {
-    const id = sanitizeDocId('goal-' + Date.now().toString() + '-' + Math.random().toString(36).substring(2, 5));
+    const id = sanitizeDocId(generateSecureId('goal-', 6));
     const newGoal: Goal = {
       ...g,
       id,

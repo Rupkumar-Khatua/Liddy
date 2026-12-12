@@ -7,6 +7,7 @@ import { Invoice, StockHolding, StockPortfolioState, WindowId } from '../types';
 import { InvoiceDetailModal } from './InvoiceDetailModal';
 import { UPIPaymentModal } from './UPIPaymentModal';
 import { GLOBAL_CURRENCY_OPTIONS } from '../utils/financeMath';
+import { generateSecureDigits, generateSecureId } from '../utils/security';
 
 // Non-purple high-clarity financial palette
 const COLORS = ['#0F766E', '#0284C7', '#10B981', '#D97706', '#E11D48', '#475569'];
@@ -81,7 +82,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
   const [timeframe, setTimeframe] = useState<'daily' | 'weekly'>('daily');
   const [inspectingInvoice, setInspectingInvoice] = useState<Invoice | null>(null);
   const [settlingInvoice, setSettlingInvoice] = useState<Invoice | null>(null);
-  const [greetingVariant, setGreetingVariant] = useState<number>(() => Math.floor(Math.random() * 4));
+  const [greetingVariant, setGreetingVariant] = useState<number>(() => generateSecureDigits(0, 3));
 
   // Automatically evolve greeting and summary subtitles over time without manual refreshing
   useEffect(() => {
@@ -223,7 +224,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
     if (!sym || sh <= 0) return;
 
     const item: StockHolding = {
-      id: `stk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: generateSecureId('stk-', 6),
       symbol: sym,
       name: newCompany.trim() || sym,
       shares: sh,

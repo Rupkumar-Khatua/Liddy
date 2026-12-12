@@ -4,6 +4,7 @@ import { Invoice } from '../types';
 import { useFinMind } from '../context/FinMindContext';
 import { acquireBodyScrollLock } from '../utils/scrollLock';
 import { generatePayPalBrandedQr, resolvePayPalCheckoutUrl } from '../utils/paypalQr';
+import { getSafeExternalHref } from '../utils/security';
 import {
   useInvoicePaymentStatus,
   InvoicePaymentStatusHook,
@@ -448,9 +449,9 @@ export const PayPalPaymentModal: React.FC<PayPalPaymentModalProps> = ({
         {/* Action Buttons */}
         <div className="space-y-2">
           <div className="flex gap-3">
-            {checkoutUrl && amount > 0 ? (
+            {getSafeExternalHref(checkoutUrl) && amount > 0 ? (
               <a
-                href={checkoutUrl}
+                href={getSafeExternalHref(checkoutUrl)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="flex-1 py-3 px-4 rounded-xl bg-[#003087] hover:bg-[#002569] text-white text-xs font-bold transition-all text-center flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"

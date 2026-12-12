@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { Voice3DOrb } from './Voice3DOrb';
 import { useVoiceOrchestrator } from '../context/VoiceContext';
+import { getSafeExternalHref } from '../utils/security';
 
 export const LiveAdvisor: React.FC = () => {
   const {
@@ -172,9 +173,9 @@ export const LiveAdvisor: React.FC = () => {
               >
                 Retry Mic
               </button>
-              {permissionNotice.isIframeBlocked && typeof window !== 'undefined' && (
+              {permissionNotice.isIframeBlocked && typeof window !== 'undefined' && getSafeExternalHref(window.location.href) && (
                 <a
-                  href={window.location.href}
+                  href={getSafeExternalHref(window.location.href)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex-1 py-2 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold text-center transition-colors"

@@ -12,6 +12,7 @@ import { useFinMind } from '../context/FinMindContext';
 import { generateInvoiceFromPrompt, perfectInvoiceWithAI } from '../services/geminiService';
 import { UPIPaymentModal } from './UPIPaymentModal';
 import { PayPalPaymentModal } from './PayPalPaymentModal';
+import { generateSecureDigits } from '../utils/security';
 import {
   buildPrintableInvoiceHtml,
   PAPER_FORMAT_SPECS,
@@ -68,7 +69,7 @@ export const InvoiceGenerator: React.FC<InvoiceGeneratorProps> = ({ onSaved, onC
   const [paperFormat, setPaperFormat] = useState<InvoicePaperFormat>('a4');
 
   const [invoiceNumber, setInvoiceNumber] = useState(
-    `INV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`
+    () => `INV-${new Date().getFullYear()}-${generateSecureDigits(1000, 9999)}`
   );
   const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
   const [dueDate, setDueDate] = useState(new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0]);

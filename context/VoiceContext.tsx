@@ -12,6 +12,7 @@ import {
   diagnoseMediaAccessFailure,
   MediaBlockDiagnosis,
 } from '../utils/mediaPermissions';
+import { generateSecureId, generateSecureDigits } from '../utils/security';
 
 export type VoiceOrbPhase = 'listening' | 'thinking' | 'speaking' | 'confirming';
 
@@ -822,7 +823,7 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
             }
             const modeRaw = String(args?.mode || 'agent').toLowerCase();
             const mode = ['chat', 'web', 'agent', 'ocr'].includes(modeRaw) ? modeRaw : 'agent';
-            const payload = { id: `va_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, prompt: promptText, mode };
+            const payload = { id: generateSecureId('va_', 6), prompt: promptText, mode };
             if (args?.openView === true) {
               (window as any).__liddyPendingVoiceAgentCommand = payload;
               acts.onNavigateWindow('agent');
@@ -980,7 +981,7 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
               ? (String(args.industry).toUpperCase() as any)
               : 'SERVICES';
             const created = acts.addInvoice({
-              invoiceNumber: `INV-${Math.floor(10000 + Math.random() * 89999)}`,
+              invoiceNumber: `INV-${generateSecureDigits(10000, 99999)}`,
               date: today,
               dueDate: due,
               senderName: 'Workspace Billing',
@@ -1115,7 +1116,7 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
 
           case 'create_vision_mindmap': {
             const topic = String(args?.topic || 'Financial Strategy').trim();
-            const payload = { id: `vv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, action: 'mindmap', topic };
+            const payload = { id: generateSecureId('vv_', 6), action: 'mindmap', topic };
             (window as any).__liddyPendingVoiceVisionCommand = payload;
             if (args?.openView === true) {
               acts.onNavigateWindow('vision');
@@ -1158,7 +1159,7 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
             const slideCount = Math.max(4, Math.min(15, Number(args?.slideCount) || 6));
             const theme = args?.theme ? String(args.theme) : 'midnight';
             const audience = args?.audience ? String(args.audience) : 'Executive';
-            const payload = { id: `vv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, action: 'slides', topic, slideCount, theme };
+            const payload = { id: generateSecureId('vv_', 6), action: 'slides', topic, slideCount, theme };
             (window as any).__liddyPendingVoiceVisionCommand = payload;
             if (args?.openView === true) {
               acts.onNavigateWindow('vision');

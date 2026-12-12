@@ -206,7 +206,7 @@ export const HyperswitchCheckoutModal: React.FC<HyperswitchCheckoutModalProps> =
     let buttonsInstance: { render: (el: HTMLElement) => Promise<void>; isEligible?: () => boolean; close?: () => Promise<void> } | null = null;
     setPaypalSdkLoading(true);
     setErrorMsg(null);
-    container.innerHTML = '';
+    container.replaceChildren();
 
     loadScript({
       clientId: payoutConfig.paypalClientId,
@@ -217,7 +217,7 @@ export const HyperswitchCheckoutModal: React.FC<HyperswitchCheckoutModalProps> =
     })
       .then((paypal) => {
         if (cancelled || !paypal?.Buttons || !paypalButtonsContainerRef.current) return;
-        paypalButtonsContainerRef.current.innerHTML = '';
+        paypalButtonsContainerRef.current.replaceChildren();
         const instance = paypal.Buttons({
           style: {
             layout: 'vertical',
