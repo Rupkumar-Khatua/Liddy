@@ -36,7 +36,7 @@
     "eslint": "^10.17.0",
     "tsx": "^4.23.15",
     "typescript": "~5.8.2",
-    "vite": "^7.3.8"
+    "vite": "^8.4.2"
   },
   "overrides": {
     "@babel/core": "^7.29.19",
