@@ -7,6 +7,11 @@ on:
     branches: ["main"]
   schedule:
     - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   actions: read
@@ -15,7 +20,7 @@ permissions:
 
 jobs:
   analyze:
-    name: Analyze (javascript-typescript)
+    name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
 
     strategy:
@@ -27,13 +32,102 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+      - name: Initialize CodeQL (v4)
+        uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
+          build-mode: none
           queries: +security-extended,security-and-quality
+          config-file: ./.github/codeql/codeql-config.yml
 
-      - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+      - name: Perform CodeQL Analysis (Generate SARIF)
+        uses: github/codeql-action/analyze@v4
         with:
+          category: "/language:${{ matrix.language }}"
+          output: ${{ runner.temp }}/codeql-results
+          upload: false
+
+      - name: Verify & Prepare SARIF Output
+        id: verify_sarif
+        shell: bash
+        run: |
+          node - <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+
+          const outDir = path.join(process.env.RUNNER_TEMP || '/tmp', 'codeql-results');
+          if (!fs.existsSync(outDir)) {
+            console.error(`SARIF output directory missing: ${outDir}`);
+            process.exit(1);
+          }
+
+          const sarifFiles = fs
+            .readdirSync(outDir)
+            .filter((name) => name.endsWith('.sarif'))
+            .map((name) => path.join(outDir, name));
+
+          if (sarifFiles.length === 0) {
+            console.error(`No .sarif files produced in ${outDir}`);
+            process.exit(1);
+          }
+
+          let totalResults = 0;
+          for (const filePath of sarifFiles) {
+            const raw = fs.readFileSync(filePath, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.runs) || parsed.runs.length === 0) {
+              console.error(`Invalid SARIF structure in ${filePath}: missing runs array`);
+              process.exit(1);
+            }
+            if (!parsed.version) {
+              parsed.version = '2.1.0';
+            }
+
+            let fileChanged = false;
+            for (const run of parsed.runs) {
+              if (!Array.isArray(run.results)) {
+                run.results = [];
+                fileChanged = true;
+              }
+              if (run.results.length > 4500) {
+                run.results = run.results.slice(0, 4500);
+                fileChanged = true;
+              }
+              totalResults += run.results.length;
+            }
+
+            if (fileChanged) {
+              fs.writeFileSync(filePath, JSON.stringify(parsed));
+            }
+
+            const sizeKb = (Buffer.byteLength(fs.readFileSync(filePath, 'utf8'), 'utf8') / 1024).toFixed(1);
+            console.log(`Verified SARIF: ${path.basename(filePath)} (${sizeKb} KB, ${parsed.runs.length} run(s), ${totalResults} result(s))`);
+          }
+
+          const targetPath = sarifFiles.length === 1 ? sarifFiles[0] : outDir;
+          if (process.env.GITHUB_OUTPUT) {
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `sarif_path=${targetPath}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `total_results=${totalResults}\n`);
+          }
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            fs.appendFileSync(
+              process.env.GITHUB_STEP_SUMMARY,
+              `### CodeQL SARIF Verification\n- **Files**: ${sarifFiles.map((f) => path.basename(f)).join(', ')}\n- **Total Findings**: ${totalResults}\n`
+            );
+          }
+          EOF
+
+      - name: Upload SARIF Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeql-sarif-${{ matrix.language }}
+          path: ${{ runner.temp }}/codeql-results/*.sarif
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ steps.verify_sarif.outputs.sarif_path }}
           category: "/language:${{ matrix.language }}"
