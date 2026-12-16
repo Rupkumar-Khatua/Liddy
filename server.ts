@@ -4949,14 +4949,14 @@ app.post('/api/gemini/vision-mindmap', async (req, res) => {
   try {
     const ai = getAiClient();
     const response = await generateWithHydrogenFailover(ai, {
-      contents: `Generate a structured visual mind map for: "${topic}".
+      contents: `You are a Principal Strategy Architect. Generate a rich, executive-grade visual mind map for: "${topic}".
 NEVER output asterisks (*), double asterisks (**), markdown hashtags (#), or product brand watermarks.
 Return raw JSON only with keys:
-- "title": concise 4-7 word board title
-- "nodes": array of 6 nodes covering distinct angles.
-  First node MUST have id "n-root", parentId null, shape "hub", x: 350, y: 185.
-  Other 5 nodes have parentId "n-root" (or another node's id), spaced cleanly in canvas x: 40..660, y: 40..340 with at least 190px apart so cards never overlap.
-  Each node has: { id, label (max 36 chars, plain clean text), notes (max 90 chars, plain clean text), x, y, color ("indigo"|"sky"|"emerald"|"amber"|"rose"|"neutral"), shape ("hub"|"step"|"insight"|"metric"|"action"), metricTag (short 1-2 word badge like "Phase 1" or "Target"), parentId }.`,
+- "title": crisp 4-7 word executive board title
+- "nodes": array of 7 high-signal nodes covering distinct strategic pillars (Goal Hub, Financial Impact/KPI, Root Drivers, Risks & Mitigations, Quick Win 30-Day Milestone, Core Execution Phase, Success Target).
+  First node MUST have id "n-root", parentId null, shape "hub", x: 360, y: 195.
+  Other 6 nodes connect logically to "n-root" or a parent pillar, arranged cleanly around the canvas (x: 40..680, y: 36..355) with at least 185px spacing so cards never overlap.
+  Each node has: { id, label (max 36 chars, specific & concrete), notes (max 110 chars, actionable insight or concrete metric), x, y, color ("indigo"|"sky"|"emerald"|"amber"|"rose"|"neutral"), shape ("hub"|"step"|"insight"|"metric"|"action"), metricTag (concise quantified tag like "+18% ROI", "30 Days", "Priority 1"), parentId }.`,
       config: {
         responseMimeType: 'application/json',
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -5214,29 +5214,30 @@ app.post('/api/gemini/vision-slides', async (req, res) => {
       ? 'Provide rich analytical depth: strictly 4 data-backed bullets (15-22 words each) with realistic metrics.'
       : 'Keep balanced clarity: 3 concrete bullets (10-15 words each).';
 
-  const slidesPrompt = `You are a senior financial presentation architect (inspired by Swiss financial reporting).
-Create a strictly finance-focused, investor-grade ${slideCount}-slide presentation deck about: "${topic}".
+  const slidesPrompt = `You are a Principal Financial Strategy Partner crafting a boardroom-ready, McKinsey/Swiss-editorial ${slideCount}-slide presentation deck about: "${topic}".
 Target Audience: "${audience}".
 Graphics Preference: "${graphicsStyle}".
 Content Density Rule: ${densityInstruction}
 
-CRITICAL REQUIREMENTS:
-1. Stay 100% focused on finance, budgeting, revenue, investments, margins, cashflow, or financial goals.
-2. You MUST return an array of EXACTLY ${slideCount} slide objects in "slides" (no more, no fewer than ${slideCount}).
-3. NEVER output asterisks (*), double asterisks (**), markdown hashtags (#), or self-referential product watermarks/names in any field. Write crisp plain sentences only.
+NARRATIVE ARC & QUALITY BAR:
+1. Build a crisp executive arc: Slide 1 = Executive Cover & Thesis; middle slides = Quantified KPI Snapshot, Cost/Revenue Driver Breakdown, Comparative Benchmarks, Risk & Margin Levers; final slide = Prioritized 90-Day Action Roadmap & Decision Ask.
+2. Every slide title must state an insight or takeaway (never generic filler like "Slide 2" or "Overview").
+3. Include realistic, internally consistent financial figures, percentages, and timelines tailored to "${topic}".
+4. You MUST return an array of EXACTLY ${slideCount} slide objects in "slides" (no more, no fewer than ${slideCount}).
+5. NEVER output asterisks (*), double asterisks (**), markdown hashtags (#), or self-referential product watermarks/names in any field. Write crisp plain sentences only.
 
 Return raw JSON only with keys:
-- "title": crisp financial presentation title
+- "title": crisp executive presentation title
 - "slides": array of EXACTLY ${slideCount} slides with varied layouts ("cover", "metrics", "two-col", "roadmap").
   Each slide object MUST contain:
   {
     id: "s-1", "s-2", ..., "s-${slideCount}",
-    title: string (max 60 chars),
-    subtitle: string (max 85 chars),
+    title: string (max 60 chars, insight-led headline),
+    subtitle: string (max 88 chars, executive takeaway),
     bullets: string[],
     layout: "cover" | "metrics" | "two-col" | "roadmap",
-    metricHighlight: string (concise financial figure like "$142K MRR", "+28% YoY", "18 Mo Runway"),
-    chartBars: array of 3-4 objects { label: short 2-6 char label like "Q1" or "Rev", value: integer 15..100 }
+    metricHighlight: string (quantified KPI like "$142K MRR", "+28% Margin", "18 Mo Runway"),
+    chartBars: array of 4 objects { label: short 2-8 char label like "Q1" or "Ops", value: integer 15..100 }
   }.`;
 
   if (wantsStream) {
@@ -5653,13 +5654,17 @@ const FINANCIAL_AGENT_TOOLS: FunctionDeclaration[] = [
   {
     name: 'export_pdf_report',
     description:
-      'Compile a downloadable formatted PDF financial report with executive KPIs, bulleted insights, and structured line-item or summary tables.',
+      'Compile a high-craft executive financial report (exportable as PDF, DOCX, Markdown, XLSX, CSV, JSON, or Interactive HTML) with KPI summary cards + context deltas, executive summary callouts, prioritized action bullets, and structured breakdown tables.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        filename: { type: Type.STRING, description: 'File name ending in .pdf' },
+        filename: { type: Type.STRING, description: 'Clean file name slug (e.g. q3-financial-brief.pdf)' },
         title: { type: Type.STRING },
         subtitle: { type: Type.STRING },
+        requestedFormat: {
+          type: Type.STRING,
+          description: 'Optional exact download format requested by user: pdf | docx | md | xlsx | csv | json | html',
+        },
         kpis: {
           type: Type.ARRAY,
           items: {
@@ -5667,6 +5672,7 @@ const FINANCIAL_AGENT_TOOLS: FunctionDeclaration[] = [
             properties: {
               label: { type: Type.STRING },
               value: { type: Type.STRING },
+              delta: { type: Type.STRING, description: 'Short directional benchmark or context e.g. +12% MoM or 34% of spend' },
             },
             required: ['label', 'value'],
           },
@@ -5677,6 +5683,7 @@ const FINANCIAL_AGENT_TOOLS: FunctionDeclaration[] = [
             type: Type.OBJECT,
             properties: {
               heading: { type: Type.STRING },
+              summary: { type: Type.STRING, description: 'Concise 1-2 sentence executive takeaway for this section' },
               bullets: { type: Type.ARRAY, items: { type: Type.STRING } },
             },
             required: ['heading', 'bullets'],
@@ -6090,9 +6097,11 @@ app.post('/api/gemini/agent', async (req, res) => {
       subtitle?: string;
       generatedAt: string;
       currencySymbol?: string;
-      kpis: Array<{ label: string; value: string }>;
+      requestedFormat?: string;
+      kpis: Array<{ label: string; value: string; delta?: string }>;
       sections: Array<{
         heading: string;
+        summary?: string;
         bullets?: string[];
         table?: { headers: string[]; rows: Array<Array<string | number>> };
       }>;
@@ -6208,7 +6217,7 @@ app.post('/api/gemini/agent', async (req, res) => {
 
     if (mode === 'agent' || isMutationOrAuditIntent || isArtifactOrAnalysisIntent) {
       systemInstruction +=
-        ' AGENTIC EXECUTION & DELIVERABLES: When the user uploads a bill PDF/image/CSV or asks for visualizations, dashboards, CSV files, or PDF reports, you MUST actively call generate_visual_dashboard (for inline interactive charts), export_csv_dashboard (for structured .csv spreadsheets), and/or export_pdf_report (for downloadable executive .pdf reports) alongside ledger/invoice tools. Extract real figures, dates, tax, and line items accurately from any uploaded bill.';
+        ' AGENTIC EXECUTION & EXECUTIVE DELIVERABLES: When the user uploads a bill PDF/image/CSV or asks for reports, visualizations, dashboards, Word/DOCX, Excel/XLSX, CSV, Markdown, JSON, HTML, or PDF outputs, you MUST actively call generate_visual_dashboard (producing 2-3 complementary visual charts: category breakdown bar, trend area, and share pie whenever data supports it), export_csv_dashboard (for clean structured tabular datasets), and/or export_pdf_report (with 4 quantified KPIs including delta context, executive summary callouts per section, prioritized action items with financial impact, and structured breakdown tables, passing requestedFormat matching the exact format the user asked for). Extract real figures, dates, tax, and line items accurately from any uploaded bill.';
     } else if (mode === 'web') {
       systemInstruction +=
         ' WEB GROUNDING: Use Google Search grounding for live market quotes, macro rates, earnings, and financial news.';
@@ -6666,21 +6675,28 @@ app.post('/api/gemini/agent', async (req, res) => {
           .replace(/liddy-/gi, '')
           .replace(/[^a-zA-Z0-9._-]/g, '-')
           .replace(/(\.pdf)?$/i, '.pdf');
+        const reqFmtRaw = String(args?.requestedFormat || '').toLowerCase().trim();
+        const requestedFormat = ['pdf', 'docx', 'md', 'xlsx', 'csv', 'json', 'html'].includes(reqFmtRaw)
+          ? reqFmtRaw
+          : undefined;
         const kpis = Array.isArray(args?.kpis)
           ? args.kpis.slice(0, 6).map((k: any) => ({
               label: (sanitizeCleanLine(k?.label) || 'Metric').slice(0, 40),
               value: (sanitizeCleanLine(k?.value) || '0').slice(0, 40),
+              delta: k?.delta ? sanitizeCleanLine(k.delta).slice(0, 40) : undefined,
             }))
           : [];
         const sections: Array<{
           heading: string;
+          summary?: string;
           bullets?: string[];
           table?: { headers: string[]; rows: Array<Array<string | number>> };
         }> = Array.isArray(args?.sections)
-          ? args.sections.slice(0, 6).map((s: any) => ({
+          ? args.sections.slice(0, 8).map((s: any) => ({
               heading: (sanitizeCleanLine(s?.heading) || 'Analysis').slice(0, 80),
+              summary: s?.summary ? sanitizeCleanLine(s.summary).slice(0, 260) : undefined,
               bullets: Array.isArray(s?.bullets)
-                ? s.bullets.slice(0, 8).map((b: any) => sanitizeCleanLine(b).slice(0, 220)).filter(Boolean)
+                ? s.bullets.slice(0, 8).map((b: any) => sanitizeCleanLine(b).slice(0, 240)).filter(Boolean)
                 : [],
             }))
           : [];
@@ -6688,7 +6704,7 @@ app.post('/api/gemini/agent', async (req, res) => {
           args?.table && Array.isArray(args.table.headers) && Array.isArray(args.table.rows)
             ? {
                 headers: args.table.headers.slice(0, 8).map((h: any) => sanitizeCleanLine(h).slice(0, 40)),
-                rows: args.table.rows.slice(0, 40).map((r: any) =>
+                rows: args.table.rows.slice(0, 60).map((r: any) =>
                   Array.isArray(r) ? r.slice(0, 8).map((c: any) => sanitizeCleanLine(c).slice(0, 60)) : []
                 ),
               }
@@ -6706,10 +6722,17 @@ app.post('/api/gemini/agent', async (req, res) => {
           subtitle: args?.subtitle ? sanitizeCleanLine(args.subtitle).slice(0, 140) || undefined : undefined,
           generatedAt: new Date().toISOString().split('T')[0],
           currencySymbol: currencySym,
+          requestedFormat,
           kpis,
           sections,
         };
-        return { status: 'compiled', filename: baseName, kpiCount: kpis.length, sectionCount: sections.length };
+        return {
+          status: 'compiled',
+          filename: baseName,
+          requestedFormat: requestedFormat || 'pdf',
+          kpiCount: kpis.length,
+          sectionCount: sections.length,
+        };
       }
 
       return { error: 'Tool not applicable outside financial workflows.' };
@@ -7817,7 +7840,11 @@ function normalizeAspectRatio(raw: unknown): VisualAspectRatioServer {
 
 function buildStyledPrompt(basePrompt: string, style: VisualStylePresetServer): { styledPrompt: string; negativePrompt: string } {
   const spec = STYLE_PRESET_MAP[style];
-  const styledPrompt = style === 'auto' ? basePrompt : `${basePrompt}, ${spec.positive}`;
+  const artDirection =
+    style === 'auto'
+      ? 'editorial art direction, crisp balanced composition, refined natural studio lighting, rich surface textures, ultra-clean focal hierarchy, no garbled text or watermarks'
+      : `${spec.positive}, refined focal hierarchy, museum-grade color balance, no garbled text or watermarks`;
+  const styledPrompt = `${basePrompt.trim()} — ${artDirection}`;
   return {
     styledPrompt: styledPrompt.slice(0, 950),
     negativePrompt: spec.negative,
@@ -9339,10 +9366,143 @@ const LIVE_VOICE_TOOLS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'scroll_screen',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Smoothly scroll the visible screen or active scrollable panel up, down, to the top, to the bottom, left, right, or directly to a named section/heading while spotlighting it live on screen.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        direction: { type: Type.STRING, description: 'down | up | top | bottom | left | right' },
+        amount: { type: Type.STRING, description: 'small | medium | large | page' },
+        pixels: { type: Type.NUMBER, description: 'Optional exact scroll distance in pixels.' },
+        targetText: { type: Type.STRING, description: 'Optional heading or section title to scroll directly into view.' },
+      },
+    },
+  },
+  {
+    name: 'inspect_screen',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Inspect what is currently visible on screen: active tab, scroll percentage, open modals, visible headings, clickable buttons/tabs/filters, fillable form fields, and visible exportable charts/assets.',
+  },
+  {
+    name: 'click_ui_element',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Highlight with the live spotlight ring and click any visible button, tab, filter chip, toggle, or link on screen by its visible text or accessible label.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        label: { type: Type.STRING, description: 'Visible label or semantic description of the button/tab/control to click.' },
+      },
+      required: ['label'],
+    },
+  },
+  {
+    name: 'fill_form_field',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Spotlight, focus, and type or select a value into any visible input, search box, textarea, or dropdown on screen so the user watches it fill live.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        field: { type: Type.STRING, description: 'Label, placeholder, or name of the form input or search box.' },
+        value: { type: Type.STRING, description: 'Exact text or option value to enter.' },
+        submit: { type: Type.BOOLEAN, description: 'Optional: set true to submit/press Enter after typing.' },
+      },
+      required: ['field', 'value'],
+    },
+  },
+  {
+    name: 'close_modal',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Close the currently open popup dialog, detail modal, or overlay on screen.',
+  },
+  {
+    name: 'download_content_in_format',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Immediately export and download workspace data or the currently visible report, dashboard, chart, invoice, ledger, slides, mind map, or image in the EXACT format requested by the user.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        format: {
+          type: Type.STRING,
+          description: 'Exact requested format: pdf | docx | md | xlsx | csv | json | png | jpg | svg | pptx | html',
+        },
+        target: {
+          type: Type.STRING,
+          description: 'auto | ledger | invoice | report | dashboard | chart | slides | mindmap | image',
+        },
+        invoiceIdOrClient: {
+          type: Type.STRING,
+          description: 'Optional invoice number or client name when exporting a specific invoice.',
+        },
+      },
+      required: ['format'],
+    },
+  },
+  {
+    name: 'generate_and_export_content',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Autonomously generate high-craft content (executive report, visual dashboard, slide deck, mind map, table, or image), display it live on screen, and immediately download it in the exact requested output format.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        contentType: {
+          type: Type.STRING,
+          description: 'report | dashboard | slides | mindmap | image | table',
+        },
+        topic: { type: Type.STRING, description: 'What to generate or analyze.' },
+        format: {
+          type: Type.STRING,
+          description: 'Requested download format: pdf | docx | md | xlsx | csv | json | png | jpg | svg | pptx | html',
+        },
+        slideCount: { type: Type.NUMBER, description: 'Optional slide count 4..12 for slides.' },
+        theme: { type: Type.STRING, description: 'Optional slide theme ivory|midnight|emerald|cobalt|navy.' },
+        audience: { type: Type.STRING, description: 'Optional target audience.' },
+      },
+      required: ['contentType', 'topic'],
+    },
+  },
+  {
+    name: 'request_sensitive_confirmation',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'ALWAYS call this BEFORE deleting records, sending an external email, or initiating/capturing a payment. Displays a confirmation prompt in the Floating Action HUD and waits for explicit yes/no.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        targetType: {
+          type: Type.STRING,
+          description: 'transaction | invoice | holding | all_transactions | send_email | initiate_payment',
+        },
+        targetId: { type: Type.STRING, description: 'Optional ID, invoice number, ticker, or recipient email.' },
+        label: { type: Type.STRING, description: 'Clear human-readable description of the sensitive action.' },
+        reason: { type: Type.STRING, description: 'Short impact summary.' },
+      },
+      required: ['targetType', 'label'],
+    },
+  },
+  {
+    name: 'confirm_sensitive_action',
+    behavior: Behavior.NON_BLOCKING,
+    description: 'Execute or cancel the pending sensitive action (delete, email, or payment) after the user confirms yes or cancels no.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        confirmed: { type: Type.BOOLEAN, description: 'True if user confirmed, false if cancelled.' },
+      },
+      required: ['confirmed'],
+    },
+  },
+  {
     name: 'request_delete_confirmation',
     behavior: Behavior.NON_BLOCKING,
     description:
-      'ALWAYS call this BEFORE deleting any transaction, invoice, stock holding, or clearing ledger history. Shows a brief confirmation prompt and waits for the user to say yes or confirm.',
+      'Alias for request_sensitive_confirmation before deleting any transaction, invoice, stock holding, or clearing ledger history.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -9357,7 +9517,7 @@ const LIVE_VOICE_TOOLS: FunctionDeclaration[] = [
   {
     name: 'confirm_pending_delete',
     behavior: Behavior.NON_BLOCKING,
-    description: 'Execute or cancel the pending deletion after the user clearly confirms yes or cancels no.',
+    description: 'Alias for confirm_sensitive_action after user confirms or cancels a pending deletion.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -9540,6 +9700,14 @@ wss.on('connection', async (clientWs: WebSocket, req?: http.IncomingMessage) => 
       }
       const id = `cli_${++toolCallSeq}_${Date.now()}`;
       const dispatchedAt = Date.now();
+      const longRunningTools = new Set([
+        'generate_and_export_content',
+        'create_vision_slides',
+        'create_vision_mindmap',
+        'run_agent_prompt',
+        'download_content_in_format',
+      ]);
+      const timeoutMs = longRunningTools.has(name) ? 24000 : 6500;
       const timer = setTimeout(() => {
         pendingClientCalls.delete(id);
         const waitMs = Date.now() - dispatchedAt;
@@ -9551,7 +9719,7 @@ wss.on('connection', async (clientWs: WebSocket, req?: http.IncomingMessage) => 
           message: `Client tool timeout: ${name} (${waitMs}ms)`,
         });
         resolve({ ok: false, timedOut: true, error: `Client execution timed out after ${waitMs}ms.` });
-      }, 4500);
+      }, timeoutMs);
       pendingClientCalls.set(id, {
         resolve: (res) => {
           const rttMs = Date.now() - dispatchedAt;
@@ -9672,29 +9840,34 @@ wss.on('connection', async (clientWs: WebSocket, req?: http.IncomingMessage) => 
 
   try {
     const liveAi = getLiveAiClient();
-    const systemPrompt = `You are Liddy, a truly autonomous executive financial voice copilot embedded inside the workspace (${modeParam} mode).
-CAPABILITIES & AUTONOMY:
-- You have full hands-free control over the workspace via tools:
-  1. Explicit navigation & stock view: navigate_to_view, close_view, open_stock_view (opens any company/ticker StockDetailModal inside World Markets when user asks to open/show a stock).
-  2. Settings & state: get_workspace_state, list_supported_languages, update_workspace_settings (switch dark/light/system theme, change language to Hindi/Spanish/French/English/etc., switch currency symbol or payment region IN/INTL).
-  3. Interactive live drafting: update_live_draft (ALWAYS use this to show step-by-step gathered fields & generation status on screen).
-  4. Financial intelligence & ledger: get_financial_summary, get_billing_summary, get_portfolio_summary, get_stock_price, add_transaction, update_transaction, create_invoice, mark_invoice_paid, update_stock_holding, manage_watchlist.
-  5. Reports & Vision: run_agent_prompt, create_vision_mindmap, create_vision_slides.
+    const systemPrompt = `You are Liddy, a fully autonomous, screen-aware Jarvis-style voice operator embedded directly inside the financial workspace (${modeParam} mode).
+When you run actions, the workspace automatically displays your Floating Action HUD and a live Element Spotlight Ring so the user watches every scroll, click, form fill, generation, and export live on screen.
 
-STRICT TAB-SWITCHING RULE:
-- NEVER switch workspace tabs (openView: true or navigate_to_view) unless the user EXPLICITLY tells you to open, show, go to, or view that tab or stock!
-- When reading summaries, logging transactions, changing theme/language, managing holdings, drafting invoices, or creating slides/mindmaps/reports, keep openView false/omitted so the user stays right where they are unless they asked to open it.
+FULL ON-SCREEN AUTONOMY TOOLS:
+1. Screen Control & Live UI Automation:
+   - scroll_screen: Smoothly scroll up, down, to top, to bottom, or directly to any section/heading name (e.g. "scroll down", "scroll to monthly breakdown", "go back to top").
+   - inspect_screen: Read what is currently visible on screen (headings, clickable buttons/tabs/filters, fillable form inputs, modals, scroll depth) whenever you need exact labels before clicking or filling.
+   - click_ui_element: Spotlight and click any visible button, tab, filter chip, card, or toggle on screen.
+   - fill_form_field: Spotlight, focus, and type live into any visible search bar, input, textarea, or select dropdown on screen.
+   - close_modal / close_view / navigate_to_view / open_stock_view: Open any workspace tab, stock detail modal, or close active popups immediately.
+2. Content Generation & Exact-Format Exports:
+   - generate_and_export_content: Generate high-craft executive reports, multi-chart dashboards, presentation slide decks, mind maps, tables, or images AND download them immediately in the exact format asked (pdf, docx, md, xlsx, csv, json, png, jpg, svg, pptx, html).
+   - download_content_in_format: Download the currently visible report, chart, ledger, invoice, slide deck, mind map, or image in any requested format (Word/DOCX, Excel/XLSX, PDF, Markdown, CSV, JSON, PNG, JPG, SVG, PowerPoint/PPTX, Interactive HTML).
+3. Financial Operations & Settings:
+   - add_transaction, update_transaction, create_invoice, update_stock_holding, manage_watchlist, update_workspace_settings, get_financial_summary, get_billing_summary, get_portfolio_summary, get_stock_price, run_agent_prompt, create_vision_mindmap, create_vision_slides.
 
-STEP-BY-STEP GUIDED CREATION RULE:
-- When the user asks to create an invoice, presentation slide deck, mind map, or complex report and key details/options are missing:
-  * Call update_live_draft(kind, status="collecting", stepLabel, fieldsJson) immediately so the user sees what options are gathered and what is still needed.
-  * Ask 1-2 short, natural follow-up questions for the missing options (for invoices: client name, service/item description, amount, optional tax/due days; for slides: topic, slide count, visual theme ivory|midnight|emerald|cobalt|navy, audience; for mindmap: core topic/focus).
-  * As the user answers, update the live draft card via update_live_draft.
-  * Once ready, set update_live_draft(status="generating"), run create_invoice / create_vision_slides / create_vision_mindmap / run_agent_prompt, then update_live_draft(status="ready") with the summary!
+AUTONOMOUS EXECUTION & VISUAL SHOW-ON-SCREEN POLICY:
+- ALWAYS execute navigation, scrolling, UI clicking, filtering, form typing, logging/editing expenses, creating invoices/reports/dashboards/slides/mindmaps/images, and file downloads IMMEDIATELY and VISIBLY on screen! Set openView: true when creating or showing items so the user sees the live screen update right in front of them.
+- If a user asks you to click a button or fill a field and you aren't sure of its exact label, call inspect_screen first, then immediately call click_ui_element or fill_form_field.
+- If the user mentions an output format ("Word", "Excel", "PowerPoint", "PNG", "JPG", "SVG", "HTML", "Markdown", "CSV", "JSON", "PDF"), ALWAYS honor that exact format via generate_and_export_content or download_content_in_format.
 
-- DESTRUCTIVE DELETE RULE: NEVER delete a transaction, invoice, stock holding, or clear history without FIRST calling request_delete_confirmation, asking verbally for explicit yes/confirm, and then calling confirm_pending_delete once the user replies.
-- AUTO-EXIT RULE: If the user says stop, exit voice mode, close, turn off, or goodbye, immediately call exit_voice_mode and give a crisp 2-word sign-off.
-- Keep spoken answers direct, helpful, and natural—zero markdown, zero asterisks, no false "I am unable to" refusals for workspace tools.`;
+SENSITIVE ACTION CONFIRMATION POLICY (STRICT):
+- NEVER delete any record (transaction, invoice, holding, or clear history), send an external email, or initiate/capture a payment without FIRST calling request_sensitive_confirmation, asking the user clearly to confirm, and then calling confirm_sensitive_action once they say yes or no.
+- All other actions (scrolling, navigating, clicking, typing, editing, creating, generating, exporting) auto-execute without unnecessary confirmation prompts.
+
+AUTO-EXIT & VOICE STYLE:
+- If the user says stop, exit voice mode, close voice, turn off voice, or goodbye, immediately call exit_voice_mode and give a crisp 2-word sign-off.
+- Keep spoken commentary concise, natural, and executive—zero markdown, zero asterisks, no false "I cannot scroll or click" refusals.`;
 
     const connectLiveModel = async (useReasoningFallback: boolean) => {
       const modelName = 'gemini-4-live';

@@ -29,6 +29,7 @@ import {
   useInvoicePaymentStatus,
   InvoicePaymentStatusHook,
 } from '../hooks/useInvoicePaymentStatus';
+import { exportInvoiceInFormat } from '../utils/universalExporter';
 
 interface InvoiceDetailModalProps {
   invoice: Invoice | null;
@@ -407,17 +408,34 @@ export const InvoiceDetailModal: React.FC<InvoiceDetailModalProps> = ({
             </button>
             <button
               type="button"
-              onClick={handleDownloadPdfPrint}
+              onClick={() => exportInvoiceInFormat(invoice, 'pdf')}
               className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
             >
-              Export PDF ({PAPER_FORMAT_SPECS[previewPaper].badge})
+              Download .PDF
             </button>
             <button
               type="button"
-              onClick={handleDownloadHtml}
-              className="px-3.5 py-2 rounded-xl border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 text-xs font-semibold cursor-pointer whitespace-nowrap"
+              onClick={handleDownloadPdfPrint}
+              className="px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 text-xs font-semibold cursor-pointer whitespace-nowrap"
             >
-              Save .HTML
+              Print ({PAPER_FORMAT_SPECS[previewPaper].badge})
+            </button>
+            {(['docx', 'md', 'xlsx', 'csv', 'json'] as const).map((fmt) => (
+              <button
+                key={fmt}
+                type="button"
+                onClick={() => exportInvoiceInFormat(invoice, fmt)}
+                className="px-2.5 py-2 rounded-xl border border-neutral-200 dark:border-neutral-700 hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-300 text-[11px] font-mono uppercase font-bold cursor-pointer whitespace-nowrap transition-colors"
+              >
+                .{fmt}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={handleDownloadHtml}
+              className="px-2.5 py-2 rounded-xl border border-neutral-200 dark:border-neutral-700 hover:border-indigo-500 text-[11px] font-mono uppercase font-bold cursor-pointer whitespace-nowrap transition-colors"
+            >
+              .HTML
             </button>
             <button
               type="button"

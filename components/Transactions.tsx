@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { useFinMind } from '../context/FinMindContext';
+import { exportTransactionsInFormat } from '../utils/universalExporter';
 import ReceiptScanner from './ReceiptScanner';
 import { InvoiceGenerator } from './InvoiceGenerator';
 import { InvoicesHub } from './InvoicesHub';
@@ -297,6 +298,27 @@ const Transactions: React.FC<TransactionsProps> = ({
           >
             {isAddExpenseOpen ? 'Close Entry Form' : '+ Log Expense'}
           </button>
+
+          <div className="inline-flex items-center rounded-xl border border-[#E5E5E5] dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden">
+            {(['xlsx', 'csv', 'json', 'pdf'] as const).map((fmt) => (
+              <button
+                key={fmt}
+                type="button"
+                onClick={() =>
+                  exportTransactionsInFormat(
+                    transactions,
+                    currencySymbol,
+                    fmt,
+                    'Workspace Expense Ledger'
+                  )
+                }
+                title={`Export ledger as .${fmt.toUpperCase()}`}
+                className="px-2.5 py-2.5 text-[11px] font-mono uppercase font-bold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-900 hover:text-white dark:hover:bg-white dark:hover:text-neutral-950 transition-colors cursor-pointer"
+              >
+                .{fmt}
+              </button>
+            ))}
+          </div>
 
           <button
             type="button"

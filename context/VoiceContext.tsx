@@ -13,6 +13,24 @@ import {
   MediaBlockDiagnosis,
 } from '../utils/mediaPermissions';
 import { generateSecureId, generateSecureDigits } from '../utils/security';
+import {
+  SpotlightPayload,
+  inspectVisibleScreen,
+  scrollScreenAutonomous,
+  clickElementAutonomous,
+  fillFieldAutonomous,
+  closeActiveModalAutonomous,
+} from '../utils/autonomousDomOperator';
+import {
+  detectRequestedExportFormat,
+  exportInvoiceInFormat,
+  exportReportInFormat,
+  exportSlidesInFormat,
+  exportSvgElementAsFormat,
+  exportTransactionsInFormat,
+} from '../utils/universalExporter';
+import { ExportFormat } from '../types';
+import { VoiceAutonomousHud } from '../components/VoiceAutonomousHud';
 
 export type VoiceOrbPhase = 'listening' | 'thinking' | 'speaking' | 'confirming';
 
@@ -45,10 +63,23 @@ export interface VoiceLiveDraft {
 
 export interface PendingDeleteConfirmation {
   callId: string;
-  targetType: 'transaction' | 'invoice' | 'holding' | 'all_transactions';
+  targetType:
+    | 'transaction'
+    | 'invoice'
+    | 'holding'
+    | 'all_transactions'
+    | 'send_email'
+    | 'initiate_payment';
   targetId?: string;
   label: string;
   reason?: string;
+  payload?: Record<string, any>;
+}
+
+export interface VoiceActionStep {
+  id: number;
+  label: string;
+  at: number;
 }
 
 interface VoiceContextType {
@@ -65,6 +96,9 @@ interface VoiceContextType {
   pendingConfirmation: PendingDeleteConfirmation | null;
   debugBadge: VoiceDebugBadge | null;
   liveDraft: VoiceLiveDraft | null;
+  spotlight: SpotlightPayload | null;
+  actionHistory: VoiceActionStep[];
+  activeActionLabel: string | null;
   dismissLiveDraft: () => void;
   openDraftTargetView: (view: WindowId) => void;
   openVoiceMode: (opts?: { expanded?: boolean }) => void;
@@ -175,10 +209,28 @@ function formatToolDebugLabel(name: string, args: Record<string, any>): string {
       return 'Reading Invoices';
     case 'get_portfolio_summary':
       return 'Reading Portfolio';
+    case 'scroll_screen':
+      return args?.targetText
+        ? `Scrolling to ${String(args.targetText).slice(0, 22)}`
+        : `Scrolling ${String(args?.direction || 'down')}`;
+    case 'inspect_screen':
+      return 'Reading Screen';
+    case 'click_ui_element':
+      return `Clicking ${String(args?.label || args?.target || 'Control').slice(0, 20)}`;
+    case 'fill_form_field':
+      return `Filling ${String(args?.field || 'Field').slice(0, 20)}`;
+    case 'close_modal':
+      return 'Closing Popup';
+    case 'download_content_in_format':
+      return `Exporting ${String(args?.format || 'file').toUpperCase()}`;
+    case 'generate_and_export_content':
+      return `Generating ${String(args?.contentType || 'Content')} (${String(args?.format || 'PDF').toUpperCase()})`;
     case 'request_delete_confirmation':
-      return 'Confirm Delete?';
+    case 'request_sensitive_confirmation':
+      return 'Awaiting Confirmation';
     case 'confirm_pending_delete':
-      return args?.confirmed ? 'Delete Confirmed' : 'Delete Cancelled';
+    case 'confirm_sensitive_action':
+      return args?.confirmed ? 'Action Confirmed' : 'Action Cancelled';
     case 'exit_voice_mode':
       return 'Exiting Voice';
     default:
@@ -236,6 +288,9 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingDeleteConfirmation | null>(null);
   const [debugBadge, setDebugBadge] = useState<VoiceDebugBadge | null>(null);
   const [liveDraft, setLiveDraft] = useState<VoiceLiveDraft | null>(null);
+  const [spotlight, setSpotlight] = useState<SpotlightPayload | null>(null);
+  const [actionHistory, setActionHistory] = useState<VoiceActionStep[]>([]);
+  const [activeActionLabel, setActiveActionLabel] = useState<string | null>(null);
   const isMutedRef = useRef(false);
   isMutedRef.current = isMuted;
   const volumeRef = useRef<number>(0);
@@ -246,8 +301,11 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
   const activeToolCountRef = useRef(0);
   const toolHoldUntilRef = useRef(0);
   const debugTimerRef = useRef<number | null>(null);
+  const spotlightTimerRef = useRef<number | null>(null);
   const debugSeqRef = useRef<number>(0);
   const draftSeqRef = useRef<number>(0);
+  const spotlightSeqRef = useRef<number>(0);
+  const stepSeqRef = useRef<number>(0);
 
   const audioContextRef = useRef<AudioContext | null>(null);
   const inputAudioContextRef = useRef<AudioContext | null>(null);
@@ -581,9 +639,83 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
     }
   }, [isConnected, activeWindow, transactions, invoices, stockPortfolio, watchlist, goals.length, currencySymbol, sendContextSnapshot]);
 
+  const triggerSpotlight = useCallback(
+    (label: string, actionType: SpotlightPayload['actionType'], el: HTMLElement | null) => {
+      if (spotlightTimerRef.current) window.clearTimeout(spotlightTimerRef.current);
+      const rect =
+        el && document.body.contains(el)
+          ? (() => {
+              const r = el.getBoundingClientRect();
+              return r.width > 4 && r.height > 4
+                ? { top: r.top - 5, left: r.left - 5, width: r.width + 10, height: r.height + 10 }
+                : null;
+            })()
+          : null;
+      setSpotlight({
+        id: ++spotlightSeqRef.current,
+        label,
+        actionType,
+        rect,
+        element: el,
+      });
+      spotlightTimerRef.current = window.setTimeout(() => {
+        setSpotlight(null);
+      }, 2400);
+    },
+    []
+  );
+
+  const recordActionStep = useCallback((label: string) => {
+    const clean = String(label || '').trim().slice(0, 56);
+    if (!clean) return;
+    setActionHistory((prev) => [{ id: ++stepSeqRef.current, label: clean, at: Date.now() }, ...prev].slice(0, 6));
+  }, []);
+
   const executeDestructiveDeletion = useCallback((conf: PendingDeleteConfirmation) => {
     const acts = actionsRef.current;
     const s = stateRef.current;
+    if (conf.targetType === 'send_email') {
+      const to = String(conf.payload?.to || conf.targetId || '').trim();
+      const subject = String(conf.payload?.subject || conf.label || 'Workspace Update').trim();
+      const body = String(conf.payload?.body || '').trim();
+      window.dispatchEvent(
+        new CustomEvent('liddy:voice-confirmed-email', {
+          detail: { to, subject, body },
+        })
+      );
+      if (to && to.includes('@')) {
+        const mailto = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+        const a = document.createElement('a');
+        a.href = mailto;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => a.remove(), 300);
+      }
+      return { status: 'email_dispatched', to, subject };
+    }
+    if (conf.targetType === 'initiate_payment') {
+      const invoiceId = String(conf.targetId || conf.payload?.invoiceId || '');
+      const method = String(conf.payload?.paymentMethod || 'PAYPAL');
+      if (invoiceId) {
+        const matched = s.invoices.find((inv) => inv.id === invoiceId || inv.invoiceNumber === invoiceId);
+        if (matched) {
+          acts.markInvoicePaid(matched.id, method);
+          return {
+            status: 'payment_recorded',
+            invoiceNumber: matched.invoiceNumber,
+            amount: matched.grandTotal,
+            method,
+          };
+        }
+      }
+      window.dispatchEvent(
+        new CustomEvent('liddy:voice-confirmed-payment', {
+          detail: conf.payload || { targetId: conf.targetId, label: conf.label },
+        })
+      );
+      return { status: 'payment_initiated', label: conf.label };
+    }
     if (conf.targetType === 'all_transactions') {
       acts.clearAllTransactions();
       return { status: 'deleted', count: s.transactions.length, label: conf.label };
@@ -644,6 +776,8 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
       const execStart = performance.now();
       activeToolCountRef.current += 1;
       toolHoldUntilRef.current = execStart + 750;
+      const friendlyStep = formatToolDebugLabel(name, args);
+      setActiveActionLabel(friendlyStep);
       if (orbPhaseRef.current !== 'confirming') {
         orbPhaseRef.current = 'thinking';
         setOrbPhase('thinking');
@@ -652,6 +786,20 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
         `[VoiceOrchestrator][EXEC] Starting tool=${name} id=${callId} activeWindow=${s.activeWindow} args=`,
         args
       );
+
+      // Automatically switch from full-screen voice overlay into live workspace Floating HUD for on-screen actions
+      const keepFullScreenTools = new Set([
+        'exit_voice_mode',
+        'get_workspace_state',
+        'list_supported_languages',
+        'get_financial_summary',
+        'get_billing_summary',
+        'get_portfolio_summary',
+        'get_stock_price',
+      ]);
+      if (!keepFullScreenTools.has(name) && !(name === 'navigate_to_view' && ['voice', 'orb'].includes(String(args?.view || '').toLowerCase()))) {
+        setIsExpanded(false);
+      }
 
       try {
         switch (name) {
@@ -1197,44 +1345,313 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
             return { ok: true, triggered: 'slides', topic, title: data?.title || topic, slideCount: createdCount, theme };
           }
 
-          case 'request_delete_confirmation': {
-            const targetTypeRaw = String(args?.targetType || 'transaction').toLowerCase();
+          case 'scroll_screen': {
+            const res = await scrollScreenAutonomous(
+              {
+                direction: args?.direction,
+                amount: args?.amount,
+                pixels: typeof args?.pixels === 'number' ? args.pixels : undefined,
+                targetText: args?.targetText ? String(args.targetText) : undefined,
+              },
+              triggerSpotlight
+            );
+            recordActionStep(res.detail);
+            return res;
+          }
+
+          case 'inspect_screen': {
+            const summary = inspectVisibleScreen();
+            return {
+              ok: true,
+              activeWindow: s.activeWindow,
+              ...summary,
+            };
+          }
+
+          case 'click_ui_element': {
+            const query = String(args?.label || args?.target || '').trim();
+            const res = await clickElementAutonomous(query, triggerSpotlight);
+            if (res.ok && res.clickedLabel) {
+              recordActionStep(`Clicked ${res.clickedLabel}`);
+            }
+            return res;
+          }
+
+          case 'fill_form_field': {
+            const field = String(args?.field || args?.label || '').trim();
+            const val = String(args?.value ?? '');
+            const submit = Boolean(args?.submit);
+            const res = await fillFieldAutonomous(field, val, triggerSpotlight, submit);
+            if (res.ok && res.fieldLabel) {
+              recordActionStep(`Filled ${res.fieldLabel}`);
+            }
+            return res;
+          }
+
+          case 'close_modal': {
+            const res = await closeActiveModalAutonomous(triggerSpotlight);
+            recordActionStep(res.detail);
+            return res;
+          }
+
+          case 'download_content_in_format': {
+            const rawFormat = String(args?.format || 'pdf').toLowerCase().trim();
+            const format: ExportFormat =
+              detectRequestedExportFormat(rawFormat) ||
+              (['pdf', 'docx', 'md', 'xlsx', 'csv', 'json', 'png', 'jpg', 'svg', 'pptx', 'html'].includes(rawFormat)
+                ? (rawFormat as ExportFormat)
+                : 'pdf');
+            const target = String(args?.target || args?.contentType || 'auto').toLowerCase().trim();
+
+            // 1. Expenses / Transactions ledger
+            if (target.includes('expense') || target.includes('transaction') || target.includes('ledger') || (target === 'auto' && s.activeWindow === 'expenses')) {
+              exportTransactionsInFormat(s.transactions, s.currencySymbol, format, 'Workspace Expense Ledger');
+              const mainEl = document.querySelector<HTMLElement>('main');
+              triggerSpotlight(`Exported Ledger (${format.toUpperCase()})`, 'export', mainEl);
+              recordActionStep(`Downloaded Ledger.${format}`);
+              return { ok: true, exported: 'ledger', format, rowCount: s.transactions.length };
+            }
+
+            // 2. Invoice export
+            if (target.includes('invoice') || target.includes('bill') || (target === 'auto' && s.activeWindow === 'invoices')) {
+              const needle = String(args?.invoiceIdOrClient || '').toLowerCase().trim();
+              const matched =
+                (needle &&
+                  s.invoices.find(
+                    (inv) =>
+                      inv.invoiceNumber.toLowerCase().includes(needle) ||
+                      inv.clientName.toLowerCase().includes(needle)
+                  )) ||
+                s.invoices[0];
+              if (!matched) {
+                return { ok: false, error: 'No invoice available to export yet. Create an invoice first.' };
+              }
+              exportInvoiceInFormat(matched, format);
+              triggerSpotlight(`Exported Invoice #${matched.invoiceNumber} (${format.toUpperCase()})`, 'export', null);
+              recordActionStep(`Downloaded Invoice #${matched.invoiceNumber}.${format}`);
+              return { ok: true, exported: 'invoice', invoiceNumber: matched.invoiceNumber, format };
+            }
+
+            // 3. Charts / SVG visuals currently visible on screen
+            if (
+              (target.includes('chart') || target.includes('graph') || target.includes('visual')) &&
+              (format === 'png' || format === 'jpg' || format === 'svg')
+            ) {
+              const svgEl =
+                document.querySelector<SVGSVGElement>('[data-chart-card] svg.recharts-surface') ||
+                document.querySelector<SVGSVGElement>('svg.recharts-surface');
+              if (svgEl) {
+                await exportSvgElementAsFormat(svgEl, 'financial-chart', format);
+                triggerSpotlight(`Saved Chart as ${format.toUpperCase()}`, 'export', svgEl.closest('div') as HTMLElement);
+                recordActionStep(`Saved Chart.${format}`);
+                return { ok: true, exported: 'chart', format };
+              }
+            }
+
+            // 4. Delegate to active Studio (Vision Studio slides/mindmap/image or AI Agent latest report/dashboard)
+            const handledPromise = new Promise<{ handled: boolean; detail?: string }>((resolve) => {
+              let settled = false;
+              const eventPayload = {
+                target,
+                format,
+                onDone: (detail: string) => {
+                  if (!settled) {
+                    settled = true;
+                    resolve({ handled: true, detail });
+                  }
+                },
+              };
+              window.dispatchEvent(new CustomEvent('liddy:voice-export-active', { detail: eventPayload }));
+              window.setTimeout(() => {
+                if (!settled) {
+                  settled = true;
+                  resolve({ handled: false });
+                }
+              }, 420);
+            });
+            const delegated = await handledPromise;
+            if (delegated.handled) {
+              triggerSpotlight(`Exported ${format.toUpperCase()}`, 'export', null);
+              recordActionStep(delegated.detail || `Exported ${format.toUpperCase()}`);
+              return { ok: true, exported: target, format, detail: delegated.detail };
+            }
+
+            // 5. Fallback executive summary report from live workspace ledger
+            const totalSpend = s.transactions.reduce((acc, t) => acc + (Number(t.amount) || 0), 0);
+            const byCategory: Record<string, number> = {};
+            s.transactions.forEach((t) => {
+              const k = t.category || 'Operating';
+              byCategory[k] = (byCategory[k] || 0) + (Number(t.amount) || 0);
+            });
+            const catRows = Object.entries(byCategory)
+              .sort((a, b) => b[1] - a[1])
+              .map(([cat, amt]) => [cat, `${s.currencySymbol}${amt.toFixed(2)}`]);
+            exportReportInFormat(
+              {
+                filename: `financial-summary.${format}`,
+                title: 'Executive Financial Summary',
+                subtitle: `${s.transactions.length} Transactions & ${s.invoices.length} Invoices`,
+                generatedAt: new Date().toLocaleDateString(),
+                currencySymbol: s.currencySymbol,
+                kpis: [
+                  { label: 'Total Spend', value: `${s.currencySymbol}${totalSpend.toFixed(2)}` },
+                  { label: 'Transactions', value: String(s.transactions.length) },
+                  { label: 'Invoices', value: String(s.invoices.length) },
+                  { label: 'Portfolio', value: `${s.currencySymbol}${(s.stockPortfolio?.totalValue || 0).toFixed(2)}` },
+                ],
+                charts: [
+                  {
+                    id: 'voice-summary-chart',
+                    title: 'Spend by Category',
+                    chartType: 'bar',
+                    currencySymbol: s.currencySymbol,
+                    data: Object.entries(byCategory)
+                      .sort((a, b) => b[1] - a[1])
+                      .slice(0, 6)
+                      .map(([label, value]) => ({ label, value })),
+                  },
+                ],
+                sections: [
+                  {
+                    heading: 'Category Breakdown',
+                    table: { headers: ['Category', 'Total Spend'], rows: catRows },
+                  },
+                ],
+              },
+              format
+            );
+            triggerSpotlight(`Exported Report (${format.toUpperCase()})`, 'export', null);
+            recordActionStep(`Downloaded Financial Summary.${format}`);
+            return { ok: true, exported: 'workspace_summary', format };
+          }
+
+          case 'generate_and_export_content': {
+            const contentType = String(args?.contentType || 'report').toLowerCase().trim();
+            const topic = String(args?.topic || args?.prompt || 'Executive Financial Overview').trim();
+            const rawFormat = String(args?.format || '').toLowerCase().trim();
+            const format: ExportFormat =
+              detectRequestedExportFormat(rawFormat || topic) ||
+              (contentType === 'slides'
+                ? 'pptx'
+                : contentType === 'mindmap'
+                ? 'svg'
+                : contentType === 'image'
+                ? 'png'
+                : contentType === 'dashboard'
+                ? 'html'
+                : contentType === 'table' || contentType === 'ledger'
+                ? 'xlsx'
+                : 'pdf');
+
+            if (contentType === 'slides') {
+              const slideCount = Math.max(4, Math.min(12, Number(args?.slideCount) || 6));
+              const theme = String(args?.theme || 'midnight');
+              acts.onNavigateWindow('vision');
+              const payload = { id: generateSecureId('vv_', 6), action: 'slides', topic, slideCount, theme, exportFormat: format };
+              (window as any).__liddyPendingVoiceVisionCommand = payload;
+              window.setTimeout(() => {
+                window.dispatchEvent(new CustomEvent('liddy:voice-vision-command', { detail: payload }));
+              }, 160);
+              const resp = await fetch('/api/gemini/vision-slides', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ topic, slideCount, theme, audience: args?.audience || 'Executive' }),
+              });
+              const data = await resp.json().catch(() => null);
+              if (resp.ok && Array.isArray(data?.slides) && data.slides.length > 0) {
+                await exportSlidesInFormat(data.slides, data.title || topic, format);
+                triggerSpotlight(`Exported Deck (${format.toUpperCase()})`, 'export', null);
+                recordActionStep(`Created & Downloaded ${format.toUpperCase()} Deck`);
+                return { ok: true, contentType: 'slides', slideCount: data.slides.length, format, downloaded: true };
+              }
+              return { ok: true, contentType: 'slides', dispatchedToVision: true, format };
+            }
+
+            if (contentType === 'mindmap' || contentType === 'image') {
+              acts.onNavigateWindow('vision');
+              const payload = {
+                id: generateSecureId('vv_', 6),
+                action: contentType,
+                topic,
+                exportFormat: format,
+              };
+              (window as any).__liddyPendingVoiceVisionCommand = payload;
+              window.setTimeout(() => {
+                window.dispatchEvent(new CustomEvent('liddy:voice-vision-command', { detail: payload }));
+              }, 180);
+              triggerSpotlight(`Opening Vision Studio (${contentType})`, 'navigate', null);
+              recordActionStep(`Generating ${contentType} (${format.toUpperCase()})`);
+              return { ok: true, contentType, dispatchedToVision: true, format };
+            }
+
+            // Default: AI Agent Report / Visual Dashboard / Table Export — open AI Agent live & auto-download in exact format!
+            const agentPrompt = `${topic}. Please produce high-craft executive analysis with KPIs, visual charts, and structured tables ready for ${format.toUpperCase()} download.`;
+            const payload = {
+              id: generateSecureId('va_', 6),
+              prompt: agentPrompt,
+              mode: 'agent',
+              autoExportFormat: format,
+            };
+            (window as any).__liddyPendingVoiceAgentCommand = payload;
+            acts.onNavigateWindow('agent');
+            window.setTimeout(() => {
+              window.dispatchEvent(new CustomEvent('liddy:voice-agent-command', { detail: payload }));
+            }, 180);
+            triggerSpotlight(`Generating ${contentType} (${format.toUpperCase()})`, 'export', null);
+            recordActionStep(`Generating ${contentType} as ${format.toUpperCase()}`);
+            return { ok: true, contentType, format, dispatchedToAgent: true };
+          }
+
+          case 'request_delete_confirmation':
+          case 'request_sensitive_confirmation': {
+            const targetTypeRaw = String(args?.targetType || args?.actionType || 'transaction').toLowerCase();
             const targetType = (
-              ['transaction', 'invoice', 'holding', 'all_transactions'].includes(targetTypeRaw)
+              ['transaction', 'invoice', 'holding', 'all_transactions', 'send_email', 'initiate_payment'].includes(
+                targetTypeRaw
+              )
                 ? targetTypeRaw
+                : targetTypeRaw.includes('email')
+                ? 'send_email'
+                : targetTypeRaw.includes('pay')
+                ? 'initiate_payment'
                 : 'transaction'
             ) as PendingDeleteConfirmation['targetType'];
             const conf: PendingDeleteConfirmation = {
               callId,
               targetType,
               targetId: args?.targetId ? String(args.targetId) : undefined,
-              label: String(args?.label || args?.targetId || targetType).slice(0, 100),
-              reason: args?.reason ? String(args.reason).slice(0, 140) : undefined,
+              label: String(args?.label || args?.targetId || targetType).slice(0, 110),
+              reason: args?.reason ? String(args.reason).slice(0, 160) : undefined,
+              payload: typeof args?.payload === 'object' && args.payload ? args.payload : undefined,
             };
             setPendingConfirmation(conf);
             orbPhaseRef.current = 'confirming';
             setOrbPhase('confirming');
+            triggerSpotlight(`Confirm: ${conf.label.slice(0, 28)}`, 'confirm', null);
             return {
               status: 'awaiting_confirmation',
-              message: `Ask the user verbally to confirm deleting "${conf.label}" and call confirm_pending_delete once they answer.`,
+              message: `Ask the user verbally to confirm "${conf.label}" and call confirm_sensitive_action once they answer yes or no.`,
             };
           }
 
-          case 'confirm_pending_delete': {
+          case 'confirm_pending_delete':
+          case 'confirm_sensitive_action': {
             const conf = stateRef.current.pendingConfirmation;
             const confirmed = Boolean(args?.confirmed);
             setPendingConfirmation(null);
             if (!conf) {
-              return { status: 'no_pending_delete' };
+              return { status: 'no_pending_confirmation' };
             }
             if (!confirmed) {
               orbPhaseRef.current = 'listening';
               setOrbPhase('listening');
+              recordActionStep(`Cancelled ${conf.label.slice(0, 28)}`);
               return { status: 'cancelled', label: conf.label };
             }
             const result = executeDestructiveDeletion(conf);
             orbPhaseRef.current = 'listening';
             setOrbPhase('listening');
+            recordActionStep(`Confirmed ${conf.label.slice(0, 28)}`);
             return result;
           }
 
@@ -1251,9 +1668,14 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
         }
       } finally {
         activeToolCountRef.current = Math.max(0, activeToolCountRef.current - 1);
+        window.setTimeout(() => {
+          if (activeToolCountRef.current === 0) {
+            setActiveActionLabel(null);
+          }
+        }, 1200);
       }
     },
-    [closeVoiceMode, executeDestructiveDeletion]
+    [closeVoiceMode, executeDestructiveDeletion, recordActionStep, triggerSpotlight]
   );
 
   const resolvePendingConfirmation = useCallback(
@@ -1742,12 +2164,6 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
     };
   }, [cleanupAudioGraph]);
 
-  const isBlueOrb =
-    isConnecting ||
-    orbPhase === 'thinking' ||
-    orbPhase === 'speaking' ||
-    orbPhase === 'confirming';
-
   const contextValue = React.useMemo<VoiceContextType>(
     () => ({
       isActive,
@@ -1763,6 +2179,9 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
       pendingConfirmation,
       debugBadge,
       liveDraft,
+      spotlight,
+      actionHistory,
+      activeActionLabel,
       dismissLiveDraft,
       openDraftTargetView,
       openVoiceMode,
@@ -1784,6 +2203,9 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
       pendingConfirmation,
       debugBadge,
       liveDraft,
+      spotlight,
+      actionHistory,
+      activeActionLabel,
       dismissLiveDraft,
       openDraftTargetView,
       openVoiceMode,
@@ -1799,140 +2221,62 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
     <VoiceContext.Provider value={contextValue}>
       {children}
 
-      {/* Floating Voice Orb Dock rendered directly by VoiceProvider (Layered Idle Pearl-White <-> Active Electric-Blue + Transient Diagnostic Badge + Compact Live Draft Card) */}
-      {isActive && !isExpanded && (
-        <div className="fixed bottom-5 right-5 sm:bottom-6 sm:right-6 z-50 pb-[env(safe-area-inset-bottom)] flex flex-col items-end gap-2.5 select-none pointer-events-none">
-          {liveDraft && (
-            <div className="pointer-events-auto w-[270px] rounded-2xl bg-neutral-950/92 border border-white/15 text-white p-3.5 shadow-2xl backdrop-blur-xl space-y-2 animate-enter">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                        liveDraft.status === 'ready'
-                          ? 'bg-emerald-400'
-                          : liveDraft.status === 'generating'
-                          ? 'bg-cyan-400 animate-pulse'
-                          : 'bg-amber-400 animate-pulse'
-                      }`}
-                    />
-                    <span className="text-[10px] font-mono uppercase tracking-wider text-neutral-400">
-                      {liveDraft.status}
-                    </span>
-                  </div>
-                  <p className="text-xs font-bold text-white truncate mt-0.5">{liveDraft.title}</p>
-                  <p className="text-[11px] text-neutral-300 truncate">{liveDraft.stepLabel}</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={dismissLiveDraft}
-                  aria-label="Dismiss draft"
-                  className="text-[11px] text-neutral-400 hover:text-white cursor-pointer px-1"
-                >
-                  ✕
-                </button>
+      {/* Floating Autonomous Action HUD + Live Element Spotlight Ring */}
+      <VoiceAutonomousHud />
+
+      {/* Compact Live Draft Preview Card when collecting multi-step options */}
+      {isActive && !isExpanded && liveDraft && (
+        <div
+          data-voice-hud="true"
+          className="fixed bottom-24 right-5 z-[9995] pointer-events-auto w-[276px] rounded-2xl bg-[#0B0F1B]/95 border border-white/15 text-white p-3.5 shadow-2xl backdrop-blur-xl space-y-2 animate-enter"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    liveDraft.status === 'ready'
+                      ? 'bg-emerald-400'
+                      : liveDraft.status === 'generating'
+                      ? 'bg-cyan-400 animate-pulse'
+                      : 'bg-amber-400 animate-pulse'
+                  }`}
+                />
+                <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                  {liveDraft.status}
+                </span>
               </div>
-              {Object.keys(liveDraft.fields).length > 0 && (
-                <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-white/10">
-                  {Object.entries(liveDraft.fields).slice(0, 4).map(([k, v]) => (
-                    <div key={k} className="rounded-lg bg-white/5 px-2 py-1 min-w-0">
-                      <span className="block text-[9px] font-mono uppercase text-neutral-400 truncate">{k}</span>
-                      <span className="block text-[11px] font-semibold text-neutral-100 truncate">{v}</span>
-                    </div>
-                  ))}
+              <p className="text-xs font-bold text-white truncate mt-0.5">{liveDraft.title}</p>
+              <p className="text-[11px] text-slate-300 truncate">{liveDraft.stepLabel}</p>
+            </div>
+            <button
+              type="button"
+              onClick={dismissLiveDraft}
+              aria-label="Dismiss draft"
+              className="text-[11px] text-slate-400 hover:text-white cursor-pointer px-1"
+            >
+              ✕
+            </button>
+          </div>
+          {Object.keys(liveDraft.fields).length > 0 && (
+            <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-white/10">
+              {Object.entries(liveDraft.fields).slice(0, 4).map(([k, v]) => (
+                <div key={k} className="rounded-lg bg-white/5 px-2 py-1 min-w-0">
+                  <span className="block text-[9px] font-mono uppercase text-slate-400 truncate">{k}</span>
+                  <span className="block text-[11px] font-semibold text-slate-100 truncate">{v}</span>
                 </div>
-              )}
-              {liveDraft.targetView && liveDraft.status === 'ready' && (
-                <button
-                  type="button"
-                  onClick={() => openDraftTargetView(liveDraft.targetView!)}
-                  className="w-full py-1.5 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-cyan-200 transition-colors cursor-pointer"
-                >
-                  Open {WINDOW_LABELS[liveDraft.targetView]} →
-                </button>
-              )}
+              ))}
             </div>
           )}
-
-          {debugBadge && (
-            <div
-              key={debugBadge.id}
-              className={`pointer-events-none px-3 py-1.5 rounded-full bg-neutral-950/92 backdrop-blur-xl shadow-lg flex items-center gap-2 text-[11px] font-medium tracking-tight border animate-enter ${
-                debugBadge.kind === 'error'
-                  ? 'border-rose-400/45 text-rose-200'
-                  : debugBadge.kind === 'action'
-                  ? 'border-sky-400/40 text-sky-100'
-                  : 'border-white/15 text-neutral-200'
-              }`}
-              role="status"
-              aria-live="polite"
+          {liveDraft.targetView && liveDraft.status === 'ready' && (
+            <button
+              type="button"
+              onClick={() => openDraftTargetView(liveDraft.targetView!)}
+              className="w-full py-1.5 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-indigo-200 transition-colors cursor-pointer"
             >
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  debugBadge.kind === 'error'
-                    ? 'bg-rose-400'
-                    : debugBadge.kind === 'action'
-                    ? 'bg-cyan-400 animate-pulse'
-                    : 'bg-white/80'
-                }`}
-                aria-hidden="true"
-              />
-              <span className="font-mono text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/80 shrink-0">
-                {debugBadge.stage}
-              </span>
-              <span className="truncate max-w-[190px]">{debugBadge.text}</span>
-            </div>
+              Open {WINDOW_LABELS[liveDraft.targetView]} →
+            </button>
           )}
-
-          {pendingConfirmation && (
-            <div
-              className="pointer-events-auto max-w-[260px] rounded-2xl bg-neutral-950/95 border border-sky-400/35 text-white p-3.5 shadow-2xl backdrop-blur-xl space-y-2.5 animate-enter"
-              role="alertdialog"
-              aria-label="Confirm deletion"
-            >
-              <p className="text-xs font-semibold leading-snug text-neutral-100">
-                Delete {pendingConfirmation.label}?
-              </p>
-              {pendingConfirmation.reason && (
-                <p className="text-[11px] text-neutral-400 leading-snug">
-                  {pendingConfirmation.reason}
-                </p>
-              )}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => resolvePendingConfirmation(true)}
-                  className="flex-1 py-1.5 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold cursor-pointer transition-colors"
-                >
-                  Confirm
-                </button>
-                <button
-                  type="button"
-                  onClick={() => resolvePendingConfirmation(false)}
-                  className="flex-1 py-1.5 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-neutral-200 text-[11px] font-semibold cursor-pointer transition-colors"
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
-
-          <button
-            ref={orbDockRef}
-            type="button"
-            onClick={expandVoiceMode}
-            aria-label="Expand voice mode"
-            className={`pointer-events-auto voice-dock-orb ${
-              isBlueOrb ? 'voice-dock-orb--active' : 'voice-dock-orb--idle'
-            }`}
-          >
-            <span className="voice-dock-orb__halo voice-dock-orb__halo--idle" aria-hidden="true" />
-            <span className="voice-dock-orb__halo voice-dock-orb__halo--active" aria-hidden="true" />
-            <span className="voice-dock-orb__shell voice-dock-orb__shell--idle" aria-hidden="true" />
-            <span className="voice-dock-orb__shell voice-dock-orb__shell--active" aria-hidden="true" />
-            <span className="voice-dock-orb__core voice-dock-orb__core--idle" aria-hidden="true" />
-            <span className="voice-dock-orb__core voice-dock-orb__core--active" aria-hidden="true" />
-          </button>
         </div>
       )}
     </VoiceContext.Provider>

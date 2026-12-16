@@ -477,6 +477,19 @@ export interface AgentCsvExportSpec {
   csvContent: string;
 }
 
+export type ExportFormat =
+  | 'pdf'
+  | 'docx'
+  | 'md'
+  | 'xlsx'
+  | 'csv'
+  | 'json'
+  | 'png'
+  | 'jpg'
+  | 'svg'
+  | 'pptx'
+  | 'html';
+
 export interface AgentPdfReportSpec {
   filename: string;
   title: string;
@@ -484,9 +497,12 @@ export interface AgentPdfReportSpec {
   generatedAt?: string;
   currencySymbol?: string;
   watermarked?: boolean;
-  kpis?: Array<{ label: string; value: string }>;
+  requestedFormat?: ExportFormat;
+  kpis?: Array<{ label: string; value: string; delta?: string }>;
+  charts?: AgentChartSpec[];
   sections: Array<{
     heading: string;
+    summary?: string;
     bullets?: string[];
     table?: {
       headers: string[];
@@ -508,6 +524,7 @@ export interface ChatMessage {
   charts?: AgentChartSpec[];
   csvExport?: AgentCsvExportSpec;
   pdfReport?: AgentPdfReportSpec;
+  requestedFormat?: ExportFormat;
 }
 
 export interface ChatSessionRecord {

@@ -17,6 +17,12 @@ import { acquireBodyScrollLock } from '../utils/scrollLock';
 import { cleanReportLine } from '../utils/textClean';
 import { generateSecureCode, generateSecureId } from '../utils/security';
 import {
+  exportImageUrlAsFormat,
+  exportSlidesInFormat,
+  sanitizeFilenameBase,
+} from '../utils/universalExporter';
+import { ExportFormat } from '../types';
+import {
   MindMapNode,
   MindMapShape,
   SlideItem,
@@ -2026,6 +2032,12 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
         if (topic) {
           void voiceVisionHandlersRef.current.generateSlides(count, topic, theme);
         }
+      } else if (action === 'image' || action === 'visual') {
+        setActiveTab('visuals');
+        const topic = String(detail.topic || '').trim();
+        if (topic) {
+          setVisualPrompt(topic);
+        }
       }
     };
 
@@ -2377,9 +2389,8 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
     showToast('Downloaded structured deck JSON (.json).');
   };
 
-  // Mind Map ONLY Vector SVG Export (Dynamic bounding box so stretched nodes never clip)
-  const handleExportMindMapSvg = () => {
-    setMapExportMenuOpen(false);
+  // Mind Map SVG / PNG / JPG Rasterizer Helper
+  const buildMindMapSvgMarkup = (): { svgDoc: string; width: number; height: number } => {
     const minX = (nodes.length ? Math.min(...nodes.map((n) => n.x)) : 0) - 60;
     const minY = (nodes.length ? Math.min(...nodes.map((n) => n.y)) : 0) - 60;
     const maxX = (nodes.length ? Math.max(...nodes.map((n) => n.x + 260)) : 980) + 60;
@@ -2429,9 +2440,60 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
   ${nodesSvg}
   ${watermarkSvg}
 </svg>`;
-    const safeName = (boardTitle || 'mind-map').replace(/[^a-zA-Z0-9_-]/g, '-');
+    return { svgDoc, width, height };
+  };
+
+  // Mind Map ONLY Vector SVG Export
+  const handleExportMindMapSvg = () => {
+    setMapExportMenuOpen(false);
+    const { svgDoc } = buildMindMapSvgMarkup();
+    const safeName = sanitizeFilenameBase(boardTitle || 'mind-map', 'mind-map');
     triggerFileDownload(svgDoc, `${safeName}-mindmap.svg`, 'image/svg+xml');
     showToast('Downloaded Mind Map diagram (.svg).');
+  };
+
+  // Mind Map High-DPI PNG / JPG Raster Export
+  const handleExportMindMapRaster = (fmt: 'png' | 'jpg') => {
+    setMapExportMenuOpen(false);
+    const { svgDoc, width, height } = buildMindMapSvgMarkup();
+    const safeName = sanitizeFilenameBase(boardTitle || 'mind-map', 'mind-map');
+    const blob = new Blob([svgDoc], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      const scale = 2;
+      const canvas = document.createElement('canvas');
+      canvas.width = width * scale;
+      canvas.height = height * scale;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#F8FAFC';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.scale(scale, scale);
+        ctx.drawImage(img, 0, 0, width, height);
+        canvas.toBlob(
+          (outBlob) => {
+            URL.revokeObjectURL(url);
+            if (!outBlob) return;
+            const dlUrl = URL.createObjectURL(outBlob);
+            const a = document.createElement('a');
+            a.href = dlUrl;
+            a.download = `${safeName}-mindmap.${fmt}`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(dlUrl), 1200);
+            showToast(`Downloaded Mind Map image (.${fmt}).`);
+          },
+          fmt === 'jpg' ? 'image/jpeg' : 'image/png',
+          0.95
+        );
+      } else {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => URL.revokeObjectURL(url);
+    img.src = url;
   };
 
   // Mind Map ONLY Markdown Export
@@ -2463,9 +2525,26 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
     showToast('Downloaded Mind Map nodes (.json).');
   };
 
-  // Concept Visual Download Helper (Handles PNG/JPG/WebP/SVG cleanly)
-  const handleDownloadVisualAsset = (url: string, label: string) => {
-    const safeName = (label || 'concept-visual').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'concept-visual';
+  const handleDownloadSlidesDocx = async () => {
+    setSlideExportMenuOpen(false);
+    await exportSlidesInFormat(slides, boardTitle || 'Executive Deck', 'docx');
+    showToast('Downloaded Word deck brief (.docx).');
+  };
+
+  // Concept Visual Download Helper (Supports exact PNG, JPG, or SVG format on demand)
+  const handleDownloadVisualAsset = async (
+    url: string,
+    label: string,
+    requestedFormat?: 'png' | 'jpg' | 'svg'
+  ) => {
+    const safeName = sanitizeFilenameBase(label || 'concept-visual', 'concept-visual');
+    if (requestedFormat) {
+      const ok = await exportImageUrlAsFormat(url, safeName, requestedFormat);
+      if (ok) {
+        showToast(`Downloaded ${safeName}.${requestedFormat}.`);
+        return;
+      }
+    }
     let ext = 'png';
     if (url.startsWith('data:image/jpeg') || url.startsWith('data:image/jpg')) ext = 'jpg';
     else if (url.startsWith('data:image/webp')) ext = 'webp';
@@ -2478,6 +2557,37 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
     document.body.removeChild(link);
     showToast(`Downloaded ${safeName}.${ext}.`);
   };
+
+  // Voice Mode live export delegation for active Vision Studio asset (slides, mind map, or image)
+  useEffect(() => {
+    const onVoiceExportActive = async (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (!detail?.format) return;
+      const fmt = detail.format as ExportFormat;
+      const target = String(detail.target || 'auto').toLowerCase();
+
+      if ((target.includes('slide') || target.includes('deck') || (target === 'auto' && activeTab === 'slides')) && slides.length > 0) {
+        await exportSlidesInFormat(slides, boardTitle || 'Executive Deck', fmt);
+        detail.onDone?.(`Exported Slides.${fmt}`);
+        return;
+      }
+      if ((target.includes('map') || (target === 'auto' && activeTab === 'mindmap')) && nodes.length > 0) {
+        if (fmt === 'png' || fmt === 'jpg') handleExportMindMapRaster(fmt);
+        else if (fmt === 'svg') handleExportMindMapSvg();
+        else if (fmt === 'json') handleExportMindMapJson();
+        else handleExportMindMapMarkdown();
+        detail.onDone?.(`Exported MindMap.${fmt}`);
+        return;
+      }
+      if ((target.includes('image') || target.includes('visual') || (target === 'auto' && activeTab === 'visuals')) && currentVisualResult) {
+        const imgFmt: 'png' | 'jpg' | 'svg' = fmt === 'jpg' || fmt === 'svg' ? fmt : 'png';
+        await handleDownloadVisualAsset(currentVisualResult, visualPrompt || 'vision-artwork', imgFmt);
+        detail.onDone?.(`Exported Image.${imgFmt}`);
+      }
+    };
+    window.addEventListener('liddy:voice-export-active', onVoiceExportActive);
+    return () => window.removeEventListener('liddy:voice-export-active', onVoiceExportActive);
+  });
 
   // ================= MIND MAP INTERACTION (UNBOUNDED AUTO-EXPANDING GRAPH + PAN + FIT) =================
   const handleNodePointerDown = (e: React.PointerEvent, node: MindMapNode) => {
@@ -3095,6 +3205,22 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
                     </button>
                     {mapExportMenuOpen && (
                       <div className="absolute right-0 mt-2 w-56 rounded-2xl bg-white dark:bg-[#16171F] border border-neutral-200 dark:border-white/15 shadow-2xl p-1.5 z-50 space-y-1">
+                        <button
+                          type="button"
+                          onClick={() => handleExportMindMapRaster('png')}
+                          className="w-full text-left px-3 py-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-white/10 cursor-pointer"
+                        >
+                          <p className="text-xs font-bold text-neutral-900 dark:text-white">High-Res PNG (.png)</p>
+                          <p className="text-[10px] text-neutral-500">2x crisp shareable image</p>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleExportMindMapRaster('jpg')}
+                          className="w-full text-left px-3 py-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-white/10 cursor-pointer"
+                        >
+                          <p className="text-xs font-bold text-neutral-900 dark:text-white">Compact JPG (.jpg)</p>
+                          <p className="text-[10px] text-neutral-500">Lightweight image export</p>
+                        </button>
                         <button
                           type="button"
                           onClick={handleExportMindMapSvg}
@@ -3946,6 +4072,14 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
                         >
                           <p className="text-xs font-bold text-neutral-900 dark:text-white">Interactive HTML (.html)</p>
                           <p className="text-[10px] text-neutral-500">Standalone browser slideshow</p>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleDownloadSlidesDocx}
+                          className="w-full text-left px-3 py-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-white/10 cursor-pointer"
+                        >
+                          <p className="text-xs font-bold text-neutral-900 dark:text-white">Word Brief (.docx)</p>
+                          <p className="text-[10px] text-neutral-500">Editable executive narrative doc</p>
                         </button>
                         <button
                           type="button"
@@ -5706,13 +5840,18 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
                   >
                     View &amp; Edit
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDownloadVisualAsset(currentVisualResult, visualPrompt)}
-                    className="px-3.5 py-2 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 text-xs font-bold cursor-pointer whitespace-nowrap"
-                  >
-                    Download Image
-                  </button>
+                  <div className="inline-flex items-center rounded-xl overflow-hidden border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900">
+                    {(['png', 'jpg', 'svg'] as const).map((fmt) => (
+                      <button
+                        key={fmt}
+                        type="button"
+                        onClick={() => void handleDownloadVisualAsset(currentVisualResult, visualPrompt, fmt)}
+                        className="px-2.5 py-2 text-[11px] font-mono uppercase font-bold text-neutral-800 dark:text-neutral-200 hover:bg-neutral-900 hover:text-white dark:hover:bg-white dark:hover:text-neutral-950 transition-colors cursor-pointer"
+                      >
+                        .{fmt}
+                      </button>
+                    ))}
+                  </div>
                   <button
                     type="button"
                     onClick={handleSaveVisual}

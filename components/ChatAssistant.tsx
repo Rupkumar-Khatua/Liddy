@@ -64,12 +64,18 @@ import {
 } from '../services/agentExtensionsData';
 import { AgentStudioDrawers, AgentStudioDrawerMode } from './AgentStudioDrawers';
 import { triggerFileDownload } from '../services/emailReceiptService';
-import { downloadAgentPdfReport } from '../utils/agentPdfBuilder';
 import { Logo } from './Logo';
 import { useFinMind } from '../context/FinMindContext';
 import { useVoiceOrchestrator } from '../context/VoiceContext';
 import { FormattedMessage } from './FormattedMessage';
 import { cleanGeneratedText, cleanReportLine } from '../utils/textClean';
+import {
+  detectRequestedExportFormat,
+  exportReportInFormat,
+  exportSvgElementAsFormat,
+  exportTableInFormat,
+} from '../utils/universalExporter';
+import { ExportFormat } from '../types';
 
 const LOCAL_CHAT_SESSIONS_KEY = 'liddy_chat_sessions_v1';
 const LOCAL_SKILLS_KEY = 'liddy_ai_skills_v1';
@@ -273,6 +279,10 @@ const AgentChartCard: React.FC<{ spec: AgentChartSpec; fallbackCurrency: string 
   spec,
   fallbackCurrency,
 }) => {
+  const [activeChartType, setActiveChartType] = useState<'bar' | 'trend' | 'pie'>(
+    spec?.chartType || 'bar'
+  );
+  const chartBoxRef = useRef<HTMLDivElement | null>(null);
   const cur = spec?.currencySymbol ?? fallbackCurrency;
   const safeGradId = useMemo(
     () => `grad_${String(spec?.id || 'chart').replace(/[^a-zA-Z0-9_-]/g, '_')}`,
@@ -290,10 +300,59 @@ const AgentChartCard: React.FC<{ spec: AgentChartSpec; fallbackCurrency: string 
 
   if (!spec || chartData.length === 0) return null;
 
+  const handleVisualExport = async (fmt: 'png' | 'jpg' | 'svg' | 'html' | 'xlsx') => {
+    if (fmt === 'html') {
+      exportReportInFormat(
+        {
+          filename: `${spec.title || 'visual-dashboard'}.html`,
+          title: spec.title,
+          subtitle: spec.subtitle,
+          generatedAt: new Date().toLocaleDateString(),
+          currencySymbol: cur,
+          charts: [{ ...spec, chartType: activeChartType }],
+          sections: [
+            {
+              heading: 'Chart Data Table',
+              table: {
+                headers: ['Label', `Value (${cur})`],
+                rows: chartData.map((d) => [d.name, d.value]),
+              },
+            },
+          ],
+        },
+        'html'
+      );
+      return;
+    }
+    if (fmt === 'xlsx') {
+      exportTableInFormat(
+        {
+          filename: `${spec.title || 'chart-data'}.xlsx`,
+          title: spec.title,
+          headers: ['Label', `Value (${cur})`],
+          rows: chartData.map((d) => [d.name, d.value]),
+          csvContent: '',
+        },
+        'xlsx'
+      );
+      return;
+    }
+    const svgEl = chartBoxRef.current?.querySelector('svg.recharts-surface') as SVGSVGElement | null;
+    if (svgEl) {
+      await exportSvgElementAsFormat(svgEl, spec.title || 'chart', fmt);
+    }
+  };
+
   return (
-    <div className="rounded-2xl border border-[#E5E5E5] dark:border-neutral-800 bg-[#FAFAFA] dark:bg-neutral-950/70 p-4">
-      <div className="flex items-start justify-between gap-2 mb-3">
-        <div>
+    <div
+      ref={chartBoxRef}
+      data-chart-card="true"
+      data-export-kind="chart"
+      data-export-title={spec.title}
+      className="rounded-2xl border border-[#E5E5E5] dark:border-neutral-800 bg-[#FAFAFA] dark:bg-neutral-950/70 p-4"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2 mb-3">
+        <div className="min-w-0">
           <h4 className="text-xs font-bold text-neutral-900 dark:text-white tracking-tight">
             {spec.title}
           </h4>
@@ -303,14 +362,39 @@ const AgentChartCard: React.FC<{ spec: AgentChartSpec; fallbackCurrency: string 
             </p>
           )}
         </div>
-        <span className="text-[10px] font-mono uppercase font-semibold px-2 py-0.5 rounded-md bg-white dark:bg-neutral-900 border border-[#E5E5E5] dark:border-neutral-800 text-neutral-600 dark:text-neutral-300">
-          {spec.chartType}
-        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="inline-flex rounded-lg border border-[#E5E5E5] dark:border-neutral-800 bg-white dark:bg-neutral-900 p-0.5">
+            {(['bar', 'trend', 'pie'] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setActiveChartType(t)}
+                className={`px-2 py-0.5 rounded-md text-[10px] font-semibold capitalize cursor-pointer transition-colors ${
+                  activeChartType === t
+                    ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-950'
+                    : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-white'
+                }`}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+          {(['png', 'jpg', 'svg', 'html', 'xlsx'] as const).map((fmt) => (
+            <button
+              key={fmt}
+              type="button"
+              onClick={() => void handleVisualExport(fmt)}
+              className="px-2 py-0.5 rounded-md text-[10px] font-mono uppercase font-semibold bg-white dark:bg-neutral-900 border border-[#E5E5E5] dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-300 cursor-pointer transition-colors"
+            >
+              {fmt}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="w-full h-56 min-h-[224px]">
         <ResponsiveContainer width="100%" height={224} minWidth={0}>
-          {spec.chartType === 'pie' ? (
+          {activeChartType === 'pie' ? (
             <PieChart>
               <Pie
                 data={chartData}
@@ -337,7 +421,7 @@ const AgentChartCard: React.FC<{ spec: AgentChartSpec; fallbackCurrency: string 
                 }}
               />
             </PieChart>
-          ) : spec.chartType === 'trend' ? (
+          ) : activeChartType === 'trend' ? (
             <AreaChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}>
               <defs>
                 <linearGradient id={safeGradId} x1="0" y1="0" x2="0" y2="1">
@@ -392,7 +476,7 @@ const AgentChartCard: React.FC<{ spec: AgentChartSpec; fallbackCurrency: string 
         </ResponsiveContainer>
       </div>
 
-      {spec.chartType === 'pie' && (
+      {activeChartType === 'pie' && (
         <div className="mt-2.5 flex flex-wrap gap-2">
           {chartData.slice(0, 6).map((item, idx) => (
             <span
@@ -423,32 +507,52 @@ const AgentCsvCard: React.FC<{ spec: AgentCsvExportSpec }> = ({ spec }) => {
   const previewRows = (spec.rows || []).slice(0, 5);
 
   return (
-    <div className="rounded-2xl border border-[#E5E5E5] dark:border-neutral-800 bg-white dark:bg-neutral-950/70 overflow-hidden">
+    <div
+      data-export-kind="table"
+      data-export-title={spec.title}
+      className="rounded-2xl border border-[#E5E5E5] dark:border-neutral-800 bg-white dark:bg-neutral-950/70 overflow-hidden"
+    >
       <div className="px-4 py-3 border-b border-[#E5E5E5] dark:border-neutral-800 bg-[#FAFAFA] dark:bg-neutral-900/70 flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <span className="text-[10px] font-mono uppercase font-bold px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-              CSV DASHBOARD
+              DATA TABLE
             </span>
             <h4 className="text-xs font-bold text-neutral-900 dark:text-white truncate">
               {spec.title}
             </h4>
           </div>
           <p className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400 mt-0.5 tabular-nums">
-            {safeName} · {spec.rows.length} rows × {spec.headers.length} columns
+            {spec.rows.length} rows × {spec.headers.length} columns
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => triggerFileDownload(spec.csvContent, safeName, 'text/csv;charset=utf-8;')}
-          className="px-3.5 py-1.5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 hover:bg-neutral-800 dark:hover:bg-neutral-100 text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer shrink-0"
-        >
-          <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.2} d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3" />
-          </svg>
-          <span>Download .CSV</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => exportTableInFormat(spec, 'xlsx')}
+            className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors cursor-pointer"
+          >
+            Excel .XLSX
+          </button>
+          <button
+            type="button"
+            onClick={() => triggerFileDownload(spec.csvContent, safeName, 'text/csv;charset=utf-8;')}
+            className="px-2.5 py-1.5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 hover:opacity-90 text-xs font-bold transition-colors cursor-pointer"
+          >
+            .CSV
+          </button>
+          {(['json', 'pdf', 'docx', 'md'] as const).map((fmt) => (
+            <button
+              key={fmt}
+              type="button"
+              onClick={() => exportTableInFormat(spec, fmt)}
+              className="px-2.5 py-1.5 rounded-xl border border-[#E5E5E5] dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:border-indigo-500 text-[11px] font-mono uppercase font-semibold text-neutral-700 dark:text-neutral-200 cursor-pointer transition-colors"
+            >
+              .{fmt}
+            </button>
+          ))}
+        </div>
       </div>
 
       {spec.headers.length > 0 && previewRows.length > 0 && (
@@ -486,7 +590,7 @@ const AgentCsvCard: React.FC<{ spec: AgentCsvExportSpec }> = ({ spec }) => {
           </table>
           {spec.rows.length > 5 && (
             <div className="px-3 py-1.5 text-[10px] font-mono text-neutral-400 border-t border-neutral-100 dark:border-neutral-800 bg-neutral-50/40 dark:bg-neutral-900/30">
-              Showing first 5 of {spec.rows.length} rows — download full .csv for complete data.
+              Showing first 5 of {spec.rows.length} rows — export XLSX, CSV, or JSON for complete data.
             </div>
           )}
         </div>
@@ -495,18 +599,31 @@ const AgentCsvCard: React.FC<{ spec: AgentCsvExportSpec }> = ({ spec }) => {
   );
 };
 
-const AgentPdfCard: React.FC<{ spec: AgentPdfReportSpec }> = ({ spec }) => {
-  const safeName = spec.filename.toLowerCase().endsWith('.pdf')
-    ? spec.filename
-    : `${spec.filename}.pdf`;
+const AgentPdfCard: React.FC<{ spec: AgentPdfReportSpec; charts?: AgentChartSpec[] }> = ({
+  spec,
+  charts,
+}) => {
+  const primaryFmt: ExportFormat = spec.requestedFormat || 'pdf';
+  const formatOptions: Array<{ fmt: ExportFormat; label: string }> = [
+    { fmt: 'pdf', label: 'PDF' },
+    { fmt: 'docx', label: 'Word .DOCX' },
+    { fmt: 'md', label: 'Markdown' },
+    { fmt: 'html', label: 'Interactive HTML' },
+    { fmt: 'xlsx', label: 'Excel .XLSX' },
+    { fmt: 'json', label: 'JSON' },
+  ];
 
   return (
-    <div className="rounded-2xl border border-[#E5E5E5] dark:border-neutral-800 bg-[#FAFAFA] dark:bg-neutral-950/70 p-4">
+    <div
+      data-export-kind="report"
+      data-export-title={spec.title}
+      className="rounded-2xl border border-[#E5E5E5] dark:border-neutral-800 bg-[#FAFAFA] dark:bg-neutral-950/70 p-4"
+    >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <span className="text-[10px] font-mono uppercase font-bold px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
-              PDF BRIEF
+              EXECUTIVE REPORT
             </span>
             <h4 className="text-xs font-bold text-neutral-900 dark:text-white truncate">
               {cleanReportLine(spec.title) || 'Executive Financial Report'}
@@ -523,20 +640,29 @@ const AgentPdfCard: React.FC<{ spec: AgentPdfReportSpec }> = ({ spec }) => {
             </p>
           )}
           <p className="text-[11px] font-mono text-neutral-400 mt-1 tabular-nums">
-            {safeName} · {spec.sections?.length || 0} sections
+            {spec.sections?.length || 0} sections · {(charts || spec.charts || []).length} charts ready
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => downloadAgentPdfReport(spec)}
-          className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer shrink-0 shadow-xs"
-        >
-          <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.2} d="M12 10v6m0 0l-3-3m3 3l3-3M5 20h14a2 2 0 002-2V8.414a1 1 0 00-.293-.707l-4.414-4.414A1 1 0 0015.586 3H5a2 2 0 00-2 2v13a2 2 0 002 2z" />
-          </svg>
-          <span>Download .PDF</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {formatOptions.map((opt) => {
+            const isPrimary = opt.fmt === primaryFmt;
+            return (
+              <button
+                key={opt.fmt}
+                type="button"
+                onClick={() => exportReportInFormat(spec, opt.fmt, charts)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                  isPrimary
+                    ? 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-xs'
+                    : 'bg-white dark:bg-neutral-900 border border-[#E5E5E5] dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:border-indigo-500'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {spec.kpis && spec.kpis.length > 0 && (
@@ -552,6 +678,11 @@ const AgentPdfCard: React.FC<{ spec: AgentPdfReportSpec }> = ({ spec }) => {
               <p className="text-xs font-bold text-neutral-900 dark:text-white font-mono tabular-nums mt-0.5 truncate">
                 {kpi.value}
               </p>
+              {kpi.delta && (
+                <p className="text-[10px] font-medium text-emerald-600 dark:text-emerald-400 mt-0.5 truncate">
+                  {kpi.delta}
+                </p>
+              )}
             </div>
           ))}
         </div>
@@ -1970,12 +2101,21 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
             title: cleanReportLine(result.csvExport.title) || 'Financial CSV Dashboard',
           }
         : undefined;
+      const inferredFormat =
+        pendingAutoExportFormatRef.current ||
+        result.pdfReport?.requestedFormat ||
+        detectRequestedExportFormat(textToSend) ||
+        undefined;
+      pendingAutoExportFormatRef.current = null;
+
       const cleanedPdf = result.pdfReport
         ? {
             ...result.pdfReport,
             filename: String(result.pdfReport.filename || 'executive-report.pdf').replace(/liddy-/gi, ''),
             title: cleanReportLine(result.pdfReport.title) || 'Executive Financial Report',
             subtitle: result.pdfReport.subtitle ? cleanReportLine(result.pdfReport.subtitle) : undefined,
+            requestedFormat: inferredFormat,
+            charts: cleanedCharts,
             watermarked: featureRun.watermarked,
           }
         : undefined;
@@ -1991,11 +2131,49 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
         charts: cleanedCharts,
         csvExport: cleanedCsv,
         pdfReport: cleanedPdf,
+        requestedFormat: inferredFormat,
       };
 
       const finalMessages = [...messagesWithUser, modelMsg];
       setMessages(finalMessages);
       void persistSession(activeSessionId, finalMessages, modeToUse);
+
+      // Honor exact requested download format automatically when dictated via voice or explicit download prompt
+      const askedForDownload =
+        Boolean(inferredFormat) &&
+        /\b(download|export|save|generate|as\s+(a\s+)?(pdf|docx|word|excel|xlsx|csv|json|markdown|md|html|png|jpg|svg))\b/i.test(
+          textToSend
+        );
+      if (inferredFormat && askedForDownload) {
+        if (cleanedPdf && ['pdf', 'docx', 'md', 'html', 'xlsx', 'csv', 'json'].includes(inferredFormat)) {
+          exportReportInFormat(cleanedPdf, inferredFormat, cleanedCharts);
+        } else if (cleanedCsv && ['xlsx', 'csv', 'json', 'md', 'pdf', 'docx', 'html'].includes(inferredFormat)) {
+          exportTableInFormat(cleanedCsv, inferredFormat);
+        } else if (cleanedText) {
+          exportReportInFormat(
+            {
+              filename: `financial-analysis.${inferredFormat}`,
+              title: 'Executive Financial Analysis',
+              subtitle: textToSend.slice(0, 96),
+              generatedAt: new Date().toLocaleDateString(),
+              currencySymbol,
+              charts: cleanedCharts,
+              sections: [
+                {
+                  heading: 'Key Findings',
+                  bullets: cleanedText
+                    .split('\n')
+                    .map((l) => l.replace(/^[-•]\s*/, '').trim())
+                    .filter(Boolean)
+                    .slice(0, 12),
+                },
+              ],
+            },
+            inferredFormat,
+            cleanedCharts
+          );
+        }
+      }
     } catch (error: any) {
       console.warn('Finance agent communication notice:', error?.message || error);
       const errMsg: ChatMessageExtended = {
@@ -2021,6 +2199,9 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
   const voiceAgentSendRef = useRef(handleSendText);
   voiceAgentSendRef.current = handleSendText;
   const lastConsumedVoiceCmdIdRef = useRef<string>('');
+  const pendingAutoExportFormatRef = useRef<ExportFormat | null>(null);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
 
   useEffect(() => {
     const consumeCommand = (detail: any) => {
@@ -2031,6 +2212,9 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
       const requestedMode = ['chat', 'web', 'agent', 'ocr'].includes(String(detail.mode || '').toLowerCase())
         ? (String(detail.mode).toLowerCase() as AgentMode)
         : 'agent';
+      if (detail.autoExportFormat) {
+        pendingAutoExportFormatRef.current = detail.autoExportFormat as ExportFormat;
+      }
       if (promptText) {
         if (cmdId) lastConsumedVoiceCmdIdRef.current = cmdId;
         if ((window as any).__liddyPendingVoiceAgentCommand?.id === cmdId) {
@@ -2048,8 +2232,30 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
     const onVoiceAgentCommand = (ev: Event) => {
       consumeCommand((ev as CustomEvent)?.detail);
     };
+
+    const onVoiceExportActive = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (!detail?.format) return;
+      const fmt = detail.format as ExportFormat;
+      const latestWithAsset = [...messagesRef.current]
+        .reverse()
+        .find((m) => m.role === 'model' && (m.pdfReport || m.csvExport || (m.charts && m.charts.length > 0)));
+      if (!latestWithAsset) return;
+      if (latestWithAsset.pdfReport) {
+        exportReportInFormat(latestWithAsset.pdfReport, fmt, latestWithAsset.charts);
+        detail.onDone?.(`Exported Report.${fmt}`);
+      } else if (latestWithAsset.csvExport) {
+        exportTableInFormat(latestWithAsset.csvExport, fmt);
+        detail.onDone?.(`Exported Table.${fmt}`);
+      }
+    };
+
     window.addEventListener('liddy:voice-agent-command', onVoiceAgentCommand);
-    return () => window.removeEventListener('liddy:voice-agent-command', onVoiceAgentCommand);
+    window.addEventListener('liddy:voice-export-active', onVoiceExportActive);
+    return () => {
+      window.removeEventListener('liddy:voice-agent-command', onVoiceAgentCommand);
+      window.removeEventListener('liddy:voice-export-active', onVoiceExportActive);
+    };
   }, []);
 
   const filteredSessions = useMemo(() => {
@@ -2395,10 +2601,10 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
                   </div>
                 )}
 
-                {/* Downloadable Executive PDF Report Card */}
+                {/* Downloadable Executive Report Card */}
                 {msg.pdfReport && (
                   <div className="mt-4">
-                    <AgentPdfCard spec={msg.pdfReport} />
+                    <AgentPdfCard spec={msg.pdfReport} charts={msg.charts} />
                   </div>
                 )}
 
