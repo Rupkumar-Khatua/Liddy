@@ -17,7 +17,7 @@ export interface ScreenInspectionSummary {
   hasOpenModal: boolean;
   headings: string[];
   clickableControls: string[];
-  formFields: Array<{ label: string; type: string; valuePreview: string }>;
+  formFields: Array<{ label: string; type: string; valuePreview: string; options?: string[] }>;
   visibleExportTargets: string[];
 }
 
@@ -68,18 +68,36 @@ function getElementAccessibleLabel(el: HTMLElement): string {
   return text.slice(0, 80);
 }
 
+function getWindowScrollMetrics(): { scrollTop: number; maxScrollTop: number; canScroll: boolean } {
+  const rootEl = document.scrollingElement || document.documentElement;
+  const scrollTop = window.scrollY || rootEl.scrollTop || 0;
+  const maxScrollTop = Math.max(0, rootEl.scrollHeight - window.innerHeight);
+  const bodyOverflow = window.getComputedStyle(document.body).overflowY;
+  const htmlOverflow = window.getComputedStyle(document.documentElement).overflowY;
+  const locked = bodyOverflow === 'hidden' || htmlOverflow === 'hidden';
+  return {
+    scrollTop,
+    maxScrollTop,
+    canScroll: !locked && maxScrollTop > 40,
+  };
+}
+
 export function findPrimaryScrollContainer(): HTMLElement | Window {
-  // 1. If a modal/dialog is open and scrollable, scroll inside the modal first
+  // 1. If an interactive modal/dialog is open and scrollable, scroll inside the modal first
   const dialogs = Array.from(
     document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"], .fixed.inset-0')
-  ).filter((el) => !isInsideVoiceHud(el) && isElementVisible(el));
+  ).filter((el) => {
+    if (isInsideVoiceHud(el) || !isElementVisible(el)) return false;
+    const st = window.getComputedStyle(el);
+    return st.pointerEvents !== 'none';
+  });
 
   for (let i = dialogs.length - 1; i >= 0; i--) {
     const dialog = dialogs[i];
     const scrollables = [dialog, ...Array.from(dialog.querySelectorAll<HTMLElement>('*'))].filter((node) => {
       if (isInsideVoiceHud(node)) return false;
       const st = window.getComputedStyle(node);
-      return (st.overflowY === 'auto' || st.overflowY === 'scroll') && node.scrollHeight - node.clientHeight > 40;
+      return (st.overflowY === 'auto' || st.overflowY === 'scroll') && node.scrollHeight - node.clientHeight > 30;
     });
     if (scrollables.length > 0) {
       scrollables.sort((a, b) => b.scrollHeight - b.clientHeight - (a.scrollHeight - a.clientHeight));
@@ -87,7 +105,26 @@ export function findPrimaryScrollContainer(): HTMLElement | Window {
     }
   }
 
-  // 2. Check primary workspace scrollable containers (main, chat scroll feed, inner panels)
+  // 2. Respect explicit primary inner scroll containers (e.g. AI Agent chat feed)
+  const explicitPrimaries = Array.from(
+    document.querySelectorAll<HTMLElement>('[data-scroll-container="primary"]')
+  ).filter((node) => {
+    if (isInsideVoiceHud(node) || !isElementVisible(node)) return false;
+    const st = window.getComputedStyle(node);
+    return (st.overflowY === 'auto' || st.overflowY === 'scroll') && node.scrollHeight - node.clientHeight > 40;
+  });
+  if (explicitPrimaries.length > 0) {
+    return explicitPrimaries[0];
+  }
+
+  // 3. Prefer native window/page scrolling whenever the page itself is scrollable
+  //    (prevents inner max-h sub-cards like Markets Watchlist/News from hijacking page scroll)
+  const winMetrics = getWindowScrollMetrics();
+  if (winMetrics.canScroll) {
+    return window;
+  }
+
+  // 4. Fallback: if the window itself cannot scroll, pick the largest visible scrollable panel
   const candidates = Array.from(document.querySelectorAll<HTMLElement>('main, [data-scroll-container], div, section'))
     .filter((node) => {
       if (isInsideVoiceHud(node)) return false;
@@ -116,8 +153,9 @@ export function inspectVisibleScreen(): ScreenInspectionSummary {
   let containerTag = 'window';
 
   if (scroller === window) {
-    scrollTop = window.scrollY || document.documentElement.scrollTop || 0;
-    maxScrollTop = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    const winMetrics = getWindowScrollMetrics();
+    scrollTop = winMetrics.scrollTop;
+    maxScrollTop = winMetrics.maxScrollTop;
   } else {
     const el = scroller as HTMLElement;
     scrollTop = el.scrollTop;
@@ -152,10 +190,18 @@ export function inspectVisibleScreen(): ScreenInspectionSummary {
     })
     .map((el) => {
       const inp = el as HTMLInputElement;
+      const isSelect = el instanceof HTMLSelectElement;
       return {
         label: getElementAccessibleLabel(el) || inp.name || inp.type || 'Field',
-        type: el.tagName === 'SELECT' ? 'select' : el.tagName === 'TEXTAREA' ? 'textarea' : inp.type || 'text',
+        type: isSelect ? 'select' : el.tagName === 'TEXTAREA' ? 'textarea' : inp.type || 'text',
         valuePreview: String(inp.value || '').slice(0, 40),
+        ...(isSelect
+          ? {
+              options: Array.from(el.options)
+                .slice(0, 12)
+                .map((o) => o.text.trim() || o.value),
+            }
+          : {}),
       };
     })
     .slice(0, 18);
@@ -200,6 +246,48 @@ function scoreMatch(candidateText: string, query: string): number {
   if (hits === qWords.length) return 68;
   if (hits > 0) return Math.round((hits / qWords.length) * 52);
   return 0;
+}
+
+const SELECT_VALUE_ALIASES: Record<string, string[]> = {
+  usd: ['$', 'usd', 'us dollar', 'dollar', 'dollars'],
+  inr: ['₹', 'inr', 'rupee', 'rupees', 'rs'],
+  eur: ['€', 'eur', 'euro', 'euros'],
+  gbp: ['£', 'gbp', 'pound', 'pounds', 'sterling'],
+  jpy: ['¥', 'jpy', 'yen'],
+  aud: ['a$', 'aud', 'australian dollar'],
+  cad: ['c$', 'cad', 'canadian dollar'],
+  sgd: ['s$', 'sgd', 'singapore dollar'],
+  aed: ['aed', 'dirham', 'dirhams'],
+  chf: ['chf', 'franc', 'swiss franc'],
+};
+
+function findBestSelectOption(selectEl: HTMLSelectElement, rawVal: string): HTMLOptionElement | undefined {
+  const needle = rawVal.toLowerCase().trim();
+  const options = Array.from(selectEl.options);
+  if (!needle) return undefined;
+
+  // 1. Direct exact or substring match on value or label text
+  const direct = options.find(
+    (opt) =>
+      opt.value.toLowerCase() === needle ||
+      opt.text.toLowerCase().trim() === needle ||
+      opt.text.toLowerCase().includes(needle) ||
+      needle.includes(opt.value.toLowerCase())
+  );
+  if (direct) return direct;
+
+  // 2. Alias match (e.g., "dollars" -> "USD ($)", "rupees" -> "INR (₹)")
+  for (const aliases of Object.values(SELECT_VALUE_ALIASES)) {
+    if (aliases.some((alias) => needle === alias || needle.includes(alias))) {
+      const matched = options.find((opt) => {
+        const valLower = opt.value.toLowerCase();
+        const txtLower = opt.text.toLowerCase();
+        return aliases.some((alias) => valLower === alias || txtLower.includes(alias));
+      });
+      if (matched) return matched;
+    }
+  }
+  return undefined;
 }
 
 export async function scrollScreenAutonomous(
@@ -255,29 +343,45 @@ export async function scrollScreenAutonomous(
     ? Math.max(80, Math.min(3000, Math.abs(opts.pixels)))
     : Math.round(viewportStep * mult);
 
-  if (scroller === window) {
+  const scrollWindowNow = () => {
+    const rootEl = document.scrollingElement || document.documentElement;
     if (dir === 'top') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } else if (dir === 'bottom') {
-      window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
+      window.scrollTo({ top: rootEl.scrollHeight, behavior: 'smooth' });
     } else if (dir === 'left' || dir === 'right') {
       window.scrollBy({ left: dir === 'right' ? deltaPx : -deltaPx, behavior: 'smooth' });
     } else {
       window.scrollBy({ top: dir === 'down' ? deltaPx : -deltaPx, behavior: 'smooth' });
     }
     onSpotlight(`Scrolling ${dir}`, 'scroll', null);
+  };
+
+  if (scroller === window) {
+    scrollWindowNow();
   } else {
     const el = scroller as HTMLElement;
-    if (dir === 'top') {
-      el.scrollTo({ top: 0, behavior: 'smooth' });
-    } else if (dir === 'bottom') {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    } else if (dir === 'left' || dir === 'right') {
-      el.scrollBy({ left: dir === 'right' ? deltaPx : -deltaPx, behavior: 'smooth' });
+    const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
+    const atTop = el.scrollTop <= 4;
+    const winMetrics = getWindowScrollMetrics();
+
+    if (
+      winMetrics.canScroll &&
+      (((dir === 'down' || dir === 'bottom') && atBottom) || ((dir === 'up' || dir === 'top') && atTop))
+    ) {
+      scrollWindowNow();
     } else {
-      el.scrollBy({ top: dir === 'down' ? deltaPx : -deltaPx, behavior: 'smooth' });
+      if (dir === 'top') {
+        el.scrollTo({ top: 0, behavior: 'smooth' });
+      } else if (dir === 'bottom') {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      } else if (dir === 'left' || dir === 'right') {
+        el.scrollBy({ left: dir === 'right' ? deltaPx : -deltaPx, behavior: 'smooth' });
+      } else {
+        el.scrollBy({ top: dir === 'down' ? deltaPx : -deltaPx, behavior: 'smooth' });
+      }
+      onSpotlight(`Scrolling ${dir}`, 'scroll', el);
     }
-    onSpotlight(`Scrolling ${dir}`, 'scroll', el);
   }
 
   await new Promise((r) => window.setTimeout(r, 260));
@@ -289,23 +393,16 @@ export async function scrollScreenAutonomous(
   };
 }
 
-export async function clickElementAutonomous(
-  query: string,
-  onSpotlight: (label: string, actionType: SpotlightPayload['actionType'], el: HTMLElement | null) => void
-): Promise<{ ok: boolean; clickedLabel?: string; error?: string }> {
-  const cleanQuery = String(query || '').trim();
-  if (!cleanQuery) return { ok: false, error: 'Target control label is required.' };
+const CLICKABLE_CONTROL_SELECTOR =
+  'button, a[href], select, textarea, input:not([type="hidden"]):not([type="file"]), [role="tab"], [role="button"], [role="menuitem"], [role="combobox"], [role="switch"], [role="option"], [role="listbox"], [role="checkbox"], [role="radio"], summary, label';
 
-  const activeModal = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]')).find(
-    (el) => isElementVisible(el)
+function findBestClickableInRoot(
+  root: Document | HTMLElement,
+  cleanQuery: string
+): { el: HTMLElement | null; label: string; score: number } {
+  const elements = Array.from(root.querySelectorAll<HTMLElement>(CLICKABLE_CONTROL_SELECTOR)).filter(
+    (el) => isElementVisible(el) && !(el as HTMLButtonElement).disabled
   );
-  const root: Document | HTMLElement = activeModal || document;
-
-  const elements = Array.from(
-    root.querySelectorAll<HTMLElement>(
-      'button, a[href], [role="tab"], [role="button"], [role="menuitem"], summary, label, input[type="checkbox"], input[type="radio"]'
-    )
-  ).filter((el) => isElementVisible(el) && !(el as HTMLButtonElement).disabled);
 
   let bestEl: HTMLElement | null = null;
   let bestLabel = '';
@@ -313,29 +410,117 @@ export async function clickElementAutonomous(
 
   for (const el of elements) {
     const label = getElementAccessibleLabel(el);
-    let score = scoreMatch(label, cleanQuery);
+    const inp = el as HTMLInputElement;
+    const candidateText = [
+      label,
+      el.getAttribute('name') || '',
+      inp.placeholder || '',
+      el instanceof HTMLSelectElement ? el.options[el.selectedIndex]?.text || '' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    let score = Math.max(scoreMatch(label, cleanQuery), scoreMatch(candidateText, cleanQuery) - 4);
     if (score > 0 && isInViewport(el)) score += 6;
     if (score > bestScore) {
       bestScore = score;
       bestEl = el;
-      bestLabel = label;
+      bestLabel = label || inp.placeholder || inp.name || el.tagName.toLowerCase();
     }
   }
 
+  return { el: bestEl, label: bestLabel, score: bestScore };
+}
+
+export async function clickElementAutonomous(
+  query: string,
+  onSpotlight: (label: string, actionType: SpotlightPayload['actionType'], el: HTMLElement | null) => void
+): Promise<{
+  ok: boolean;
+  clickedLabel?: string;
+  controlType?: string;
+  currentValue?: string;
+  availableOptions?: Array<{ value: string; label: string }>;
+  hint?: string;
+  availableControls?: string[];
+  availableFields?: string[];
+  error?: string;
+}> {
+  const cleanQuery = String(query || '').trim();
+  if (!cleanQuery) return { ok: false, error: 'Target control label is required.' };
+
+  const activeModal = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]')).find(
+    (el) => isElementVisible(el)
+  );
+
+  let match = activeModal ? findBestClickableInRoot(activeModal, cleanQuery) : { el: null, label: '', score: 0 };
+  if (!match.el || match.score < 34) {
+    const docMatch = findBestClickableInRoot(document, cleanQuery);
+    if (docMatch.score > match.score) {
+      match = docMatch;
+    }
+  }
+
+  const { el: bestEl, label: bestLabel, score: bestScore } = match;
+
   if (!bestEl || bestScore < 34) {
+    const screen = inspectVisibleScreen();
     return {
       ok: false,
-      error: `Could not find a visible control matching "${cleanQuery}". Call inspect_screen to see exact visible buttons.`,
+      error: `Could not find a visible control matching "${cleanQuery}".`,
+      availableControls: screen.clickableControls.slice(0, 14),
+      availableFields: screen.formFields.map((f) => f.label).slice(0, 10),
     };
   }
 
   bestEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
   await new Promise((r) => window.setTimeout(r, 140));
-  onSpotlight(`Clicking ${bestLabel.slice(0, 32)}`, 'click', bestEl);
-  await new Promise((r) => window.setTimeout(r, 240));
+  onSpotlight(
+    `${bestEl instanceof HTMLSelectElement ? 'Opening' : 'Clicking'} ${bestLabel.slice(0, 32)}`,
+    'click',
+    bestEl
+  );
+  await new Promise((r) => window.setTimeout(r, 220));
 
   bestEl.focus();
+
+  if (bestEl instanceof HTMLSelectElement) {
+    try {
+      const pickerCapable = bestEl as HTMLSelectElement & { showPicker?: () => void };
+      if (typeof pickerCapable.showPicker === 'function') {
+        pickerCapable.showPicker();
+      } else {
+        bestEl.click();
+      }
+    } catch {
+      bestEl.click();
+    }
+    return {
+      ok: true,
+      clickedLabel: bestLabel,
+      controlType: 'select',
+      currentValue: bestEl.value,
+      availableOptions: Array.from(bestEl.options)
+        .slice(0, 20)
+        .map((o) => ({ value: o.value, label: o.text.trim() || o.value })),
+      hint: 'Dropdown focused. Call fill_form_field with this label and the desired option value (or update_workspace_settings for global settings) to change selection.',
+    };
+  }
+
   bestEl.click();
+
+  if (
+    (bestEl instanceof HTMLInputElement && !['checkbox', 'radio', 'button', 'submit'].includes(bestEl.type)) ||
+    bestEl instanceof HTMLTextAreaElement
+  ) {
+    return {
+      ok: true,
+      clickedLabel: bestLabel,
+      controlType: bestEl.tagName.toLowerCase(),
+      hint: 'Input focused. Call fill_form_field to type text into it.',
+    };
+  }
+
   return { ok: true, clickedLabel: bestLabel };
 }
 
@@ -356,21 +541,10 @@ function setNativeInputValue(el: HTMLInputElement | HTMLTextAreaElement | HTMLSe
   el.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
-export async function fillFieldAutonomous(
-  fieldQuery: string,
-  value: string,
-  onSpotlight: (label: string, actionType: SpotlightPayload['actionType'], el: HTMLElement | null) => void,
-  submit = false
-): Promise<{ ok: boolean; fieldLabel?: string; value?: string; error?: string }> {
-  const cleanQuery = String(fieldQuery || '').trim();
-  const nextVal = String(value ?? '');
-  if (!cleanQuery) return { ok: false, error: 'Field name or placeholder is required.' };
-
-  const activeModal = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]')).find(
-    (el) => isElementVisible(el)
-  );
-  const root: Document | HTMLElement = activeModal || document;
-
+function findBestFieldInRoot(
+  root: Document | HTMLElement,
+  cleanQuery: string
+): { el: HTMLElement | null; label: string; score: number } {
   const fields = Array.from(root.querySelectorAll<HTMLElement>('input, textarea, select')).filter((el) => {
     const inp = el as HTMLInputElement;
     return isElementVisible(el) && inp.type !== 'hidden' && inp.type !== 'file' && !inp.disabled;
@@ -399,6 +573,40 @@ export async function fillFieldAutonomous(
     }
   }
 
+  return { el: bestEl, label: bestLabel, score: bestScore };
+}
+
+export async function fillFieldAutonomous(
+  fieldQuery: string,
+  value: string,
+  onSpotlight: (label: string, actionType: SpotlightPayload['actionType'], el: HTMLElement | null) => void,
+  submit = false
+): Promise<{
+  ok: boolean;
+  fieldLabel?: string;
+  value?: string;
+  selectedText?: string;
+  availableOptions?: string[];
+  error?: string;
+}> {
+  const cleanQuery = String(fieldQuery || '').trim();
+  const nextVal = String(value ?? '');
+  if (!cleanQuery) return { ok: false, error: 'Field name or placeholder is required.' };
+
+  const activeModal = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]')).find(
+    (el) => isElementVisible(el)
+  );
+
+  let match = activeModal ? findBestFieldInRoot(activeModal, cleanQuery) : { el: null, label: '', score: 0 };
+  if (!match.el || match.score < 30) {
+    const docMatch = findBestFieldInRoot(document, cleanQuery);
+    if (docMatch.score > match.score) {
+      match = docMatch;
+    }
+  }
+
+  const { el: bestEl, label: bestLabel, score: bestScore } = match;
+
   if (!bestEl || bestScore < 30) {
     return {
       ok: false,
@@ -412,14 +620,19 @@ export async function fillFieldAutonomous(
   bestEl.focus();
 
   if (bestEl instanceof HTMLSelectElement) {
-    const option = Array.from(bestEl.options).find(
-      (opt) =>
-        opt.value.toLowerCase() === nextVal.toLowerCase() ||
-        opt.text.toLowerCase().includes(nextVal.toLowerCase())
-    );
-    if (option) {
-      setNativeInputValue(bestEl, option.value);
+    const option = findBestSelectOption(bestEl, nextVal);
+    if (!option) {
+      return {
+        ok: false,
+        fieldLabel: bestLabel,
+        error: `No option matching "${nextVal}" in "${bestLabel}".`,
+        availableOptions: Array.from(bestEl.options)
+          .slice(0, 20)
+          .map((o) => `${o.text.trim()} [${o.value}]`),
+      };
     }
+    setNativeInputValue(bestEl, option.value);
+    return { ok: true, fieldLabel: bestLabel, value: option.value, selectedText: option.text.trim() };
   } else if (bestEl instanceof HTMLInputElement || bestEl instanceof HTMLTextAreaElement) {
     const isTextLike = !['number', 'date', 'email', 'color'].includes(bestEl.type);
     if (isTextLike && nextVal.length <= 42) {

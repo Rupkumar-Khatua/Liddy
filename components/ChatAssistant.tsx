@@ -2540,6 +2540,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
         {/* Messages Feed */}
         <div
           ref={messagesContainerRef}
+          data-scroll-container="primary"
           className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5 bg-[#FAF9F6]/40 dark:bg-neutral-950/40"
         >
           {messages.map((msg) => (

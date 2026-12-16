@@ -83,18 +83,6 @@ export const LiveAdvisor: React.FC = () => {
         }}
       />
 
-      {/* Top-Left Minimize to Live On-Screen HUD Button */}
-      <button
-        type="button"
-        onClick={collapseVoiceMode}
-        aria-label="Watch live actions on screen"
-        title="Show workspace with Floating Action HUD"
-        className="fixed top-5 left-5 sm:top-6 sm:left-6 z-30 px-3.5 py-2 rounded-full bg-white/10 hover:bg-white/18 border border-white/20 text-white text-xs font-medium backdrop-blur-xl flex items-center gap-2 transition-all duration-200 cursor-pointer active:scale-95 shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
-      >
-        <span className="w-2 h-2 rounded-full bg-indigo-400" aria-hidden="true" />
-        <span>Watch Live HUD</span>
-      </button>
-
       {/* Single Top-Right Cross Leave Button */}
       <button
         type="button"
