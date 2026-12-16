@@ -1,13 +1,12 @@
 name: "Liddy CodeQL Configuration"
 
-disable-default-queries: false
-
 paths-ignore:
-  - "node_modules/**"
-  - "dist/**"
-  - "dist-ssr/**"
-  - "migrated_prompt_history/**"
-  - "public/**"
-  - ".liddy_data/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "**/dist-ssr/**"
+  - "**/migrated_prompt_history/**"
+  - "**/.aistudio/**"
+  - "**/.liddy_data/**"
+  - "**/public/**"
   - "**/*.min.js"
   - "**/*.bundle.js"

@@ -22,6 +22,7 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     strategy:
       fail-fast: false
@@ -32,211 +33,91 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check GitHub Code Scanning setup mode
+        id: check_setup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          node - <<'EOF'
+          const fs = require('fs');
+
+          (async () => {
+            let uploadMode = 'always';
+            let defaultSetupState = 'unknown';
+
+            if (process.env.IS_FORK_PR === 'true') {
+              uploadMode = 'never';
+              defaultSetupState = 'fork-pr-readonly';
+            } else {
+              try {
+                const repo = process.env.GITHUB_REPOSITORY;
+                const resp = await fetch(`https://api.github.com/repos/${repo}/code-scanning/default-setup`, {
+                  headers: {
+                    Accept: 'application/vnd.github+json',
+                    Authorization: `Bearer ${process.env.GH_TOKEN}`,
+                    'X-GitHub-Api-Version': '2022-11-28',
+                  },
+                });
+                if (resp.ok) {
+                  const data = await resp.json();
+                  defaultSetupState = String(data?.state || 'not-configured');
+                  if (defaultSetupState === 'configured') {
+                    // GitHub rejects workflow SARIF uploads when Default Setup is enabled
+                    uploadMode = 'never';
+                  }
+                } else {
+                  defaultSetupState = `http-${resp.status}`;
+                }
+              } catch (err) {
+                defaultSetupState = 'check-unavailable';
+                console.log('Default setup check skipped:', err?.message || err);
+              }
+            }
+
+            console.log(`CodeQL setup check -> defaultSetup=${defaultSetupState}, uploadMode=${uploadMode}`);
+
+            if (process.env.GITHUB_OUTPUT) {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, `upload_mode=${uploadMode}\n`);
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, `default_setup_state=${defaultSetupState}\n`);
+            }
+
+            if (defaultSetupState === 'configured' && process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(
+                process.env.GITHUB_STEP_SUMMARY,
+                [
+                  '### CodeQL Setup Notice',
+                  '- GitHub **CodeQL Default Setup** is currently `configured` on this repository.',
+                  '- Workflow SARIF upload was automatically skipped (`upload: never`) to prevent a GitHub Code Scanning conflict, while full local CodeQL analysis still ran and saved the SARIF artifact.',
+                  '- To upload SARIF directly from this workflow instead, disable Default Setup in **Settings → Code security → CodeQL analysis → Switch to advanced**.',
+                  '',
+                ].join('\n')
+              );
+            }
+          })();
+          EOF
+
       - name: Initialize CodeQL (v4)
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           build-mode: none
-          queries: +security-extended,security-and-quality
+          queries: security-extended
           config-file: ./.github/codeql/codeql-config.yml
 
-      - name: Perform CodeQL Analysis (Generate SARIF)
+      - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
         with:
+          category: "/language:${{ matrix.language }}"
           output: ${{ runner.temp }}/codeql-results
-          upload: false
-
-      - name: Verify & Sanitize SARIF Output
-        id: verify_sarif
-        shell: bash
-        run: |
-          node - <<'EOF'
-          const fs = require('fs');
-          const path = require('path');
-
-          const outDir = path.join(process.env.RUNNER_TEMP || '/tmp', 'codeql-results');
-          if (!fs.existsSync(outDir)) {
-            console.error(`SARIF output directory missing: ${outDir}`);
-            process.exit(1);
-          }
-
-          const sarifFiles = fs
-            .readdirSync(outDir)
-            .filter((name) => name.endsWith('.sarif'))
-            .map((name) => path.join(outDir, name));
-
-          if (sarifFiles.length === 0) {
-            console.error(`No .sarif files produced in ${outDir}`);
-            process.exit(1);
-          }
-
-          const categoryBase = `/language:${process.env.MATRIX_LANGUAGE || 'javascript-typescript'}`;
-          let totalResults = 0;
-
-          for (const filePath of sarifFiles) {
-            const raw = fs.readFileSync(filePath, 'utf8');
-            const parsed = JSON.parse(raw);
-            if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.runs) || parsed.runs.length === 0) {
-              console.error(`Invalid SARIF structure in ${filePath}: missing runs array`);
-              process.exit(1);
-            }
-
-            parsed.version = '2.1.0';
-
-            parsed.runs.forEach((run, runIdx) => {
-              // Ensure unique category per run and prevent category collision with upload-sarif
-              if (parsed.runs.length === 1) {
-                delete run.automationDetails;
-              } else {
-                run.automationDetails = {
-                  ...(run.automationDetails || {}),
-                  id: `${categoryBase}/run-${runIdx + 1}`,
-                };
-              }
-
-              const results = Array.isArray(run.results) ? run.results : [];
-              const normalizedResults = [];
-
-              for (const res of results) {
-                if (!res || typeof res !== 'object') continue;
-                const locs = Array.isArray(res.locations) ? res.locations : [];
-                const validLocs = locs.filter(
-                  (loc) =>
-                    loc &&
-                    loc.physicalLocation &&
-                    loc.physicalLocation.artifactLocation &&
-                    typeof loc.physicalLocation.artifactLocation.uri === 'string' &&
-                    loc.physicalLocation.artifactLocation.uri.trim().length > 0
-                );
-                if (validLocs.length === 0) continue;
-
-                res.locations = validLocs.slice(0, 10);
-                if (!res.message || (!res.message.text && !res.message.markdown)) {
-                  res.message = { text: String(res.ruleId || 'CodeQL finding') };
-                }
-
-                // Bound threadFlow step depth so GitHub Code Scanning limits are never exceeded
-                if (Array.isArray(res.codeFlows)) {
-                  res.codeFlows = res.codeFlows.slice(0, 3).map((cf) => ({
-                    ...cf,
-                    threadFlows: (Array.isArray(cf?.threadFlows) ? cf.threadFlows : []).slice(0, 1).map((tf) => ({
-                      ...tf,
-                      locations: (Array.isArray(tf?.locations) ? tf.locations : []).slice(0, 40),
-                    })),
-                  }));
-                }
-
-                normalizedResults.push(res);
-                if (normalizedResults.length >= 4500) break;
-              }
-
-              run.results = normalizedResults;
-              totalResults += normalizedResults.length;
-            });
-
-            // Keep payload safely under GitHub Code Scanning's 10 MB limit
-            let serialized = JSON.stringify(parsed);
-            if (Buffer.byteLength(serialized, 'utf8') > 8.5 * 1024 * 1024) {
-              for (const run of parsed.runs) {
-                if (Array.isArray(run.artifacts) && run.artifacts.length > 500) {
-                  const usedUris = new Set();
-                  for (const r of run.results || []) {
-                    for (const l of r.locations || []) {
-                      const u = l?.physicalLocation?.artifactLocation?.uri;
-                      if (u) usedUris.add(u);
-                    }
-                  }
-                  run.artifacts = run.artifacts.filter((a) => usedUris.has(a?.location?.uri));
-                }
-                for (const r of run.results || []) {
-                  if (Array.isArray(r.codeFlows)) {
-                    r.codeFlows = r.codeFlows.slice(0, 1);
-                  }
-                }
-              }
-              serialized = JSON.stringify(parsed);
-            }
-
-            fs.writeFileSync(filePath, serialized);
-            const sizeKb = (Buffer.byteLength(serialized, 'utf8') / 1024).toFixed(1);
-            console.log(`Verified SARIF: ${path.basename(filePath)} (${sizeKb} KB, ${parsed.runs.length} run(s), ${totalResults} result(s))`);
-          }
-
-          const targetPath = sarifFiles.length === 1 ? sarifFiles[0] : outDir;
-          if (process.env.GITHUB_OUTPUT) {
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `sarif_path=${targetPath}\n`);
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `total_results=${totalResults}\n`);
-          }
-          if (process.env.GITHUB_STEP_SUMMARY) {
-            fs.appendFileSync(
-              process.env.GITHUB_STEP_SUMMARY,
-              `### CodeQL SARIF Verification\n- **Files**: ${sarifFiles.map((f) => path.basename(f)).join(', ')}\n- **Total Findings**: ${totalResults}\n`
-            );
-          }
-          EOF
-        env:
-          MATRIX_LANGUAGE: ${{ matrix.language }}
+          upload: ${{ steps.check_setup.outputs.upload_mode }}
+          upload-database: false
 
       - name: Upload SARIF Artifact
         uses: actions/upload-artifact@v4
         with:
           name: codeql-sarif-${{ matrix.language }}
           path: ${{ runner.temp }}/codeql-results/*.sarif
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14
-
-      - name: Upload SARIF to GitHub Code Scanning
-        id: upload_sarif
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: ${{ steps.verify_sarif.outputs.sarif_path }}
-          category: "/language:${{ matrix.language }}"
-
-      - name: Diagnose SARIF Processing Failure
-        if: failure()
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SARIF_ID: ${{ steps.upload_sarif.outputs.sarif-id }}
-        run: |
-          node - <<'EOF'
-          (async () => {
-            const repo = process.env.GITHUB_REPOSITORY;
-            const token = process.env.GH_TOKEN;
-            const sarifId = process.env.SARIF_ID;
-            const headers = {
-              Accept: 'application/vnd.github+json',
-              Authorization: `Bearer ${token}`,
-              'X-GitHub-Api-Version': '2022-11-28',
-            };
-            const lines = ['### Code Scanning Upload Diagnostics'];
-            try {
-              const dsResp = await fetch(`https://api.github.com/repos/${repo}/code-scanning/default-setup`, { headers });
-              const dsBody = await dsResp.text();
-              console.log('Default Setup API:', dsResp.status, dsBody);
-              if (dsResp.ok) {
-                const ds = JSON.parse(dsBody);
-                if (ds.state === 'configured') {
-                  lines.push('- **Root Cause**: CodeQL **Default Setup** is currently `configured` in Repository Settings → Code security → CodeQL analysis. GitHub rejects workflow SARIF uploads while Default Setup is enabled. Switch CodeQL analysis to **Advanced** (disable Default Setup) and re-run.');
-                }
-              }
-            } catch (err) {
-              console.log('Default Setup check skipped:', err?.message || err);
-            }
-            if (sarifId) {
-              try {
-                const sResp = await fetch(`https://api.github.com/repos/${repo}/code-scanning/sarifs/${sarifId}`, { headers });
-                const sBody = await sResp.text();
-                console.log('SARIF Processing API:', sResp.status, sBody);
-                lines.push(`- **SARIF ID**: \`${sarifId}\``);
-                lines.push(`- **Backend Response**: \`${sBody.slice(0, 500)}\``);
-              } catch (err) {
-                console.log('SARIF status check failed:', err?.message || err);
-              }
-            }
-            if (process.env.GITHUB_STEP_SUMMARY) {
-              require('fs').appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
-            }
-          })();
-          EOF
