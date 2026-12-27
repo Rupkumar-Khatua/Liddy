@@ -102,20 +102,38 @@ function migrateRootJsonToDataDir(rootFileName: string, destFileName: string): s
 
 ensureDataDir();
 
-function loadFirebaseWebApiKey(): string {
+function loadFirebaseServerMeta(): { apiKey: string; projectId: string; authDomain: string } {
   try {
     const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
       const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      if (parsed?.apiKey) return String(parsed.apiKey);
+      return {
+        apiKey: String(parsed?.apiKey || process.env.VITE_FIREBASE_API_KEY || ''),
+        projectId: String(parsed?.projectId || ''),
+        authDomain: String(parsed?.authDomain || ''),
+      };
     }
   } catch (err) {
     console.warn('[Firebase Server] Could not read firebase-applet-config.json:', err);
   }
-  return process.env.VITE_FIREBASE_API_KEY || '';
+  return { apiKey: process.env.VITE_FIREBASE_API_KEY || '', projectId: '', authDomain: '' };
 }
 
-const FIREBASE_WEB_API_KEY = loadFirebaseWebApiKey();
+const FIREBASE_SERVER_META = loadFirebaseServerMeta();
+const FIREBASE_WEB_API_KEY = FIREBASE_SERVER_META.apiKey;
+const FIREBASE_ALLOWED_HOSTS = new Set(
+  [
+    FIREBASE_SERVER_META.authDomain.toLowerCase(),
+    FIREBASE_SERVER_META.projectId ? `${FIREBASE_SERVER_META.projectId.toLowerCase()}.web.app` : '',
+    FIREBASE_SERVER_META.projectId ? `${FIREBASE_SERVER_META.projectId.toLowerCase()}.firebaseapp.com` : '',
+  ].filter(Boolean)
+);
+const EXTRA_ALLOWED_ORIGINS = new Set(
+  String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+);
 
 const UNSOLICITED_SERVER_BRAND_PATTERNS: RegExp[] = [
   /Compiled automatically by Liddy AI CFO Agent/gi,
@@ -252,6 +270,7 @@ const BLOCKED_ROOT_FILES = new Set([
   '/metadata.json',
   '/security.md',
   '/readme.md',
+  '/walkthrough.md',
 ]);
 
 // Top-of-app security barrier: block dotfiles, internal config stores, and sensitive project files before any static/Vite middleware
@@ -268,7 +287,7 @@ app.use((req, res, next) => {
   }
   res.setHeader(
     'Content-Security-Policy',
-    "base-uri 'self'; object-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https:; worker-src 'self' blob:; media-src 'self' blob: data: https:; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; connect-src 'self' https: ws: wss: blob: data:; frame-src 'self' https://*.paypal.com https://*.sandbox.paypal.com https://*.paypalobjects.com https://accounts.google.com https:; form-action 'self' https://*.paypal.com https://*.sandbox.paypal.com;"
+    "base-uri 'self'; object-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://*.paypal.com https://*.paypalobjects.com https://accounts.google.com https://apis.google.com https://www.gstatic.com https://pagead2.googlesyndication.com https://partner.googleadservices.com https://translate.google.com https://translate.googleapis.com; worker-src 'self' blob:; media-src 'self' blob: data: https:; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; connect-src 'self' https: ws: wss: blob: data:; frame-src 'self' https://*.paypal.com https://*.sandbox.paypal.com https://*.paypalobjects.com https://accounts.google.com https:; form-action 'self' https://*.paypal.com https://*.sandbox.paypal.com;"
   );
 
   let decodedPath = req.path || '/';
@@ -311,19 +330,17 @@ function isAllowedCorsOrigin(origin: string | undefined, hostHeader: string | un
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
+    const normalizedOrigin = parsed.origin;
     if (hostHeader && parsed.host === hostHeader) return true;
     const appUrl = process.env.APP_URL ? new URL(process.env.APP_URL).origin : '';
-    if (appUrl && origin === appUrl) return true;
+    if (appUrl && normalizedOrigin === appUrl) return true;
+    if (EXTRA_ALLOWED_ORIGINS.has(normalizedOrigin)) return true;
     const hostname = parsed.hostname.toLowerCase();
-    if (hostname === 'localhost' || hostname === '127.0.0.1') return true;
-    if (
-      hostname.endsWith('.run.app') ||
-      hostname.endsWith('.googleusercontent.com') ||
-      hostname.endsWith('.web.app') ||
-      hostname.endsWith('.firebaseapp.com') ||
-      hostname.endsWith('.google.com')
-    ) {
-      return parsed.protocol === 'https:';
+    if (process.env.NODE_ENV !== 'production' && (hostname === 'localhost' || hostname === '127.0.0.1')) {
+      return true;
+    }
+    if (parsed.protocol === 'https:' && FIREBASE_ALLOWED_HOSTS.has(hostname)) {
+      return true;
     }
   } catch {
     return false;
@@ -361,7 +378,7 @@ interface AdaptiveLimitEntry {
 
 const ADAPTIVE_THRESHOLD = 0.75;
 const ADAPTIVE_GROWTH_FACTOR = 2;
-const ADAPTIVE_MAX_MULTIPLIER = 16;
+const ADAPTIVE_MAX_MULTIPLIER = 4;
 const ADAPTIVE_SCALE_COOLDOWN_MS = 2_000;
 const ADAPTIVE_DECAY_IDLE_MS = 5 * 60_000;
 const ADAPTIVE_MAX_ENTRIES = 6000;
@@ -503,12 +520,12 @@ function createIpRateLimiter(
   };
 }
 
-const apiRateLimiter = createIpRateLimiter('api_general', 25_000, 60_000);
-const strictAuthPaymentLimiter = createIpRateLimiter('api_strict', 3_000, 60_000);
-const adminRateLimiter = createIpRateLimiter('api_admin', 5_000, 60_000);
-const analyticsRateLimiter = createIpRateLimiter('api_analytics', 8_000, 60_000);
-const aiRateLimiter = createIpRateLimiter('api_ai', 3_000, 60_000);
-const expensiveAiRateLimiter = createIpRateLimiter('api_ai_heavy', 1_200, 60_000);
+const apiRateLimiter = createIpRateLimiter('api_general', 600, 60_000);
+const strictAuthPaymentLimiter = createIpRateLimiter('api_strict', 120, 60_000);
+const adminRateLimiter = createIpRateLimiter('api_admin', 180, 60_000);
+const analyticsRateLimiter = createIpRateLimiter('api_analytics', 240, 60_000);
+const aiRateLimiter = createIpRateLimiter('api_ai', 180, 60_000);
+const expensiveAiRateLimiter = createIpRateLimiter('api_ai_heavy', 60, 60_000);
 
 app.use('/api', (req, res, next) => {
   if (req.path === '/health' || req.path === '/geo/region' || req.path === '/geo/currency') return next();
@@ -6039,6 +6056,14 @@ app.get('/api/skills/search', async (req, res) => {
 });
 
 app.post('/api/mcp/inspect', async (req, res) => {
+  const authUser = await verifyFirebaseUserToken(req);
+  if (!authUser.ok || !authUser.uid) {
+    return res.status(authUser.status || 401).json({
+      ok: false,
+      tools: [],
+      error: authUser.error || 'Sign in required to inspect external MCP endpoints.',
+    });
+  }
   const started = Date.now();
   const endpointUrl = String(req.body?.endpointUrl || '').trim().slice(0, 512);
   const transport = String(req.body?.transport || 'http');

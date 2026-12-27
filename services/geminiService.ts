@@ -1,4 +1,5 @@
 import { fetchWithRetry } from "../utils/fetchWithRetry";
+import { auth } from "../firebase";
 import {
   MarketData,
   Invoice,
@@ -207,9 +208,14 @@ export const inspectMcpConnector = async (payload: {
   authToken?: string;
 }): Promise<McpInspectResult> => {
   try {
+    const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idToken) {
+      headers.Authorization = `Bearer ${idToken}`;
+    }
     const res = await fetch('/api/mcp/inspect', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => null);

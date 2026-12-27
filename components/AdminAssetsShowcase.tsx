@@ -351,14 +351,24 @@ const MarkdownPreviewRenderer: React.FC<{ markdown: string }> = ({ markdown }) =
         <div key={`badges-${blockKey++}`} className="flex flex-wrap items-center gap-2 py-1">
           {badgeLines.map((b, bIdx) => {
             const m = b.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-            return (
+            const safeBadgeHref = m ? getSafeExternalHref(m[2]) : null;
+            return safeBadgeHref ? (
               <a
                 key={bIdx}
-                href={m ? m[2] : '#'}
+                href={safeBadgeHref}
+                target="_blank"
+                rel="noopener noreferrer"
                 className="px-2.5 py-1 rounded-lg bg-white/[0.06] border border-white/10 text-[11px] font-mono text-neutral-200 hover:border-indigo-400/50 transition-colors"
               >
                 {m ? m[1] : b}
               </a>
+            ) : (
+              <span
+                key={bIdx}
+                className="px-2.5 py-1 rounded-lg bg-white/[0.06] border border-white/10 text-[11px] font-mono text-neutral-200"
+              >
+                {m ? m[1] : b}
+              </span>
             );
           })}
         </div>
