@@ -1,16 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AreaChart, Area, ResponsiveContainer, PieChart, Pie, Cell, Tooltip } from 'recharts';
+import { ResponsiveContainer, PieChart, Pie, Cell, Tooltip } from 'recharts';
 import { useFinMind } from '../context/FinMindContext';
 import { auth } from '../firebase';
 import { Invoice, StockHolding, StockPortfolioState, WindowId } from '../types';
 import { InvoiceDetailModal } from './InvoiceDetailModal';
 import { UPIPaymentModal } from './UPIPaymentModal';
+import { OutflowVelocityCard } from './analytics/OutflowVelocityCard';
 import { GLOBAL_CURRENCY_OPTIONS } from '../utils/financeMath';
 import { generateSecureDigits, generateSecureId } from '../utils/security';
 
-// Non-purple high-clarity financial palette
-const COLORS = ['#0F766E', '#0284C7', '#10B981', '#D97706', '#E11D48', '#475569'];
+import { CATEGORICAL_CHART_PALETTE } from '../utils/chartPalette';
+
+const COLORS = CATEGORICAL_CHART_PALETTE;
 
 const BROKER_OPTIONS = [
   'Zerodha Kite',
@@ -77,9 +79,9 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
     currencyPlacement,
     payoutConfig,
     paymentRegion,
+    currencySymbol,
   } = useFinMind();
 
-  const [timeframe, setTimeframe] = useState<'daily' | 'weekly'>('daily');
   const [inspectingInvoice, setInspectingInvoice] = useState<Invoice | null>(null);
   const [settlingInvoice, setSettlingInvoice] = useState<Invoice | null>(null);
   const [greetingVariant, setGreetingVariant] = useState<number>(() => generateSecureDigits(0, 3));
@@ -164,19 +166,6 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
   const pendingInvoiceTotal = useMemo(() => {
     return unpaidInvoices.reduce((sum, inv) => sum + (Number(inv.grandTotal) || 0), 0);
   }, [unpaidInvoices]);
-
-  const chartData = useMemo(() => {
-    if (transactions.length === 0) return [];
-    const grouped: Record<string, number> = {};
-    [...transactions].reverse().forEach((t) => {
-      const day = new Date(t.date).toLocaleDateString('en-US', { weekday: 'short' });
-      grouped[day] = (grouped[day] || 0) + (timeframe === 'weekly' ? t.amount * 1.25 : t.amount);
-    });
-    return Object.keys(grouped).map((key) => ({
-      name: key,
-      spent: Math.round(grouped[key] * 100) / 100,
-    }));
-  }, [transactions, timeframe]);
 
   const pieData = useMemo(() => {
     if (transactions.length === 0) return [];
@@ -609,122 +598,56 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
         </section>
       )}
 
-      {/* Main Analytics Grid (Zero Purple Dots) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-        <div className="lg:col-span-8 bg-white dark:bg-neutral-900/80 border border-neutral-200/80 dark:border-neutral-800 p-7 rounded-[28px] flex flex-col justify-between shadow-xs">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
-            <div>
-              <h3 className="text-lg font-bold text-neutral-900 dark:text-white">
-                Spending &amp; Outflow Velocity
-              </h3>
-              <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                Real-time breakdown of your verified daily receipts and recorded costs.
-              </p>
-            </div>
-            <div className="flex bg-neutral-100 dark:bg-neutral-800 p-1 rounded-xl self-start">
-              <button
-                type="button"
-                onClick={() => setTimeframe('daily')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                  timeframe === 'daily'
-                    ? 'bg-white dark:bg-neutral-700 text-neutral-900 dark:text-white shadow-2xs'
-                    : 'text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'
-                }`}
-              >
-                Daily
-              </button>
-              <button
-                type="button"
-                onClick={() => setTimeframe('weekly')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                  timeframe === 'weekly'
-                    ? 'bg-white dark:bg-neutral-700 text-neutral-900 dark:text-white shadow-2xs'
-                    : 'text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'
-                }`}
-              >
-                Weekly
-              </button>
-            </div>
-          </div>
-
-          <div className="w-full h-64 flex items-center justify-center">
-            {chartData.length > 0 ? (
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={chartData}>
-                  <defs>
-                    <linearGradient id="colorSpentClean" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#0F766E" stopOpacity={0.28} />
-                      <stop offset="95%" stopColor="#0F766E" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <Tooltip
-                    contentStyle={{
-                      borderRadius: '14px',
-                      background: '#18181B',
-                      border: 'none',
-                      color: '#FFF',
-                      fontSize: '12px',
-                      fontFamily: 'monospace',
-                    }}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="spent"
-                    stroke="#0F766E"
-                    strokeWidth={3}
-                    dot={false}
-                    activeDot={{ r: 4, strokeWidth: 0, fill: '#0284C7' }}
-                    fillOpacity={1}
-                    fill="url(#colorSpentClean)"
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            ) : (
-              <div className="text-center py-10 px-6 max-w-sm space-y-3">
-                <h4 className="font-bold text-neutral-900 dark:text-white text-sm">
-                  Ready for Your First Entry
-                </h4>
-                <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
-                  Add your first daily expense to plot your spending velocity.
-                </p>
-                <div className="pt-2 flex justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => navigate('expenses', 'TRANSACTIONS')}
-                    className="px-4 py-2 bg-neutral-900 hover:bg-neutral-800 dark:bg-white dark:hover:bg-neutral-100 text-white dark:text-neutral-900 rounded-xl text-xs font-bold transition-all cursor-pointer"
-                  >
-                    Log First Expense &rarr;
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
+      {/* Main Executive Analytics Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        <div className="lg:col-span-8 flex flex-col">
+          <OutflowVelocityCard
+            transactions={transactions}
+            currencySymbol={currencySymbol}
+            formatAmount={formatAmount}
+            onLogFirstExpense={() => navigate('expenses', 'TRANSACTIONS')}
+          />
         </div>
 
-        {/* Category Breakdown */}
-        <div className="lg:col-span-4 bg-white dark:bg-neutral-900/80 border border-neutral-200/80 dark:border-neutral-800 p-7 rounded-[28px] flex flex-col justify-between shadow-xs">
+        {/* Enhanced Expense Allocation Donut */}
+        <div className="lg:col-span-4 bg-white dark:bg-neutral-900/85 border border-neutral-200/80 dark:border-neutral-800 p-6 rounded-[24px] flex flex-col justify-between">
           <div>
-            <h3 className="text-lg font-bold text-neutral-900 dark:text-white">
+            <h3 className="text-lg font-display font-bold tracking-tight text-neutral-950 dark:text-white">
               Expense Allocation
             </h3>
             <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-              Category breakdown across your personal daily spend.
+              Share of total spending by category.
             </p>
           </div>
 
-          <div className="my-auto py-6 flex flex-col items-center justify-center">
+          <div className="my-auto py-4 flex flex-col items-center justify-center">
             {pieData.length > 0 ? (
               <>
-                <div className="w-48 h-48">
+                <div className="relative w-48 h-48">
                   <ResponsiveContainer width="100%" height="100%">
                     <PieChart>
+                      <Tooltip
+                        content={({ active, payload }) => {
+                          if (!active || !payload?.length) return null;
+                          const item = payload[0]?.payload as { name: string; value: number };
+                          const pct = totalSpent > 0 ? Math.round((item.value / totalSpent) * 100) : 0;
+                          return (
+                            <div className="rounded-xl bg-neutral-950 text-white border border-white/10 px-3 py-2 text-xs space-y-0.5 shadow-lg">
+                              <p className="font-semibold">{item.name}</p>
+                              <p className="font-mono tabular-nums font-bold">
+                                {formatAmount(item.value)} ({pct}%)
+                              </p>
+                            </div>
+                          );
+                        }}
+                      />
                       <Pie
                         data={pieData}
                         cx="50%"
                         cy="50%"
-                        innerRadius={55}
-                        outerRadius={80}
-                        paddingAngle={4}
+                        innerRadius={58}
+                        outerRadius={82}
+                        paddingAngle={3}
                         dataKey="value"
                       >
                         {pieData.map((_, index) => (
@@ -733,24 +656,42 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigateTab, onNavigateWindow }
                       </Pie>
                     </PieChart>
                   </ResponsiveContainer>
+                  <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+                    <span className="text-[10px] text-neutral-500 dark:text-neutral-400 font-medium">
+                      Total Spend
+                    </span>
+                    <span className="text-xs sm:text-sm font-mono font-bold tabular-nums text-neutral-950 dark:text-white mt-0.5 px-2 truncate max-w-[110px]">
+                      {formatAmount(totalSpent)}
+                    </span>
+                  </div>
                 </div>
-                <div className="w-full mt-4 space-y-2 max-h-36 overflow-y-auto no-scrollbar">
-                  {pieData.map((item, idx) => (
-                    <div key={item.name} className="flex items-center justify-between text-xs">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className="w-3 h-1.5 rounded-xs shrink-0"
-                          style={{ backgroundColor: COLORS[idx % COLORS.length] }}
-                        />
-                        <span className="text-neutral-700 dark:text-neutral-300 font-medium">
-                          {item.name}
-                        </span>
+                <div className="w-full mt-4 space-y-2.5 max-h-40 overflow-y-auto no-scrollbar">
+                  {pieData.slice(0, 6).map((item, idx) => {
+                    const pct = totalSpent > 0 ? Math.round((item.value / totalSpent) * 100) : 0;
+                    return (
+                      <div key={item.name} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="w-2.5 h-2.5 rounded-xs shrink-0"
+                              style={{ backgroundColor: COLORS[idx % COLORS.length] }}
+                            />
+                            <span className="text-neutral-800 dark:text-neutral-200 font-medium truncate">
+                              {item.name}
+                            </span>
+                          </div>
+                          <div className="flex items-baseline gap-2 font-mono tabular-nums shrink-0">
+                            <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                              {pct}%
+                            </span>
+                            <span className="font-bold text-neutral-950 dark:text-white">
+                              {formatAmount(item.value)}
+                            </span>
+                          </div>
+                        </div>
                       </div>
-                      <span className="font-mono font-bold text-neutral-900 dark:text-white">
-                        {formatAmount(item.value)}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </>
             ) : (

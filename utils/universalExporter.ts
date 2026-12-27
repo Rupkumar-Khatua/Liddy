@@ -555,10 +555,12 @@ export function buildInteractiveSlidesHtml(slides: SlideItem[], deckTitle: strin
       ${
         s.chartBars && s.chartBars.length
           ? `<div class="bars">${s.chartBars
-              .map((b) => {
+              .map((b, bi) => {
+                const palette = ['#2563EB','#0D9488','#7C3AED','#D97706','#E11D48','#0284C7','#4F46E5','#16A34A','#EA580C','#C026D3','#0891B2','#65A30D'];
+                const barColor = palette[bi % palette.length];
                 const max = Math.max(1, ...s.chartBars!.map((x) => Math.abs(Number(x.value) || 0)));
                 const w = Math.max(4, Math.round((Math.abs(Number(b.value) || 0) / max) * 100));
-                return `<div class="brow"><span>${escapeHtml(b.label)}</span><div class="btrack"><div class="bfill" style="width:${w}%"></div></div><strong>${escapeHtml(b.value)}${escapeHtml(b.unit || '')}</strong></div>`;
+                return `<div class="brow"><span>${escapeHtml(b.label)}</span><div class="btrack"><div class="bfill" style="width:${w}%;background:${barColor}"></div></div><strong>${escapeHtml(b.value)}${escapeHtml(b.unit || '')}</strong></div>`;
               })
               .join('')}</div>`
           : ''

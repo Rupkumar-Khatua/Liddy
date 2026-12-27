@@ -12,6 +12,7 @@ import {
 } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
 import firebaseConfig from './firebase-applet-config.json';
+import { safeLocalStorage } from './utils/safeStorage';
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -347,9 +348,7 @@ export const testConnection = async () => {
   }
 };
 
-if (typeof window !== 'undefined') {
-  testConnection();
-}
+// testConnection is exported for explicit diagnostics instead of blocking initial module import.
 
 export const signInWithGoogle = async () => {
   try {
@@ -406,8 +405,10 @@ export const logout = async () => {
   try {
     clearGmailAccessToken();
     await signOut(auth);
-    localStorage.removeItem('liddy_user_session');
-    window.dispatchEvent(new CustomEvent('liddy_auth_change', { detail: null }));
+    safeLocalStorage.removeItem('liddy_user_session');
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('liddy_auth_change', { detail: null }));
+    }
   } catch (error) {
     console.error("Error signing out", error);
     throw error;

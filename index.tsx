@@ -1,5 +1,6 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
+import './src/index.css';
 import App from './App';
 
 // Protect React 19 DOM reconciliation against browser auto-translate / Google Translate
@@ -38,9 +39,18 @@ if (!rootElement) {
   throw new Error("Could not find root element to mount to");
 }
 
-const root = ReactDOM.createRoot(rootElement);
-root.render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>
-);
+try {
+  const root = ReactDOM.createRoot(rootElement);
+  root.render(
+    <React.StrictMode>
+      <App />
+    </React.StrictMode>
+  );
+} catch (err: any) {
+  const recoveryFn = (window as any).__liddyShowBootRecovery;
+  if (typeof recoveryFn === 'function') {
+    recoveryFn(err?.message || 'Unable to start the Liddy interface.');
+  } else {
+    throw err;
+  }
+}

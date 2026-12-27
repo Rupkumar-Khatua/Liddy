@@ -31,6 +31,8 @@ import {
 } from '../utils/universalExporter';
 import { ExportFormat } from '../types';
 import { VoiceAutonomousHud } from '../components/VoiceAutonomousHud';
+import { queryFinanceAgent } from '../services/geminiService';
+import { forceResetBodyScrollLock, getActiveScrollLockCount } from '../utils/scrollLock';
 
 export type VoiceOrbPhase = 'listening' | 'thinking' | 'speaking' | 'confirming';
 
@@ -309,7 +311,53 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
 
   const audioContextRef = useRef<AudioContext | null>(null);
   const inputAudioContextRef = useRef<AudioContext | null>(null);
+  const closingAudioContextsRef = useRef<WeakSet<AudioContext>>(new WeakSet());
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const fallbackActiveRef = useRef<boolean>(false);
+  const liveOpenReceivedRef = useRef<boolean>(false);
+  const liveOpenTimerRef = useRef<number | null>(null);
+  const speechRecRef = useRef<any>(null);
+  const fallbackSpeakIntervalRef = useRef<number | null>(null);
+  const fallbackBusyRef = useRef<boolean>(false);
+
+  const safeCloseAudioContext = useCallback((ctx: AudioContext | null | undefined) => {
+    if (!ctx) return;
+    if (ctx.state === 'closed' || closingAudioContextsRef.current.has(ctx)) return;
+    closingAudioContextsRef.current.add(ctx);
+    try {
+      const result = ctx.close();
+      if (result && typeof result.catch === 'function') {
+        result.catch(() => {});
+      }
+    } catch {}
+  }, []);
+
+  const stopSmartFallback = useCallback(() => {
+    fallbackActiveRef.current = false;
+    fallbackBusyRef.current = false;
+    if (liveOpenTimerRef.current !== null) {
+      window.clearTimeout(liveOpenTimerRef.current);
+      liveOpenTimerRef.current = null;
+    }
+    if (fallbackSpeakIntervalRef.current !== null) {
+      window.clearInterval(fallbackSpeakIntervalRef.current);
+      fallbackSpeakIntervalRef.current = null;
+    }
+    if (speechRecRef.current) {
+      try {
+        speechRecRef.current.onresult = null;
+        speechRecRef.current.onerror = null;
+        speechRecRef.current.onend = null;
+        speechRecRef.current.stop();
+      } catch {}
+      speechRecRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {}
+    }
+  }, []);
   const inputSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const workletBlobUrlRef = useRef<string | null>(null);
@@ -471,12 +519,9 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
     mediaStreamRef.current = null;
 
     if (inputAudioContextRef.current) {
-      try {
-        if (inputAudioContextRef.current.state !== 'closed') {
-          inputAudioContextRef.current.close();
-        }
-      } catch {}
+      const ctxToClose = inputAudioContextRef.current;
       inputAudioContextRef.current = null;
+      safeCloseAudioContext(ctxToClose);
     }
 
     if (wsRef.current) {
@@ -499,12 +544,16 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
     sourcesRef.current.clear();
     nextStartTimeRef.current = 0;
 
+    stopSmartFallback();
     if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
       try {
-        audioContextRef.current.suspend();
+        const suspendResult = audioContextRef.current.suspend();
+        if (suspendResult && typeof suspendResult.catch === 'function') {
+          suspendResult.catch(() => {});
+        }
       } catch {}
     }
-  }, []);
+  }, [safeCloseAudioContext, stopSmartFallback]);
 
   const closeVoiceMode = useCallback(() => {
     console.log('[VoiceOrchestrator] Closing voice mode.');
@@ -787,18 +836,13 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
         args
       );
 
-      // Automatically switch from full-screen voice overlay into live workspace Floating HUD for on-screen actions
-      const keepFullScreenTools = new Set([
-        'exit_voice_mode',
-        'get_workspace_state',
-        'list_supported_languages',
-        'get_financial_summary',
-        'get_billing_summary',
-        'get_portfolio_summary',
-        'get_stock_price',
-      ]);
+      // Always collapse from full-screen voice overlay into the small draggable orb while following instructions
+      const keepFullScreenTools = new Set(['exit_voice_mode']);
       if (!keepFullScreenTools.has(name) && !(name === 'navigate_to_view' && ['voice', 'orb'].includes(String(args?.view || '').toLowerCase()))) {
         setIsExpanded(false);
+        if (getActiveScrollLockCount() === 0) {
+          forceResetBodyScrollLock();
+        }
       }
 
       try {
@@ -1802,9 +1846,10 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
       const stream = await acquireMicrophoneStream();
       if (sessionRunIdRef.current !== runId) {
         stopMediaTracks(stream);
-        try {
-          inputCtx.close();
-        } catch {}
+        if (inputAudioContextRef.current === inputCtx) {
+          inputAudioContextRef.current = null;
+        }
+        safeCloseAudioContext(inputCtx);
         return;
       }
 
@@ -1887,10 +1932,178 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
         }
       };
 
+      const speakFallbackText = (rawText: string, localRunId: number) => {
+        if (sessionRunIdRef.current !== localRunId) return;
+        const clean = String(rawText || '')
+          .replace(/[#*_`~>]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 320);
+        if (!clean) return;
+        if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+          orbPhaseRef.current = 'listening';
+          setOrbPhase('listening');
+          return;
+        }
+        try {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(clean);
+          utter.rate = 1.04;
+          utter.pitch = 1.0;
+          utter.onstart = () => {
+            if (sessionRunIdRef.current !== localRunId) return;
+            orbPhaseRef.current = 'speaking';
+            setOrbPhase('speaking');
+            if (fallbackSpeakIntervalRef.current !== null) {
+              window.clearInterval(fallbackSpeakIntervalRef.current);
+            }
+            fallbackSpeakIntervalRef.current = window.setInterval(() => {
+              volumeRef.current = 0.25 + Math.random() * 0.4;
+            }, 90);
+          };
+          const doneSpeaking = () => {
+            if (fallbackSpeakIntervalRef.current !== null) {
+              window.clearInterval(fallbackSpeakIntervalRef.current);
+              fallbackSpeakIntervalRef.current = null;
+            }
+            volumeRef.current = 0;
+            if (sessionRunIdRef.current === localRunId) {
+              orbPhaseRef.current = 'listening';
+              setOrbPhase('listening');
+            }
+          };
+          utter.onend = doneSpeaking;
+          utter.onerror = doneSpeaking;
+          window.speechSynthesis.speak(utter);
+        } catch {
+          orbPhaseRef.current = 'listening';
+          setOrbPhase('listening');
+        }
+      };
+
+      const startSmartFallback = (localRunId: number, reason?: string) => {
+        if (sessionRunIdRef.current !== localRunId || fallbackActiveRef.current) return;
+        const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+        if (!SR) {
+          pushDebugEvent('error', reason || 'Voice stream unavailable on this browser', 'error');
+          setIsConnecting(false);
+          setIsConnected(false);
+          return;
+        }
+        fallbackActiveRef.current = true;
+        if (liveOpenTimerRef.current !== null) {
+          window.clearTimeout(liveOpenTimerRef.current);
+          liveOpenTimerRef.current = null;
+        }
+        setIsConnecting(false);
+        setIsConnected(true);
+        orbPhaseRef.current = 'listening';
+        setOrbPhase('listening');
+        pushDebugEvent('session', 'Voice Ready (Smart Mode)', 'info', reason);
+
+        const rec = new SR();
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = navigator.language || 'en-US';
+        speechRecRef.current = rec;
+
+        rec.onresult = async (ev: any) => {
+          if (sessionRunIdRef.current !== localRunId || isMutedRef.current || fallbackBusyRef.current) return;
+          let finalText = '';
+          for (let i = ev.resultIndex; i < ev.results.length; i++) {
+            if (ev.results[i].isFinal) {
+              finalText += ev.results[i][0]?.transcript || '';
+            }
+          }
+          const cleaned = finalText.trim();
+          if (!cleaned) return;
+          pushDebugEvent('keyword', `Heard: "${cleaned}"`, 'action');
+
+          if (/\b(stop|exit|close voice|turn off voice|goodbye)\b/i.test(cleaned)) {
+            closeVoiceMode();
+            return;
+          }
+
+          const navMatch = cleaned.match(/\b(open|show|go to|switch to)\s+(home|overview|dashboard|expenses?|invoices?|bills?|scanner|scan|markets?|stocks?|ai agent|agent|vision(?:\s+studio)?|pricing|settings|profile)\b/i);
+          if (navMatch) {
+            const target = mapViewAlias(navMatch[2]);
+            actionsRef.current.onNavigateWindow(target);
+            setIsExpanded(false);
+            if (getActiveScrollLockCount() === 0) {
+              forceResetBodyScrollLock();
+            }
+            speakFallbackText(`Opening ${WINDOW_LABELS[target] || target}.`, localRunId);
+            return;
+          }
+
+          fallbackBusyRef.current = true;
+          orbPhaseRef.current = 'thinking';
+          setOrbPhase('thinking');
+          try {
+            const reply = await queryFinanceAgent(
+              cleaned,
+              'chat',
+              null,
+              [],
+              {
+                currencySymbol: stateRef.current.currencySymbol || '$',
+                transactions: (stateRef.current.transactions || []).slice(0, 40),
+                invoices: (stateRef.current.invoices || []).slice(0, 20),
+                watchlist: stateRef.current.watchlist || [],
+                stockPortfolio: stateRef.current.stockPortfolio,
+                goalsCount: (stateRef.current.goals || []).length,
+              }
+            );
+            const answer = String(reply?.text || 'Done. How else can I help?').trim();
+            pushDebugEvent('done', answer.slice(0, 64), 'action');
+            speakFallbackText(answer, localRunId);
+          } catch {
+            speakFallbackText('I heard you, but could not reach Liddy AI right now. Please try again.', localRunId);
+          } finally {
+            fallbackBusyRef.current = false;
+          }
+        };
+
+        rec.onerror = () => {
+          // Keep session alive; onend handles safe restart for non-fatal browser speech errors
+        };
+
+        rec.onend = () => {
+          if (sessionRunIdRef.current !== localRunId || !fallbackActiveRef.current) return;
+          window.setTimeout(() => {
+            if (sessionRunIdRef.current === localRunId && fallbackActiveRef.current && speechRecRef.current) {
+              try { speechRecRef.current.start(); } catch {}
+            }
+          }, 260);
+        };
+
+        try {
+          rec.start();
+        } catch {
+          fallbackActiveRef.current = false;
+          pushDebugEvent('error', 'Allow microphone access to speak with Liddy', 'error');
+        }
+      };
+
+      liveOpenReceivedRef.current = false;
+      if (liveOpenTimerRef.current !== null) {
+        window.clearTimeout(liveOpenTimerRef.current);
+      }
+      liveOpenTimerRef.current = window.setTimeout(() => {
+        if (sessionRunIdRef.current === runId && !liveOpenReceivedRef.current && !fallbackActiveRef.current) {
+          startSmartFallback(runId, 'Switched to smart fallback');
+        }
+      }, 4500);
+
       ws.onmessage = async (event: MessageEvent) => {
         if (sessionRunIdRef.current !== runId) return;
         try {
           const message = JSON.parse(event.data);
+
+          if (message.type === 'fallback_ready') {
+            startSmartFallback(runId, String(message.reason || 'Live voice unavailable'));
+            return;
+          }
 
           if (message.type === 'audio' && message.audio && audioContextRef.current && outputNodeRef.current) {
             if (audioContextRef.current.state === 'suspended') {
@@ -1935,6 +2148,11 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
           }
 
           if (message.type === 'open') {
+            liveOpenReceivedRef.current = true;
+            if (liveOpenTimerRef.current !== null) {
+              window.clearTimeout(liveOpenTimerRef.current);
+              liveOpenTimerRef.current = null;
+            }
             console.log(
               `[VoiceOrchestrator][SESSION] Upstream Live session open model=${message.model || 'live'} extendedThinking=${Boolean(
                 message.extendedThinking
@@ -2070,13 +2288,9 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
           }
 
           if (message.type === 'close' || message.type === 'error') {
-            if (message.type === 'error') {
-              pushDebugEvent('error', String(message.error || 'Voice stream error'), 'error', message);
-            } else {
-              console.log('[VoiceOrchestrator][SESSION] Voice stream closed by server.');
+            if (!fallbackActiveRef.current) {
+              startSmartFallback(runId, String(message.error || 'Voice stream closed'));
             }
-            setIsConnected(false);
-            setIsConnecting(false);
           }
         } catch (parseErr: any) {
           console.error('[VoiceOrchestrator][ERROR] Error handling WS message:', parseErr);
@@ -2086,16 +2300,17 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
       ws.onclose = (ev) => {
         if (sessionRunIdRef.current !== runId) return;
         console.log(`[VoiceOrchestrator][SESSION] WebSocket closed (code=${ev.code}, reason="${ev.reason || ''}")`);
-        setIsConnecting(false);
-        setIsConnected(false);
+        if (!fallbackActiveRef.current) {
+          startSmartFallback(runId, ev.reason || 'Live voice reconnecting via smart mode');
+        }
       };
 
       ws.onerror = (ev) => {
         if (sessionRunIdRef.current !== runId) return;
         console.error('[VoiceOrchestrator][ERROR] WebSocket transport error:', ev);
-        pushDebugEvent('error', 'WS connection error', 'error', ev);
-        setIsConnecting(false);
-        setIsConnected(false);
+        if (!fallbackActiveRef.current) {
+          startSmartFallback(runId, 'Live voice stream unavailable');
+        }
       };
     } catch (connectErr: any) {
       if (sessionRunIdRef.current !== runId) return;
@@ -2135,10 +2350,14 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
         pushDebugEvent('error', 'Voice setup failed', 'error', connectErr);
       }
     }
-  }, [cleanupAudioGraph, closeVoiceMode, executeClientTool, handleAudioSamplesFrame, logAnalyticsEvent, pushDebugEvent, sendContextSnapshot]);
+  }, [cleanupAudioGraph, closeVoiceMode, executeClientTool, handleAudioSamplesFrame, logAnalyticsEvent, pushDebugEvent, safeCloseAudioContext, sendContextSnapshot]);
 
   const openVoiceMode = useCallback(
     (opts?: { expanded?: boolean }) => {
+      // Unlock audio playback directly inside the user click gesture
+      if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+        audioContextRef.current.resume().catch(() => {});
+      }
       const shouldExpand = opts?.expanded ?? stateRef.current.activeWindow === 'agent';
       setIsExpanded(shouldExpand);
       setIsActive(true);
@@ -2155,6 +2374,9 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
 
   const collapseVoiceMode = useCallback(() => {
     setIsExpanded(false);
+    if (getActiveScrollLockCount() === 0) {
+      forceResetBodyScrollLock();
+    }
   }, []);
 
   useEffect(() => {
@@ -2221,64 +2443,8 @@ export const VoiceProvider: React.FC<VoiceProviderProps> = ({
     <VoiceContext.Provider value={contextValue}>
       {children}
 
-      {/* Floating Autonomous Action HUD + Live Element Spotlight Ring */}
+      {/* Small Draggable Aurora Voice Orb + Non-blocking Live Element Spotlight Ring */}
       <VoiceAutonomousHud />
-
-      {/* Compact Live Draft Preview Card when collecting multi-step options */}
-      {isActive && !isExpanded && liveDraft && (
-        <div
-          data-voice-hud="true"
-          className="fixed bottom-24 right-5 z-[9995] pointer-events-auto w-[276px] rounded-2xl bg-[#0B0F1B]/95 border border-white/15 text-white p-3.5 shadow-2xl backdrop-blur-xl space-y-2 animate-enter"
-        >
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    liveDraft.status === 'ready'
-                      ? 'bg-emerald-400'
-                      : liveDraft.status === 'generating'
-                      ? 'bg-cyan-400 animate-pulse'
-                      : 'bg-amber-400 animate-pulse'
-                  }`}
-                />
-                <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                  {liveDraft.status}
-                </span>
-              </div>
-              <p className="text-xs font-bold text-white truncate mt-0.5">{liveDraft.title}</p>
-              <p className="text-[11px] text-slate-300 truncate">{liveDraft.stepLabel}</p>
-            </div>
-            <button
-              type="button"
-              onClick={dismissLiveDraft}
-              aria-label="Dismiss draft"
-              className="text-[11px] text-slate-400 hover:text-white cursor-pointer px-1"
-            >
-              ✕
-            </button>
-          </div>
-          {Object.keys(liveDraft.fields).length > 0 && (
-            <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-white/10">
-              {Object.entries(liveDraft.fields).slice(0, 4).map(([k, v]) => (
-                <div key={k} className="rounded-lg bg-white/5 px-2 py-1 min-w-0">
-                  <span className="block text-[9px] font-mono uppercase text-slate-400 truncate">{k}</span>
-                  <span className="block text-[11px] font-semibold text-slate-100 truncate">{v}</span>
-                </div>
-              ))}
-            </div>
-          )}
-          {liveDraft.targetView && liveDraft.status === 'ready' && (
-            <button
-              type="button"
-              onClick={() => openDraftTargetView(liveDraft.targetView!)}
-              className="w-full py-1.5 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-indigo-200 transition-colors cursor-pointer"
-            >
-              Open {WINDOW_LABELS[liveDraft.targetView]} →
-            </button>
-          )}
-        </div>
-      )}
     </VoiceContext.Provider>
   );
 };

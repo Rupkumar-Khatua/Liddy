@@ -678,13 +678,59 @@ export const getTranslation = (key: string, langCode: string, defaultText?: stri
   return entry[langCode] || entry['en'] || defaultText || key;
 };
 
+let translateScriptPromise: Promise<void> | null = null;
+
+function ensureGoogleTranslateLoaded(): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  if ((window as any).google?.translate?.TranslateElement) return;
+  if (translateScriptPromise) return;
+
+  translateScriptPromise = new Promise<void>((resolve) => {
+    const existing = document.getElementById('liddy-google-translate-script');
+    if (existing) {
+      resolve();
+      return;
+    }
+
+    (window as any).googleTranslateElementInit = () => {
+      try {
+        if ((window as any).google?.translate?.TranslateElement) {
+          new (window as any).google.translate.TranslateElement(
+            {
+              pageLanguage: 'en',
+              includedLanguages:
+                'en,hi,bn,mr,te,ta,gu,ur,kn,or,ml,pa,as,zh-CN,es,fr,ar,fa,de,ja,ru,it,pt',
+              autoDisplay: false,
+            },
+            'google_translate_element'
+          );
+        }
+      } catch {}
+      resolve();
+    };
+
+    const script = document.createElement('script');
+    script.id = 'liddy-google-translate-script';
+    script.type = 'text/javascript';
+    script.src = 'https://translate.google.com/translate_a/element.js?cb=googleTranslateElementInit';
+    script.async = true;
+    script.defer = true;
+    script.onerror = () => {
+      translateScriptPromise = null;
+      resolve();
+    };
+    document.head.appendChild(script);
+  });
+}
+
 /**
  * Triggers full-page translation for the whole app DOM in stealth mode
  * without any UI indicators or "Powered by" mentions.
  */
 export const triggerGlobalTranslation = (langCode: string) => {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
   const gLang = langCode === 'zh' ? 'zh-CN' : langCode;
-  
+
   try {
     const hostname = window.location.hostname;
     if (langCode === 'en') {
@@ -692,6 +738,7 @@ export const triggerGlobalTranslation = (langCode: string) => {
       document.cookie = `googtrans=; expires=Thu, 01 Jan 1970 00:00:00 UTC; domain=${hostname}; path=/;`;
       document.cookie = `googtrans=/en/en; path=/;`;
     } else {
+      ensureGoogleTranslateLoaded();
       document.cookie = `googtrans=/en/${gLang}; path=/;`;
       document.cookie = `googtrans=/en/${gLang}; domain=${hostname}; path=/;`;
     }
@@ -703,7 +750,7 @@ export const triggerGlobalTranslation = (langCode: string) => {
       }
       selectCombo.dispatchEvent(new Event('change', { bubbles: true }));
       selectCombo.dispatchEvent(new Event('input', { bubbles: true }));
-    } else {
+    } else if (langCode !== 'en') {
       let attempts = 0;
       const interval = setInterval(() => {
         attempts++;
@@ -713,10 +760,10 @@ export const triggerGlobalTranslation = (langCode: string) => {
           select.dispatchEvent(new Event('change', { bubbles: true }));
           select.dispatchEvent(new Event('input', { bubbles: true }));
           clearInterval(interval);
-        } else if (attempts > 12) {
+        } else if (attempts > 20) {
           clearInterval(interval);
         }
-      }, 120);
+      }, 150);
     }
   } catch (err) {
     console.warn('Translation trigger note', err);

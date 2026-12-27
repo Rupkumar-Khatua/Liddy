@@ -5,6 +5,7 @@ import ReceiptScanner from './ReceiptScanner';
 import { InvoiceGenerator } from './InvoiceGenerator';
 import { InvoicesHub } from './InvoicesHub';
 import TransactionModal from './TransactionModal';
+import { ExpenseAnalyticsSuite } from './analytics/ExpenseAnalyticsSuite';
 import { ICONS } from '../constants';
 import { Transaction } from '../types';
 import { GLOBAL_CURRENCY_OPTIONS } from '../utils/financeMath';
@@ -153,22 +154,7 @@ const Transactions: React.FC<TransactionsProps> = ({
     });
   }, [transactions, selectedCategory, selectedMethod, appliedSearch]);
 
-  // Category Breakdown ("Where You Spent What")
-  const categoryBreakdown = useMemo(() => {
-    const map = new Map<string, { category: string; total: number; count: number }>();
-    let grand = 0;
-    transactions.forEach((t) => {
-      const cat = (t.category || 'Other').trim() || 'Other';
-      const amt = Number(t.amount) || 0;
-      grand += amt;
-      const existing = map.get(cat) || { category: cat, total: 0, count: 0 };
-      existing.total += amt;
-      existing.count += 1;
-      map.set(cat, existing);
-    });
-    const list = Array.from(map.values()).sort((a, b) => b.total - a.total);
-    return { list, grand };
-  }, [transactions]);
+
 
   const availableCategories = useMemo(() => {
     const set = new Set<string>(DEFAULT_EXPENSE_CATEGORIES);
@@ -457,62 +443,16 @@ const Transactions: React.FC<TransactionsProps> = ({
         </form>
       )}
 
-      {/* Category Spending Breakdown */}
-      {categoryBreakdown.list.length > 0 && (
-        <div className="rounded-3xl border border-[#E5E5E5] dark:border-neutral-800 bg-white dark:bg-neutral-900 p-5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-xs font-mono uppercase tracking-wider text-neutral-500 font-bold">
-              Spending by Category
-            </h2>
-            {selectedCategory !== 'All' && (
-              <button
-                type="button"
-                onClick={() => setSelectedCategory('All')}
-                className="text-xs font-semibold text-neutral-600 dark:text-neutral-300 hover:underline cursor-pointer"
-              >
-                Show All Categories
-              </button>
-            )}
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            {categoryBreakdown.list.slice(0, 8).map((item) => {
-              const pct =
-                categoryBreakdown.grand > 0
-                  ? Math.round((item.total / categoryBreakdown.grand) * 100)
-                  : 0;
-              const isSelected = selectedCategory.toLowerCase() === item.category.toLowerCase();
-              return (
-                <button
-                  key={item.category}
-                  type="button"
-                  onClick={() =>
-                    setSelectedCategory(isSelected ? 'All' : item.category)
-                  }
-                  className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer space-y-2 ${
-                    isSelected
-                      ? 'border-neutral-900 dark:border-white bg-[#FAFAFA] dark:bg-white/10'
-                      : 'border-[#E5E5E5] dark:border-neutral-800 hover:border-neutral-400'
-                  }`}
-                >
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-bold text-neutral-900 dark:text-white truncate">{item.category}</span>
-                    <span className="font-mono text-[11px] text-neutral-500">{pct}%</span>
-                  </div>
-                  <div className="text-base font-extrabold font-mono tabular-nums text-neutral-900 dark:text-white">
-                    {formatAmount(item.total)}
-                  </div>
-                  <div className="w-full h-1.5 rounded-full bg-neutral-100 dark:bg-neutral-800 overflow-hidden">
-                    <div
-                      className="h-full bg-neutral-900 dark:bg-white rounded-full"
-                      style={{ width: `${Math.max(4, pct)}%` }}
-                    />
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
+      {/* Executive Expense Analytics Suite */}
+      <ExpenseAnalyticsSuite
+        transactions={transactions}
+        currencySymbol={currencySymbol}
+        formatAmount={formatAmount}
+        selectedCategory={selectedCategory}
+        onSelectCategory={setSelectedCategory}
+        onInspectTransaction={(tx) => setSelectedTransaction(tx)}
+        onOpenAddExpense={() => setIsAddExpenseOpen(true)}
+      />
 
       {/* Main Transactions Ledger Table */}
       <div className="flex-1 bg-white dark:bg-neutral-900/90 rounded-3xl overflow-hidden flex flex-col border border-[#E5E5E5] dark:border-neutral-800">

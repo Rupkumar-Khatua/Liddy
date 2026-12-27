@@ -322,7 +322,7 @@ const Markets: React.FC = () => {
   }, [activeNewsList, customNewsResults, newsSearchQuery]);
 
   return (
-    <div className="h-full flex flex-col space-y-6 pt-2 animate-enter">
+    <div className="w-full flex flex-col space-y-6 pt-2 animate-enter touch-pan-y">
       {/* Header with Live Stream Indicator & Global Market Clocks */}
       <header className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
@@ -498,7 +498,7 @@ const Markets: React.FC = () => {
         </div>
 
         {/* Companies Table */}
-        <div className="overflow-x-auto no-scrollbar">
+        <div className="overflow-x-auto no-scrollbar touch-pan-x">
           <table className="w-full text-left border-collapse min-w-[700px]">
             <thead>
               <tr className="border-b border-neutral-200 dark:border-neutral-800 text-[11px] font-bold text-neutral-500 dark:text-neutral-300 uppercase tracking-wider font-mono">
@@ -519,10 +519,21 @@ const Markets: React.FC = () => {
                 return (
                   <tr
                     key={c.ticker}
+                    role="button"
+                    tabIndex={0}
+                    data-voice-label={`${c.name} (${c.ticker})`}
                     onClick={() => {
                       setFallbackCompany(c);
                       setSelectedTicker(c.ticker);
                       trackEngagement(`Inspect Company: ${c.ticker}`);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setFallbackCompany(c);
+                        setSelectedTicker(c.ticker);
+                        trackEngagement(`Inspect Company: ${c.ticker}`);
+                      }
                     }}
                     className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/60 transition-all cursor-pointer group hover-border-glow border-y border-transparent hover:border-sky-400 dark:hover:border-sky-400"
                     title={`Click to view live telemetry for ${c.name}`}
@@ -644,7 +655,7 @@ const Markets: React.FC = () => {
       </div>
 
       {/* Watchlist & Live Financial News Split */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 flex-1">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Watchlist Column */}
         <div className="lg:col-span-4 glass-card dark:bg-neutral-900/80 dark:border-neutral-800 rounded-[28px] p-6 flex flex-col border border-white/70 shadow-xs">
           <div className="flex items-center justify-between mb-4">
@@ -668,7 +679,7 @@ const Markets: React.FC = () => {
             </button>
           </form>
 
-          <div className="space-y-2 flex-1 overflow-y-auto no-scrollbar max-h-[380px]">
+          <div className="space-y-2">
             {watchlist.length === 0 ? (
               <div className="p-8 text-center text-xs text-neutral-400 border border-dashed border-neutral-200 dark:border-neutral-800 rounded-2xl">
                 No pinned assets yet. Click "+ Watch" on any listed company to begin tracking.
@@ -679,12 +690,26 @@ const Markets: React.FC = () => {
                 return (
                   <div
                     key={ticker}
+                    role="button"
+                    tabIndex={0}
+                    data-voice-label={matchedCompany ? `Watchlist ${matchedCompany.name} (${ticker})` : `Watchlist ${ticker}`}
                     onClick={() => {
                       if (matchedCompany) {
                         setFallbackCompany(matchedCompany);
                         setSelectedTicker(matchedCompany.ticker);
                       } else {
                         handleDeepTickerLookup(ticker);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        if (matchedCompany) {
+                          setFallbackCompany(matchedCompany);
+                          setSelectedTicker(matchedCompany.ticker);
+                        } else {
+                          handleDeepTickerLookup(ticker);
+                        }
                       }
                     }}
                     className="flex items-center justify-between p-3 rounded-xl bg-neutral-50/70 dark:bg-neutral-800/60 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-all border border-neutral-200/80 dark:border-neutral-800 hover:border-sky-400 dark:hover:border-sky-400 hover:shadow-[0_0_12px_rgba(56,189,248,0.25)] cursor-pointer group"
@@ -782,7 +807,7 @@ const Markets: React.FC = () => {
             </form>
           </div>
 
-          <div className="space-y-3 flex-1 overflow-y-auto no-scrollbar max-h-[460px]">
+          <div className="space-y-3">
             {isSearchingNews ? (
               <div className="space-y-3 py-1">
                 <div className="flex items-center justify-between text-xs font-mono text-indigo-600 dark:text-indigo-400 font-bold animate-pulse px-1">
@@ -814,9 +839,18 @@ const Markets: React.FC = () => {
               filteredNews.map((item, idx) => (
                 <div
                   key={`${item.title}-${idx}`}
+                  role="button"
+                  tabIndex={0}
+                  data-voice-label={item.title}
                   onClick={() => setSelectedNews(item)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelectedNews(item);
+                    }
+                  }}
                   className="p-4 rounded-2xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 transition-all shadow-xs cursor-pointer hover:border-sky-400 dark:hover:border-sky-400 hover:shadow-[0_0_14px_rgba(56,189,248,0.25)] hover:bg-neutral-50/60 dark:hover:bg-neutral-800/70 group"
-                  title="Click to read article summary and source link"
+                  title={`Click to read: ${item.title}`}
                 >
                   <div className="flex items-center justify-between text-[11px] text-neutral-600 dark:text-neutral-300 mb-1.5">
                     <div className="flex items-center gap-2">

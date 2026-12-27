@@ -1,10 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useVoiceOrchestrator } from '../context/VoiceContext';
-import { Voice3DOrb } from './Voice3DOrb';
 
-const ORB_SIZE = 64;
+const ORB_SIZE = 58;
 const EDGE_MARGIN = 16;
-const DEFAULT_OFFSET = 24;
+const DEFAULT_OFFSET = 22;
 
 const IconSparkles: React.FC<{ className?: string }> = ({ className = 'w-3 h-3' }) => (
   <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -16,12 +15,6 @@ const IconShieldAlert: React.FC<{ className?: string }> = ({ className = 'w-4 h-
   <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
     <path d="M12 8v4M12 16h.01" />
-  </svg>
-);
-
-const IconClose: React.FC<{ className?: string }> = ({ className = 'w-3 h-3' }) => (
-  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true">
-    <path d="M6 6l12 12M18 6L6 18" />
   </svg>
 );
 
@@ -53,23 +46,20 @@ export const VoiceAutonomousHud: React.FC = () => {
     orbPhase,
     volumeRef,
     spotlight,
-    activeActionLabel,
     pendingConfirmation,
     expandVoiceMode,
-    closeVoiceMode,
     resolvePendingConfirmation,
   } = useVoiceOrchestrator();
 
   const [position, setPosition] = useState<{ x: number; y: number }>(getDefaultOrbPosition);
   const [isDragging, setIsDragging] = useState(false);
-  const [liveRect, setLiveRect] = useState<{
-    top: number;
-    left: number;
-    width: number;
-    height: number;
-  } | null>(null);
 
   const hasUserMovedRef = useRef(false);
+  const orbWrapRef = useRef<HTMLDivElement | null>(null);
+  const orbRef = useRef<HTMLDivElement | null>(null);
+  const livePosRef = useRef<{ x: number; y: number }>(position);
+  const spotlightBoxRef = useRef<HTMLDivElement | null>(null);
+  const spotlightLabelRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
@@ -79,12 +69,18 @@ export const VoiceAutonomousHud: React.FC = () => {
     moved: boolean;
   } | null>(null);
 
+  livePosRef.current = position;
+
   // Keep orb neatly in bottom-right default (or clamped inside viewport if dragged) on resize
   useEffect(() => {
     const handleResize = () => {
-      setPosition((prev) =>
-        hasUserMovedRef.current ? clampOrbPosition(prev.x, prev.y) : getDefaultOrbPosition()
-      );
+      setPosition((prev) => {
+        const next = hasUserMovedRef.current
+          ? clampOrbPosition(prev.x, prev.y)
+          : getDefaultOrbPosition();
+        livePosRef.current = next;
+        return next;
+      });
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
@@ -93,7 +89,9 @@ export const VoiceAutonomousHud: React.FC = () => {
   // Reset to clean bottom-right default each time Voice Mode starts fresh
   useEffect(() => {
     if (isActive && !hasUserMovedRef.current) {
-      setPosition(getDefaultOrbPosition());
+      const def = getDefaultOrbPosition();
+      livePosRef.current = def;
+      setPosition(def);
     }
     if (!isActive) {
       hasUserMovedRef.current = false;
@@ -102,48 +100,98 @@ export const VoiceAutonomousHud: React.FC = () => {
     }
   }, [isActive]);
 
-  // Continuously track the live DOM spotlight target while it moves or scrolls
+  // Smooth CSS custom property sync for live audio pulse without React re-renders
   useEffect(() => {
-    if (!spotlight) {
-      setLiveRect(null);
-      return;
-    }
-
+    if (!isActive || isExpanded) return;
     let rafId = 0;
+    const tick = () => {
+      if (orbRef.current) {
+        const level = isConnected ? Math.max(0, Math.min(1, volumeRef.current)) : 0;
+        orbRef.current.style.setProperty('--voice-level', level.toFixed(3));
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isActive, isExpanded, isConnected, volumeRef]);
+
+  // Track the live DOM spotlight target via direct DOM mutations (zero 60fps React re-renders during scroll)
+  useEffect(() => {
+    if (!spotlight || isExpanded) return;
+    let rafId = 0;
+
+    const applyBox = (rect: { top: number; left: number; width: number; height: number } | null) => {
+      const box = spotlightBoxRef.current;
+      if (!box) return;
+      if (!rect || rect.width <= 4 || rect.height <= 4) {
+        box.style.opacity = '0';
+        return;
+      }
+      box.style.opacity = '1';
+      box.style.transform = `translate3d(${rect.left}px, ${rect.top}px, 0)`;
+      box.style.width = `${rect.width}px`;
+      box.style.height = `${rect.height}px`;
+      if (spotlightLabelRef.current) {
+        if (rect.top > 44) {
+          spotlightLabelRef.current.style.top = '-2.25rem';
+          spotlightLabelRef.current.style.marginTop = '0';
+        } else {
+          spotlightLabelRef.current.style.top = '100%';
+          spotlightLabelRef.current.style.marginTop = '0.5rem';
+        }
+      }
+    };
+
     const syncRect = () => {
       if (spotlight.element && document.body.contains(spotlight.element)) {
         const r = spotlight.element.getBoundingClientRect();
         if (r.width > 4 && r.height > 4) {
-          setLiveRect({
+          applyBox({
             top: Math.max(4, r.top - 5),
             left: Math.max(4, r.left - 5),
             width: Math.min(window.innerWidth - 8, r.width + 10),
             height: Math.min(window.innerHeight - 8, r.height + 10),
           });
+        } else {
+          applyBox(null);
         }
       } else if (spotlight.rect) {
-        setLiveRect(spotlight.rect);
+        applyBox(spotlight.rect);
       } else {
-        setLiveRect(null);
+        applyBox(null);
       }
       rafId = window.requestAnimationFrame(syncRect);
     };
 
     rafId = window.requestAnimationFrame(syncRect);
     return () => window.cancelAnimationFrame(rafId);
-  }, [spotlight]);
+  }, [spotlight, isExpanded]);
+
+  // Keep grab/grabbing hand cursor steady even if pointer moves faster than the orb during drag
+  useEffect(() => {
+    if (!isDragging) return;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'grabbing';
+    document.body.style.userSelect = 'none';
+    return () => {
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+    };
+  }, [isDragging]);
 
   if (!isActive) return null;
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStateRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
-      originX: position.x,
-      originY: position.y,
+      originX: livePosRef.current.x,
+      originY: livePosRef.current.y,
       moved: false,
     };
     setIsDragging(true);
@@ -154,12 +202,17 @@ export const VoiceAutonomousHud: React.FC = () => {
     if (!drag || drag.pointerId !== e.pointerId) return;
     const dx = e.clientX - drag.startX;
     const dy = e.clientY - drag.startY;
-    if (!drag.moved && Math.hypot(dx, dy) > 5) {
+    if (!drag.moved && Math.hypot(dx, dy) > 4) {
       drag.moved = true;
       hasUserMovedRef.current = true;
     }
     if (drag.moved) {
-      setPosition(clampOrbPosition(drag.originX + dx, drag.originY + dy));
+      const clamped = clampOrbPosition(drag.originX + dx, drag.originY + dy);
+      livePosRef.current = clamped;
+      if (orbWrapRef.current) {
+        orbWrapRef.current.style.left = `${clamped.x}px`;
+        orbWrapRef.current.style.top = `${clamped.y}px`;
+      }
     }
   };
 
@@ -167,12 +220,15 @@ export const VoiceAutonomousHud: React.FC = () => {
     const drag = dragStateRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
     const wasMoved = drag.moved;
+    const finalPos = livePosRef.current;
     dragStateRef.current = null;
     setIsDragging(false);
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {}
-    if (!wasMoved) {
+    if (wasMoved) {
+      setPosition(finalPos);
+    } else {
       expandVoiceMode();
     }
   };
@@ -180,8 +236,10 @@ export const VoiceAutonomousHud: React.FC = () => {
   const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragStateRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
+    const finalPos = livePosRef.current;
     dragStateRef.current = null;
     setIsDragging(false);
+    setPosition(finalPos);
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {}
@@ -201,26 +259,22 @@ export const VoiceAutonomousHud: React.FC = () => {
 
   return (
     <>
-      {/* 1. Live Element Spotlight Ring (tracks exact UI element being operated on screen) */}
-      {!isExpanded && spotlight && liveRect && (
+      {/* 1. Non-blocking Live Element Spotlight Ring (ref-updated, never intercepts scroll) */}
+      {!isExpanded && spotlight && (
         <div
           data-voice-hud="true"
           aria-hidden="true"
           className="fixed inset-0 pointer-events-none z-[9994] overflow-hidden"
         >
           <div
-            style={{
-              transform: `translate3d(${liveRect.left}px, ${liveRect.top}px, 0)`,
-              width: `${liveRect.width}px`,
-              height: `${liveRect.height}px`,
-            }}
-            className="absolute top-0 left-0 rounded-2xl border-2 border-cyan-400/95 shadow-[0_0_0_4px_rgba(139,92,246,0.24),0_0_32px_rgba(34,211,238,0.34)] transition-[transform,width,height] duration-200 ease-out"
+            ref={spotlightBoxRef}
+            style={{ opacity: 0 }}
+            className="absolute top-0 left-0 rounded-2xl border-2 border-cyan-400/95 shadow-[0_0_0_4px_rgba(139,92,246,0.24),0_0_28px_rgba(34,211,238,0.34)] will-change-[transform,width,height]"
           >
             <div className="absolute inset-0 rounded-2xl bg-violet-500/[0.06]" />
             <div
-              className={`absolute left-0 ${
-                liveRect.top > 44 ? '-top-9' : 'top-full mt-2'
-              } inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0B1020]/95 text-white text-[11px] font-semibold tracking-tight shadow-lg border border-cyan-400/40 whitespace-nowrap`}
+              ref={spotlightLabelRef}
+              className="absolute left-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0B1020]/95 text-white text-[11px] font-semibold tracking-tight shadow-lg border border-cyan-400/40 whitespace-nowrap"
             >
               <IconSparkles className="w-3 h-3 text-cyan-300 shrink-0" />
               <span>{spotlight.label}</span>
@@ -279,12 +333,14 @@ export const VoiceAutonomousHud: React.FC = () => {
         </div>
       )}
 
-      {/* 3. Small Draggable Floating Aurora Orb (defaults bottom-right, freely movable anywhere) */}
+      {/* 3. Small Draggable Voice Orb (clean Aurora look, smooth drag & hand cursor, defaults bottom-right) */}
       {!isExpanded && (
         <div
+          ref={orbWrapRef}
           data-voice-hud="true"
           style={{
-            transform: `translate3d(${position.x}px, ${position.y}px, 0)`,
+            left: `${livePosRef.current.x}px`,
+            top: `${livePosRef.current.y}px`,
             width: `${ORB_SIZE}px`,
             height: `${ORB_SIZE}px`,
           }}
@@ -300,37 +356,28 @@ export const VoiceAutonomousHud: React.FC = () => {
               expandVoiceMode();
             }
           }}
-          aria-label="Voice mode orb — drag to move or click to expand"
-          title={activeActionLabel ? `${activeActionLabel} · Drag to move or click to expand` : 'Drag to move · Click to open Voice Mode'}
-          className={`fixed top-0 left-0 z-[9995] group select-none touch-none flex items-center justify-center rounded-full ${
-            isDragging
-              ? 'cursor-grabbing scale-105'
-              : 'cursor-grab hover:scale-105 transition-transform duration-150'
+          aria-label="Voice mode orb (drag to move, click to expand)"
+          className={`fixed z-[9995] select-none touch-none flex items-center justify-center rounded-full ${
+            isDragging ? 'cursor-grabbing' : 'cursor-grab'
           }`}
         >
-          <Voice3DOrb
-            volume={0}
-            volumeRef={volumeRef}
-            isConnected={isConnected}
-            orbPhase={orbPhase}
-            size="mini"
-            className="pointer-events-none"
-          />
-
-          {/* Subtle hover-only quick exit dot */}
-          <button
-            type="button"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              closeVoiceMode();
-            }}
-            aria-label="Exit voice mode"
-            title="Stop Voice Mode"
-            className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-[#0B0F1B]/90 hover:bg-rose-500 border border-white/25 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity duration-150 shadow-md cursor-pointer"
+          <div
+            ref={orbRef}
+            className={`voice-dock-orb pointer-events-none ${
+              isDragging ? 'voice-dock-orb--dragging' : ''
+            } ${
+              orbPhase === 'thinking' || orbPhase === 'speaking' || orbPhase === 'confirming'
+                ? 'voice-dock-orb--active'
+                : ''
+            }`}
           >
-            <IconClose className="w-2.5 h-2.5" />
-          </button>
+            <div className="voice-dock-orb__halo voice-dock-orb__halo--idle" aria-hidden="true" />
+            <div className="voice-dock-orb__halo voice-dock-orb__halo--active" aria-hidden="true" />
+            <div className="voice-dock-orb__shell voice-dock-orb__shell--idle" aria-hidden="true" />
+            <div className="voice-dock-orb__shell voice-dock-orb__shell--active" aria-hidden="true" />
+            <div className="voice-dock-orb__core voice-dock-orb__core--idle" aria-hidden="true" />
+            <div className="voice-dock-orb__core voice-dock-orb__core--active" aria-hidden="true" />
+          </div>
         </div>
       )}
     </>

@@ -1,7 +1,10 @@
-import React, { useEffect, useRef } from 'react';
-import { Voice3DOrb } from './Voice3DOrb';
+import React, { Suspense, lazy, useEffect, useRef } from 'react';
 import { useVoiceOrchestrator } from '../context/VoiceContext';
 import { getSafeExternalHref } from '../utils/security';
+
+const Voice3DOrb = lazy(() =>
+  import('./Voice3DOrb').then((m) => ({ default: m.Voice3DOrb }))
+);
 
 export const LiveAdvisor: React.FC = () => {
   const {
@@ -15,9 +18,6 @@ export const LiveAdvisor: React.FC = () => {
     permissionNotice,
     pendingConfirmation,
     debugBadge,
-    liveDraft,
-    dismissLiveDraft,
-    openDraftTargetView,
     collapseVoiceMode,
     closeVoiceMode,
     openVoiceMode,
@@ -145,18 +145,37 @@ export const LiveAdvisor: React.FC = () => {
             />
           </div>
 
-          <Voice3DOrb
-            volume={0}
-            volumeRef={volumeRef}
-            isConnected={isConnected}
-            orbPhase={orbPhase}
-            size="full"
-            onClick={() => {
-              if (!isConnected && !isConnecting) {
-                openVoiceMode({ expanded: true });
-              }
-            }}
-          />
+          <Suspense
+            fallback={
+              <button
+                type="button"
+                aria-label="Loading voice orb"
+                onClick={() => {
+                  if (!isConnected && !isConnecting) {
+                    openVoiceMode({ expanded: true });
+                  }
+                }}
+                className="w-56 h-56 sm:w-64 sm:h-64 rounded-full cursor-pointer border border-white/60 shadow-2xl"
+                style={{
+                  background:
+                    'radial-gradient(circle at 30% 26%, rgba(255,255,255,0.92) 0%, #22d3ee 24%, #8b5cf6 56%, #fb7185 82%, #fbbf24 100%)',
+                }}
+              />
+            }
+          >
+            <Voice3DOrb
+              volume={0}
+              volumeRef={volumeRef}
+              isConnected={isConnected}
+              orbPhase={orbPhase}
+              size="full"
+              onClick={() => {
+                if (!isConnected && !isConnecting) {
+                  openVoiceMode({ expanded: true });
+                }
+              }}
+            />
+          </Suspense>
         </div>
 
         {permissionDenied && permissionNotice && (
@@ -220,73 +239,6 @@ export const LiveAdvisor: React.FC = () => {
                 Cancel
               </button>
             </div>
-          </div>
-        )}
-        {liveDraft && !pendingConfirmation && (
-          <div
-            className="max-w-sm w-[90vw] rounded-2xl bg-neutral-950/90 border border-white/15 text-white p-4 shadow-2xl space-y-2.5 backdrop-blur-xl animate-enter"
-            role="status"
-            aria-live="polite"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`w-2 h-2 rounded-full shrink-0 ${
-                      liveDraft.status === 'ready'
-                        ? 'bg-emerald-400'
-                        : liveDraft.status === 'generating'
-                        ? 'bg-cyan-400 animate-pulse'
-                        : 'bg-amber-400 animate-pulse'
-                    }`}
-                  />
-                  <span className="text-[10px] font-mono uppercase tracking-wider text-neutral-400">
-                    {liveDraft.kind} · {liveDraft.status}
-                  </span>
-                </div>
-                <p className="text-sm font-bold text-white truncate mt-1">{liveDraft.title}</p>
-                <p className="text-xs text-neutral-300 mt-0.5">{liveDraft.stepLabel}</p>
-              </div>
-              <button
-                type="button"
-                onClick={dismissLiveDraft}
-                aria-label="Dismiss draft card"
-                className="w-6 h-6 rounded-lg bg-white/5 hover:bg-white/15 text-neutral-300 text-xs flex items-center justify-center cursor-pointer shrink-0"
-              >
-                ✕
-              </button>
-            </div>
-
-            {Object.keys(liveDraft.fields).length > 0 && (
-              <div className="grid grid-cols-2 gap-2 pt-2 border-t border-white/10">
-                {Object.entries(liveDraft.fields).slice(0, 6).map(([k, v]) => (
-                  <div key={k} className="rounded-xl bg-white/5 border border-white/10 px-2.5 py-1.5 min-w-0">
-                    <span className="block text-[9px] font-mono uppercase tracking-wider text-neutral-400 truncate">
-                      {k}
-                    </span>
-                    <span className="block text-xs font-semibold text-neutral-100 truncate">
-                      {v}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {liveDraft.summaryText && (
-              <p className="text-[11px] leading-relaxed text-neutral-300 line-clamp-3 pt-1">
-                {liveDraft.summaryText}
-              </p>
-            )}
-
-            {liveDraft.targetView && liveDraft.status === 'ready' && (
-              <button
-                type="button"
-                onClick={() => openDraftTargetView(liveDraft.targetView!)}
-                className="w-full py-2 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-cyan-200 transition-colors cursor-pointer"
-              >
-                Open in {liveDraft.targetView === 'vision' ? 'Vision Studio' : liveDraft.targetView === 'invoices' ? 'Invoices' : liveDraft.targetView === 'agent' ? 'AI Agent' : liveDraft.targetView} →
-              </button>
-            )}
           </div>
         )}
       </div>

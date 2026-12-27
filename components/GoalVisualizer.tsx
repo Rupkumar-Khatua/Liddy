@@ -16,6 +16,7 @@ import { useFinMind } from '../context/FinMindContext';
 import { acquireBodyScrollLock } from '../utils/scrollLock';
 import { cleanReportLine } from '../utils/textClean';
 import { generateSecureCode, generateSecureId } from '../utils/security';
+import { safeLocalStorage } from '../utils/safeStorage';
 import {
   exportImageUrlAsFormat,
   exportSlidesInFormat,
@@ -771,10 +772,10 @@ const GoalVisualizer: React.FC<GoalVisualizerProps> = ({ initialRoomCode, onRoom
   const [collabRole, setCollabRole] = useState(() => (initialRoomCode ? 'Invited Guest' : 'Team Host'));
   const [guestKey] = useState<string>(() => {
     try {
-      const existing = localStorage.getItem('liddy_video_guest_key');
+      const existing = safeLocalStorage.getItem('liddy_video_guest_key');
       if (existing) return existing;
       const created = generateSecureId('gk_', 10);
-      localStorage.setItem('liddy_video_guest_key', created);
+      safeLocalStorage.setItem('liddy_video_guest_key', created);
       return created;
     } catch {
       return generateSecureId('gk_', 10);

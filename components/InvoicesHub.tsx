@@ -5,6 +5,7 @@ import { useFinMind } from '../context/FinMindContext';
 import { InvoiceDetailModal } from './InvoiceDetailModal';
 import { UPIPaymentModal } from './UPIPaymentModal';
 import { PayPalPaymentModal } from './PayPalPaymentModal';
+import { InvoiceAnalyticsSuite } from './analytics/InvoiceAnalyticsSuite';
 import {
   buildPrintableInvoiceHtml,
   PAPER_FORMAT_SPECS,
@@ -41,6 +42,7 @@ export const InvoicesHub: React.FC<InvoicesHubProps> = ({
     paymentRegion,
     paypalSettlementNotice,
     clearPaypalSettlementNotice,
+    currencySymbol,
   } = useFinMind();
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
@@ -241,6 +243,14 @@ export const InvoicesHub: React.FC<InvoicesHubProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Executive Receivables & Aging Analytics */}
+      <InvoiceAnalyticsSuite
+        invoices={invoices}
+        currencySymbol={currencySymbol}
+        formatAmount={formatAmount}
+        onFilterByStatus={(status) => setStatusFilter(status)}
+      />
 
       {/* Filter & Register Container */}
       <div

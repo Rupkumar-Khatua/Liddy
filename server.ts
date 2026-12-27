@@ -66,6 +66,12 @@ function ensureDataDir(): void {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
     }
+    if (typeof process.getuid === 'function' && process.getuid() === 0 && typeof fs.chownSync === 'function') {
+      const rootStat = fs.statSync(process.cwd());
+      if (rootStat.uid !== 0) {
+        fs.chownSync(DATA_DIR, rootStat.uid, rootStat.gid);
+      }
+    }
   } catch (err) {
     console.warn('[DataDir] Unable to initialize .liddy_data directory:', err);
   }
@@ -227,7 +233,7 @@ function sanitizePublicError(err: unknown, fallback: string): string {
 }
 
 const app = express();
-app.set('trust proxy', 1);
+app.set('trust proxy', 2);
 app.disable('x-powered-by');
 const server = http.createServer(app);
 
@@ -254,7 +260,7 @@ app.use((req, res, next) => {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('X-DNS-Prefetch-Control', 'off');
   res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
-  res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader('Permissions-Policy', 'microphone=*, camera=*, geolocation=*');
   if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
@@ -262,7 +268,7 @@ app.use((req, res, next) => {
   }
   res.setHeader(
     'Content-Security-Policy',
-    "base-uri 'self'; object-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; connect-src 'self' https: ws: wss:; frame-src 'self' https://*.paypal.com https://*.sandbox.paypal.com https://*.paypalobjects.com https://accounts.google.com https:; form-action 'self' https://*.paypal.com https://*.sandbox.paypal.com;"
+    "base-uri 'self'; object-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https:; worker-src 'self' blob:; media-src 'self' blob: data: https:; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; connect-src 'self' https: ws: wss: blob: data:; frame-src 'self' https://*.paypal.com https://*.sandbox.paypal.com https://*.paypalobjects.com https://accounts.google.com https:; form-action 'self' https://*.paypal.com https://*.sandbox.paypal.com;"
   );
 
   let decodedPath = req.path || '/';
@@ -346,31 +352,149 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
+interface AdaptiveLimitEntry {
+  limit: number;
+  lastScaledAt: number;
+  lastActiveAt: number;
+  scaleCount: number;
+}
+
+const ADAPTIVE_THRESHOLD = 0.75;
+const ADAPTIVE_GROWTH_FACTOR = 2;
+const ADAPTIVE_MAX_MULTIPLIER = 16;
+const ADAPTIVE_SCALE_COOLDOWN_MS = 2_000;
+const ADAPTIVE_DECAY_IDLE_MS = 5 * 60_000;
+const ADAPTIVE_MAX_ENTRIES = 6000;
+
 const rateLimitBuckets = new Map<string, number[]>();
+const adaptiveLimitState = new Map<string, AdaptiveLimitEntry>();
+const rateLimitTierSummary = new Map<
+  string,
+  { bucketName: string; baseLimit: number; maxLimit: number; peakLimit: number; windowMs: number; scaleEvents: number }
+>();
+
+function resolveAdaptiveLimit(
+  key: string,
+  bucketName: string,
+  baseLimit: number,
+  maxLimit: number,
+  currentCount: number,
+  now: number
+): { limit: number; autoScaled: boolean } {
+  let entry = adaptiveLimitState.get(key);
+  if (!entry) {
+    entry = { limit: baseLimit, lastScaledAt: 0, lastActiveAt: now, scaleCount: 0 };
+  } else if (now - entry.lastActiveAt > ADAPTIVE_DECAY_IDLE_MS && entry.limit > baseLimit) {
+    entry.limit = Math.max(baseLimit, Math.floor(entry.limit / ADAPTIVE_GROWTH_FACTOR));
+  }
+  entry.lastActiveAt = now;
+
+  // Automatically expand capacity whenever usage approaches the current limit (75%+).
+  if (
+    currentCount >= Math.floor(entry.limit * ADAPTIVE_THRESHOLD) &&
+    entry.limit < maxLimit &&
+    (now - entry.lastScaledAt >= ADAPTIVE_SCALE_COOLDOWN_MS || currentCount >= entry.limit)
+  ) {
+    const nextLimit = Math.min(maxLimit, Math.ceil(entry.limit * ADAPTIVE_GROWTH_FACTOR));
+    if (nextLimit > entry.limit) {
+      entry.limit = nextLimit;
+      entry.lastScaledAt = now;
+      entry.scaleCount += 1;
+      const tier = rateLimitTierSummary.get(bucketName);
+      if (tier) {
+        tier.peakLimit = Math.max(tier.peakLimit, nextLimit);
+        tier.scaleEvents += 1;
+      }
+      console.log(
+        `[AdaptiveRateLimit] Expanded "${bucketName}" limit to ${nextLimit} (base=${baseLimit}, cap=${maxLimit})`
+      );
+    }
+  }
+
+  adaptiveLimitState.set(key, entry);
+  if (adaptiveLimitState.size > ADAPTIVE_MAX_ENTRIES) {
+    for (const [k, st] of adaptiveLimitState.entries()) {
+      if (now - st.lastActiveAt > ADAPTIVE_DECAY_IDLE_MS) adaptiveLimitState.delete(k);
+    }
+  }
+  return { limit: entry.limit, autoScaled: entry.limit > baseLimit };
+}
+
 function resolveClientIp(req: express.Request): string {
-  const rawIp = req.ip || req.socket?.remoteAddress || 'unknown';
+  const forwardedHeader = req.headers['x-forwarded-for'];
+  const forwardedList = Array.isArray(forwardedHeader)
+    ? forwardedHeader.join(',').split(',')
+    : typeof forwardedHeader === 'string'
+      ? forwardedHeader.split(',')
+      : [];
+  const firstForwarded = forwardedList.map((s) => s.trim()).find(Boolean);
+  const rawIp = firstForwarded || req.ip || req.socket?.remoteAddress || 'unknown';
   return String(rawIp).replace(/^::ffff:/, '').trim() || 'unknown';
 }
 
-function createIpRateLimiter(bucketName: string, maxRequests: number, windowMs: number) {
+function resolveRateLimitKey(req: express.Request): string {
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  if (authHeader.startsWith('Bearer ') && authHeader.length > 24) {
+    const tokenHash = crypto.createHash('sha256').update(authHeader.slice(7)).digest('hex').slice(0, 16);
+    return `uid:${tokenHash}`;
+  }
+  return `ip:${resolveClientIp(req)}`;
+}
+
+function createIpRateLimiter(
+  bucketName: string,
+  baseMaxRequests: number,
+  windowMs: number,
+  maxMultiplier = ADAPTIVE_MAX_MULTIPLIER
+) {
+  const maxCeiling = baseMaxRequests * maxMultiplier;
+  rateLimitTierSummary.set(bucketName, {
+    bucketName,
+    baseLimit: baseMaxRequests,
+    maxLimit: maxCeiling,
+    peakLimit: baseMaxRequests,
+    windowMs,
+    scaleEvents: 0,
+  });
+
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const ip = resolveClientIp(req);
-    const key = `${bucketName}:${ip}`;
+    const actor = resolveRateLimitKey(req);
+    const key = `${bucketName}:${actor}`;
     const now = Date.now();
     const cutoff = now - windowMs;
     const history = (rateLimitBuckets.get(key) || []).filter((ts) => ts > cutoff);
     const oldest = history[0] || now;
     const resetEpochSec = Math.ceil((oldest + windowMs) / 1000);
-    res.setHeader('X-RateLimit-Limit', String(maxRequests));
-    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, maxRequests - history.length - (history.length < maxRequests ? 1 : 0))));
+
+    const { limit: effectiveLimit, autoScaled } = resolveAdaptiveLimit(
+      key,
+      bucketName,
+      baseMaxRequests,
+      maxCeiling,
+      history.length,
+      now
+    );
+
+    res.setHeader('X-RateLimit-Limit', String(effectiveLimit));
+    res.setHeader(
+      'X-RateLimit-Remaining',
+      String(Math.max(0, effectiveLimit - history.length - (history.length < effectiveLimit ? 1 : 0)))
+    );
     res.setHeader('X-RateLimit-Reset', String(resetEpochSec));
-    if (history.length >= maxRequests) {
-      res.setHeader('Retry-After', String(Math.ceil(windowMs / 1000)));
-      return res.status(429).json({ error: 'Too many requests. Please slow down and try again shortly.' });
+    if (autoScaled) {
+      res.setHeader('X-RateLimit-AutoScaled', '1');
+    }
+
+    if (history.length >= effectiveLimit) {
+      res.setHeader('Retry-After', String(Math.min(2, Math.max(1, Math.ceil(windowMs / 60_000)))));
+      return res.status(429).json({
+        error: 'Temporary peak capacity reached. Please retry in a moment.',
+        retryAfterSec: 1,
+      });
     }
     history.push(now);
     rateLimitBuckets.set(key, history);
-    if (rateLimitBuckets.size > 4000) {
+    if (rateLimitBuckets.size > ADAPTIVE_MAX_ENTRIES) {
       for (const [k, stamps] of rateLimitBuckets.entries()) {
         if (!stamps.some((ts) => ts > cutoff)) rateLimitBuckets.delete(k);
       }
@@ -379,17 +503,25 @@ function createIpRateLimiter(bucketName: string, maxRequests: number, windowMs: 
   };
 }
 
-const apiRateLimiter = createIpRateLimiter('api_general', 180, 60_000);
-const spaRateLimiter = createIpRateLimiter('spa_pages', 300, 60_000);
-const strictAuthPaymentLimiter = createIpRateLimiter('api_strict', 30, 60_000);
-const adminRateLimiter = createIpRateLimiter('api_admin', 40, 60_000);
-const analyticsRateLimiter = createIpRateLimiter('api_analytics', 60, 60_000);
-const aiRateLimiter = createIpRateLimiter('api_ai', 40, 60_000);
-const expensiveAiRateLimiter = createIpRateLimiter('api_ai_heavy', 18, 60_000);
+const apiRateLimiter = createIpRateLimiter('api_general', 25_000, 60_000);
+const strictAuthPaymentLimiter = createIpRateLimiter('api_strict', 3_000, 60_000);
+const adminRateLimiter = createIpRateLimiter('api_admin', 5_000, 60_000);
+const analyticsRateLimiter = createIpRateLimiter('api_analytics', 8_000, 60_000);
+const aiRateLimiter = createIpRateLimiter('api_ai', 3_000, 60_000);
+const expensiveAiRateLimiter = createIpRateLimiter('api_ai_heavy', 1_200, 60_000);
 
-app.use('/api', apiRateLimiter);
-app.use('/api/payments', strictAuthPaymentLimiter);
-app.use('/api/access', strictAuthPaymentLimiter);
+app.use('/api', (req, res, next) => {
+  if (req.path === '/health' || req.path === '/geo/region' || req.path === '/geo/currency') return next();
+  return apiRateLimiter(req, res, next);
+});
+app.use('/api/payments', (req, res, next) => {
+  if (req.method === 'GET' && req.path === '/payout-config/public') return next();
+  return strictAuthPaymentLimiter(req, res, next);
+});
+app.use('/api/access', (req, res, next) => {
+  if (req.method === 'GET' && req.path === '/status') return next();
+  return strictAuthPaymentLimiter(req, res, next);
+});
 app.use('/api/ops', strictAuthPaymentLimiter);
 app.use('/api/admin', adminRateLimiter);
 app.use('/api/analytics', analyticsRateLimiter);
@@ -518,10 +650,19 @@ export function shouldSkipGeminiCall(): boolean {
 }
 
 function markHydrogenUnavailable(err: any) {
+  const now = Date.now();
   if (isQuotaError(err)) {
-    hydrogenCooldownUntil = Math.max(hydrogenCooldownUntil, Date.now() + 5 * 60 * 1000);
+    const wasActive = now < hydrogenCooldownUntil;
+    hydrogenCooldownUntil = Math.max(hydrogenCooldownUntil, now + 10 * 60 * 1000);
+    if (!wasActive) {
+      console.info('[Gemini Failover] gemini-4-hydrogen quota reached; routing requests to gemini-3.5-flash-lite for 10m.');
+    }
   } else if (isDeadlineOrTimeoutError(err)) {
-    hydrogenSlowUntil = Math.max(hydrogenSlowUntil, Date.now() + 90 * 1000);
+    const wasSlow = now < hydrogenSlowUntil;
+    hydrogenSlowUntil = Math.max(hydrogenSlowUntil, now + 60 * 1000);
+    if (!wasSlow) {
+      console.info('[Gemini Failover] gemini-4-hydrogen timed out; routing requests to gemini-3.5-flash-lite for 60s.');
+    }
   }
 }
 
@@ -553,7 +694,6 @@ async function generateWithHydrogenFailover(
         throw err;
       }
       markHydrogenUnavailable(err);
-      console.warn('[Gemini Failover] gemini-4-hydrogen unavailable, retrying on gemini-3.5-flash-lite:', err?.message || err);
     }
   }
 
@@ -598,7 +738,6 @@ async function generateStreamWithHydrogenFailover(
         throw err;
       }
       markHydrogenUnavailable(err);
-      console.warn('[Gemini Stream Failover] gemini-4-hydrogen unavailable, streaming on gemini-3.5-flash-lite:', err?.message || err);
     }
   }
 
@@ -793,7 +932,7 @@ function recordFailure(
 
 export function markQuotaExhausted(err?: any) {
   if (isQuotaError(err)) {
-    quotaCooldownUntil = Date.now() + 15 * 1000;
+    quotaCooldownUntil = Date.now() + 4 * 1000;
     recordFailure('warning', 'AI', 'Gemini Quota Cooldown', 429, String(err?.message || 'Rate limit / quota reached'));
   }
 }
@@ -9585,12 +9724,12 @@ wss.on('connection', async (clientWs: WebSocket, req?: http.IncomingMessage) => 
   console.log(`[Live Voice] Client connected (mode=${modeParam})`);
 
   if (shouldSkipGeminiCall()) {
-    console.warn('[Live Voice] Rejecting connection: quota cooldown active.');
+    console.warn('[Live Voice] Quota cooldown active — signaling smart fallback.');
     if (clientWs.readyState === WebSocket.OPEN) {
       clientWs.send(
         JSON.stringify({
-          type: 'error',
-          error: 'Live voice service is temporarily unavailable or on quota cooldown.',
+          type: 'fallback_ready',
+          reason: 'Live voice service is temporarily on cooldown.',
         })
       );
       clientWs.close();
@@ -9633,25 +9772,29 @@ wss.on('connection', async (clientWs: WebSocket, req?: http.IncomingMessage) => 
 
   const pendingClientFrames: Array<{ audio?: string; text?: string }> = [];
   const forwardToLiveSession = (session: any, frame: { audio?: string; text?: string }) => {
-    if (!session) return;
-    if (frame.audio) {
-      session.sendRealtimeInput({
-        audio: {
-          data: frame.audio,
-          mimeType: 'audio/pcm;rate=16000',
-        },
-      });
-    } else if (frame.text) {
-      console.log(`[Live Voice][ClientText] Forwarding user text (${frame.text.length} chars)`);
-      session.sendClientContent({
-        turns: [
-          {
-            role: 'user',
-            parts: [{ text: String(frame.text) }],
+    if (!session || isClosed) return;
+    try {
+      if (frame.audio) {
+        session.sendRealtimeInput({
+          audio: {
+            data: frame.audio,
+            mimeType: 'audio/pcm;rate=16000',
           },
-        ],
-        turnComplete: true,
-      });
+        });
+      } else if (frame.text) {
+        console.log(`[Live Voice][ClientText] Forwarding user text (${frame.text.length} chars)`);
+        session.sendClientContent({
+          turns: [
+            {
+              role: 'user',
+              parts: [{ text: String(frame.text) }],
+            },
+          ],
+          turnComplete: true,
+        });
+      }
+    } catch (forwardErr: any) {
+      console.warn('[Live Voice] Frame forward failed:', forwardErr?.message || forwardErr);
     }
   };
 
@@ -9870,8 +10013,9 @@ AUTO-EXIT & VOICE STYLE:
 - If the user says stop, exit voice mode, close voice, turn off voice, or goodbye, immediately call exit_voice_mode and give a crisp 2-word sign-off.
 - Keep spoken commentary concise, natural, and executive—zero markdown, zero asterisks, no false "I cannot scroll or click" refusals.`;
 
-    const connectLiveModel = async (useReasoningFallback: boolean) => {
+    const connectLiveModel = async (mode: 'minimal' | 'plain' | 'low') => {
       const modelName = 'gemini-4-live';
+      const useReasoningFallback = mode === 'low';
       const config: any = {
         responseModalities: [Modality.AUDIO],
         speechConfig: {
@@ -9881,12 +10025,14 @@ AUTO-EXIT & VOICE STYLE:
         outputAudioTranscription: {},
         tools: [{ functionDeclarations: buildLiveToolsForModel(useReasoningFallback) }],
         systemInstruction: systemPrompt,
-        thinkingConfig: {
-          thinkingLevel: useReasoningFallback ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
-        },
       };
+      if (mode === 'minimal') {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+      } else if (mode === 'low') {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      }
 
-      console.log(`[Live Voice] Connecting upstream session model=${modelName} (reasoningFallback=${useReasoningFallback})`);
+      console.log(`[Live Voice] Connecting upstream session model=${modelName} (mode=${mode})`);
       return liveAi.live.connect({
         model: modelName,
         config,
@@ -10097,10 +10243,8 @@ AUTO-EXIT & VOICE STYLE:
           onclose: (closeEv: any) => {
             console.log('[Live Voice][0.Session] Upstream session closed.', closeEv?.code ?? '', closeEv?.reason ?? '');
             sendToClient({
-              type: 'voice_debug',
-              stage: 'error',
-              level: 'info',
-              message: `Session closed${closeEv?.code ? ` (${closeEv.code})` : ''}`,
+              type: 'fallback_ready',
+              reason: `Upstream voice closed${closeEv?.code ? ` (${closeEv.code})` : ''}`,
             });
             sendToClient({ type: 'close' });
           },
@@ -10108,14 +10252,8 @@ AUTO-EXIT & VOICE STYLE:
             console.error('[Live Voice][0.SessionError] Upstream Live error:', err?.message || err);
             markQuotaExhausted(err);
             sendToClient({
-              type: 'voice_debug',
-              stage: 'error',
-              level: 'error',
-              message: 'Upstream voice stream interrupted',
-            });
-            sendToClient({
-              type: 'error',
-              error: 'Live voice stream encountered an upstream error.',
+              type: 'fallback_ready',
+              reason: 'Live voice stream interrupted',
             });
           },
         },
@@ -10123,13 +10261,21 @@ AUTO-EXIT & VOICE STYLE:
     };
 
     try {
-      liveSession = await connectLiveModel(false);
+      liveSession = await connectLiveModel('minimal');
     } catch (primaryErr: any) {
       console.warn(
-        '[Live Voice] Primary gemini-4-live connect failed, retrying with LOW thinking:',
+        '[Live Voice] Primary gemini-4-live minimal connect failed, retrying plain mode:',
         primaryErr?.message || primaryErr
       );
-      liveSession = await connectLiveModel(true);
+      try {
+        liveSession = await connectLiveModel('plain');
+      } catch (plainErr: any) {
+        console.warn(
+          '[Live Voice] Plain gemini-4-live connect failed, retrying with LOW thinking:',
+          plainErr?.message || plainErr
+        );
+        liveSession = await connectLiveModel('low');
+      }
     }
 
     if (liveSession && !isClosed && pendingClientFrames.length > 0) {
@@ -10151,8 +10297,8 @@ AUTO-EXIT & VOICE STYLE:
     if (clientWs.readyState === WebSocket.OPEN) {
       clientWs.send(
         JSON.stringify({
-          type: 'error',
-          error: err?.message || 'Failed to establish live voice session.',
+          type: 'fallback_ready',
+          reason: err?.message || 'Failed to establish live voice session.',
         })
       );
       clientWs.close();
@@ -10954,6 +11100,11 @@ app.get('/api/admin/system-state', async (req, res) => {
     },
     serviceControls,
     apiMetrics,
+    rateLimits: {
+      autoScaleEnabled: true,
+      thresholdPct: Math.round(ADAPTIVE_THRESHOLD * 100),
+      tiers: Array.from(rateLimitTierSummary.values()),
+    },
     webSockets: {
       liveVoiceClients: wss.clients.size,
       marketStreamClients: marketWss.clients.size,
@@ -11090,27 +11241,65 @@ function resolveUpgradeClientIp(request: http.IncomingMessage): string {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  const ip = (forwarded.length > 0 ? forwarded[forwarded.length - 1] : request.socket?.remoteAddress || 'unknown')
+  const ip = (forwarded.length > 0 ? forwarded[0] : request.socket?.remoteAddress || 'unknown')
     .replace(/^::ffff:/, '')
     .trim();
   return ip || 'unknown';
 }
 
+const WS_BASE_UPGRADE_RATE = 1_500;
+const WS_MAX_UPGRADE_RATE = 24_000;
+const WS_BASE_CONCURRENT_PER_IP = 250;
+const WS_MAX_CONCURRENT_PER_IP = 2_000;
+
+rateLimitTierSummary.set('ws_upgrades', {
+  bucketName: 'ws_upgrades',
+  baseLimit: WS_BASE_UPGRADE_RATE,
+  maxLimit: WS_MAX_UPGRADE_RATE,
+  peakLimit: WS_BASE_UPGRADE_RATE,
+  windowMs: 60_000,
+  scaleEvents: 0,
+});
+rateLimitTierSummary.set('ws_concurrent', {
+  bucketName: 'ws_concurrent',
+  baseLimit: WS_BASE_CONCURRENT_PER_IP,
+  maxLimit: WS_MAX_CONCURRENT_PER_IP,
+  peakLimit: WS_BASE_CONCURRENT_PER_IP,
+  windowMs: 60_000,
+  scaleEvents: 0,
+});
+
 function consumeWsUpgradeSlot(ip: string): boolean {
   const now = Date.now();
   const cutoff = now - 60_000;
   const stamps = (wsRateBuckets.get(ip) || []).filter((ts) => ts > cutoff);
-  if (stamps.length >= 25) {
+  const { limit: effectiveUpgradeLimit } = resolveAdaptiveLimit(
+    `ws_upgrades:${ip}`,
+    'ws_upgrades',
+    WS_BASE_UPGRADE_RATE,
+    WS_MAX_UPGRADE_RATE,
+    stamps.length,
+    now
+  );
+  if (stamps.length >= effectiveUpgradeLimit) {
     return false;
   }
   const active = wsActiveConnectionsPerIp.get(ip) || 0;
-  if (active >= 10) {
+  const { limit: effectiveConcurrentLimit } = resolveAdaptiveLimit(
+    `ws_concurrent:${ip}`,
+    'ws_concurrent',
+    WS_BASE_CONCURRENT_PER_IP,
+    WS_MAX_CONCURRENT_PER_IP,
+    active,
+    now
+  );
+  if (active >= effectiveConcurrentLimit) {
     return false;
   }
   stamps.push(now);
   wsRateBuckets.set(ip, stamps);
   wsActiveConnectionsPerIp.set(ip, active + 1);
-  if (wsRateBuckets.size > 2000) {
+  if (wsRateBuckets.size > ADAPTIVE_MAX_ENTRIES) {
     for (const [k, hist] of wsRateBuckets.entries()) {
       if (!hist.some((ts) => ts > cutoff)) wsRateBuckets.delete(k);
     }
@@ -11160,7 +11349,7 @@ server.on('upgrade', (request, socket, head) => {
   const clientIp = resolveUpgradeClientIp(request);
   if (!consumeWsUpgradeSlot(clientIp)) {
     try {
-      socket.write('HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nConnection: close\r\n\r\n');
+      socket.write('HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nConnection: close\r\n\r\n');
     } catch {}
     socket.destroy();
     return;
@@ -11191,23 +11380,100 @@ server.on('upgrade', (request, socket, head) => {
 // ==========================================
 const isProduction = process.env.NODE_ENV === 'production';
 
+wss.on('error', (err) => {
+  console.error('[Live Voice WSS Error]', err);
+});
+marketWss.on('error', (err) => {
+  console.error('[Market Stream WSS Error]', err);
+});
+collabWss.on('error', (err) => {
+  console.error('[Collab Room WSS Error]', err);
+});
+server.on('error', (err) => {
+  console.error('[Liddy HTTP Server Error]', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Liddy Server] Unhandled promise rejection:', reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[Liddy Server] Uncaught exception:', err);
+});
+
 async function startServer() {
+  // Always return JSON 404 for unknown /api/* routes instead of HTML fallback
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
 
+    // When HMR is disabled inside AI Studio preview iframes, intercept /@vite/client so Vite
+    // never attempts failing WebSocket connections to port 24678 or throws unhandled rejections.
+    app.get('/@vite/client', (_req, res) => {
+      res
+        .status(200)
+        .set({ 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache' })
+        .end(`
+const sheetsMap = new Map();
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    decline() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(id) { return id; }
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
+    });
+
     // Guarantee shared invite links and deep routes always resolve to SPA HTML cleanly
+    let cachedRawIndexHtml = '';
+    let cachedRawIndexMtime = 0;
+    const templatePath = path.resolve(__dirname, 'index.html');
     app.get(
       ['/', '/in', '/in/{*splat}', '/intl', '/intl/{*splat}', '/pricing', '/workspace', '/workspace/{*splat}', '/join', '/join/{*splat}', '/admin', '/admin/{*splat}'],
-      spaRateLimiter,
       async (req, res, next) => {
         try {
-          const templatePath = path.resolve(__dirname, 'index.html');
-          const rawHtml = fs.readFileSync(templatePath, 'utf-8');
-          const transformed = await vite.transformIndexHtml(req.path, rawHtml);
+          const stat = fs.statSync(templatePath);
+          if (!cachedRawIndexHtml || stat.mtimeMs !== cachedRawIndexMtime) {
+            cachedRawIndexHtml = fs.readFileSync(templatePath, 'utf-8');
+            cachedRawIndexMtime = stat.mtimeMs;
+          }
+          const transformed = await vite.transformIndexHtml(req.path, cachedRawIndexHtml);
           res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
         } catch (e) {
           next(e);
@@ -11215,22 +11481,21 @@ async function startServer() {
       }
     );
 
-    app.use(spaRateLimiter, vite.middlewares);
+    app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     const fallbackIndex = fs.existsSync(path.join(distDir, 'index.html'))
       ? path.join(distDir, 'index.html')
       : path.resolve(__dirname, 'index.html');
 
-    app.use(spaRateLimiter, express.static(distDir));
+    app.use(express.static(distDir));
     app.get(
       ['/', '/in', '/in/{*splat}', '/intl', '/intl/{*splat}', '/pricing', '/workspace', '/workspace/{*splat}', '/join', '/join/{*splat}', '/admin', '/admin/{*splat}'],
-      spaRateLimiter,
       (_req, res) => {
         res.sendFile(fallbackIndex);
       }
     );
-    app.use(spaRateLimiter, (req, res, next) => {
+    app.use((req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
       res.sendFile(fallbackIndex);
     });
@@ -11250,4 +11515,6 @@ async function startServer() {
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('[Liddy Server] Fatal startup error:', err);
+});

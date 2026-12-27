@@ -47,25 +47,30 @@ function getElementAccessibleLabel(el: HTMLElement): string {
     el.getAttribute('aria-label') ||
     el.getAttribute('title') ||
     el.getAttribute('placeholder');
-  if (explicit && explicit.trim()) return explicit.trim().replace(/\s+/g, ' ').slice(0, 80);
+  if (explicit && explicit.trim()) return explicit.trim().replace(/\s+/g, ' ').slice(0, 140);
 
   if (el.id) {
     const labelEl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
     if (labelEl?.textContent?.trim()) {
-      return labelEl.textContent.trim().replace(/\s+/g, ' ').slice(0, 80);
+      return labelEl.textContent.trim().replace(/\s+/g, ' ').slice(0, 120);
     }
   }
   const parentLabel = el.closest('label');
   if (parentLabel?.textContent?.trim()) {
-    return parentLabel.textContent.trim().replace(/\s+/g, ' ').slice(0, 80);
+    return parentLabel.textContent.trim().replace(/\s+/g, ' ').slice(0, 120);
   }
   const prevLabel = el.previousElementSibling;
   if (prevLabel && prevLabel.tagName === 'LABEL' && prevLabel.textContent?.trim()) {
-    return prevLabel.textContent.trim().replace(/\s+/g, ' ').slice(0, 80);
+    return prevLabel.textContent.trim().replace(/\s+/g, ' ').slice(0, 120);
+  }
+
+  const heading = el.querySelector<HTMLElement>('h1, h2, h3, h4');
+  if (heading?.innerText?.trim()) {
+    return heading.innerText.trim().replace(/\s+/g, ' ').slice(0, 140);
   }
 
   const text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ');
-  return text.slice(0, 80);
+  return text.slice(0, 120);
 }
 
 function getWindowScrollMetrics(): { scrollTop: number; maxScrollTop: number; canScroll: boolean } {
@@ -85,7 +90,7 @@ function getWindowScrollMetrics(): { scrollTop: number; maxScrollTop: number; ca
 export function findPrimaryScrollContainer(): HTMLElement | Window {
   // 1. If an interactive modal/dialog is open and scrollable, scroll inside the modal first
   const dialogs = Array.from(
-    document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"], .fixed.inset-0')
+    document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]')
   ).filter((el) => {
     if (isInsideVoiceHud(el) || !isElementVisible(el)) return false;
     const st = window.getComputedStyle(el);
@@ -231,20 +236,22 @@ export function inspectVisibleScreen(): ScreenInspectionSummary {
 }
 
 function scoreMatch(candidateText: string, query: string): number {
-  const c = candidateText.toLowerCase().trim();
-  const q = query.toLowerCase().trim();
+  const c = candidateText.toLowerCase().replace(/\s+/g, ' ').trim();
+  const q = query.toLowerCase().replace(/\s+/g, ' ').trim();
   if (!c || !q) return 0;
   if (c === q) return 100;
-  if (c.startsWith(q)) return 88;
-  if (c.includes(q)) return 75;
+  if (c.startsWith(q)) return 90;
+  if (q.length >= 16 && q.startsWith(c)) return 86;
+  if (c.includes(q)) return 78;
+  if (q.length >= 16 && q.includes(c) && c.length >= 12) return 72;
   const qWords = q.split(/\s+/).filter((w) => w.length > 1);
   if (qWords.length === 0) return 0;
   let hits = 0;
   for (const w of qWords) {
     if (c.includes(w)) hits++;
   }
-  if (hits === qWords.length) return 68;
-  if (hits > 0) return Math.round((hits / qWords.length) * 52);
+  if (hits === qWords.length) return 70;
+  if (hits > 0) return Math.round((hits / qWords.length) * 58);
   return 0;
 }
 
@@ -394,7 +401,7 @@ export async function scrollScreenAutonomous(
 }
 
 const CLICKABLE_CONTROL_SELECTOR =
-  'button, a[href], select, textarea, input:not([type="hidden"]):not([type="file"]), [role="tab"], [role="button"], [role="menuitem"], [role="combobox"], [role="switch"], [role="option"], [role="listbox"], [role="checkbox"], [role="radio"], summary, label';
+  'button, a[href], select, textarea, input:not([type="hidden"]):not([type="file"]), [data-voice-label], [role="tab"], [role="button"], [role="menuitem"], [role="combobox"], [role="switch"], [role="option"], [role="listbox"], [role="checkbox"], [role="radio"], summary, label';
 
 function findBestClickableInRoot(
   root: Document | HTMLElement,
@@ -411,8 +418,13 @@ function findBestClickableInRoot(
   for (const el of elements) {
     const label = getElementAccessibleLabel(el);
     const inp = el as HTMLInputElement;
+    const headingText = el.querySelector<HTMLElement>('h1, h2, h3, h4')?.innerText || '';
     const candidateText = [
+      el.getAttribute('data-voice-label') || '',
+      el.getAttribute('aria-label') || '',
       label,
+      headingText,
+      el.getAttribute('title') || '',
       el.getAttribute('name') || '',
       inp.placeholder || '',
       el instanceof HTMLSelectElement ? el.options[el.selectedIndex]?.text || '' : '',
@@ -420,12 +432,41 @@ function findBestClickableInRoot(
       .filter(Boolean)
       .join(' ');
 
-    let score = Math.max(scoreMatch(label, cleanQuery), scoreMatch(candidateText, cleanQuery) - 4);
+    let score = Math.max(
+      scoreMatch(el.getAttribute('data-voice-label') || '', cleanQuery),
+      scoreMatch(label, cleanQuery),
+      scoreMatch(headingText, cleanQuery),
+      scoreMatch(candidateText, cleanQuery) - 4
+    );
     if (score > 0 && isInViewport(el)) score += 6;
     if (score > bestScore) {
       bestScore = score;
       bestEl = el;
       bestLabel = label || inp.placeholder || inp.name || el.tagName.toLowerCase();
+    }
+  }
+
+  // Fallback: match visible clickable cards/rows/headings (e.g., news headlines or table rows without role="button")
+  if (!bestEl || bestScore < 42) {
+    const fallbackEls = Array.from(
+      root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, tr, article, [class*="cursor-pointer"]')
+    ).filter((el) => isElementVisible(el));
+
+    for (const el of fallbackEls) {
+      const txt = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 220);
+      if (!txt) continue;
+      let score = scoreMatch(txt, cleanQuery);
+      if (score < 42) continue;
+      const target =
+        (el.closest('[role="button"], [data-voice-label], a[href], button, tr, article, [class*="cursor-pointer"]') as HTMLElement | null) ||
+        el;
+      if (!isElementVisible(target)) continue;
+      if (isInViewport(target)) score += 6;
+      if (score > bestScore) {
+        bestScore = score;
+        bestEl = target;
+        bestLabel = (el.tagName.match(/^H[1-4]$/) ? txt : getElementAccessibleLabel(target)).slice(0, 140);
+      }
     }
   }
 

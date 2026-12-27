@@ -2,11 +2,13 @@ import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import {
   BarChart,
   Bar,
+  Cell,
   XAxis,
   YAxis,
   Tooltip,
   ResponsiveContainer,
 } from 'recharts';
+import { getCategoricalColor } from '../utils/chartPalette';
 import { useFinMind, PLATFORM_OWNER_EMAIL } from '../context/FinMindContext';
 import {
   OrganizationRecord,
@@ -1060,7 +1062,11 @@ export const AdminAnalyticsPortal: React.FC<AdminAnalyticsPortalProps> = ({
                             fontSize: '12px',
                           }}
                         />
-                        <Bar dataKey="events" fill="#6366F1" radius={[6, 6, 0, 0]} />
+                        <Bar dataKey="events" radius={[6, 6, 0, 0]}>
+                          {featureChartData.map((entry, idx) => (
+                            <Cell key={entry.name || idx} fill={getCategoricalColor(idx)} />
+                          ))}
+                        </Bar>
                       </BarChart>
                     </ResponsiveContainer>
                   ) : (

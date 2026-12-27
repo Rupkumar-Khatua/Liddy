@@ -1,20 +1,38 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import Dashboard from './components/Dashboard';
-import ChatAssistant from './components/ChatAssistant';
-import Transactions from './components/Transactions';
-import GoalVisualizer from './components/GoalVisualizer';
-import Markets from './components/Markets';
-import Login from './components/Login';
-import SettingsModal from './components/SettingsModal';
-import UserProfileModal from './components/UserProfileModal';
+import React, { useState, useEffect, useCallback, Suspense, lazy } from 'react';
 import LandingPage from './components/LandingPage';
 import FullScreenWindowShell from './components/FullScreenWindowShell';
-import PricingWindow from './components/PricingWindow';
-import AdminAnalyticsPortal from './components/AdminAnalyticsPortal';
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  loader: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    try {
+      return await loader();
+    } catch (firstErr) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      try {
+        return await loader();
+      } catch {
+        throw firstErr;
+      }
+    }
+  });
+}
+
+const Dashboard = lazyWithRetry(() => import('./components/Dashboard'));
+const ChatAssistant = lazyWithRetry(() => import('./components/ChatAssistant'));
+const Transactions = lazyWithRetry(() => import('./components/Transactions'));
+const GoalVisualizer = lazyWithRetry(() => import('./components/GoalVisualizer'));
+const Markets = lazyWithRetry(() => import('./components/Markets'));
+const SettingsModal = lazyWithRetry(() => import('./components/SettingsModal'));
+const UserProfileModal = lazyWithRetry(() => import('./components/UserProfileModal'));
+const PricingWindow = lazyWithRetry(() => import('./components/PricingWindow'));
+const AdminAnalyticsPortal = lazyWithRetry(() => import('./components/AdminAnalyticsPortal'));
+const Login = lazyWithRetry(() => import('./components/Login'));
+const LiveAdvisor = lazyWithRetry(() => import('./components/LiveAdvisor'));
 import { LaunchScreen } from './components/LaunchScreen';
 import { FinMindProvider, useFinMind } from './context/FinMindContext';
 import { VoiceProvider, useVoiceOrchestrator } from './context/VoiceContext';
-import LiveAdvisor from './components/LiveAdvisor';
 import { WindowId } from './types';
 import {
   parsePathToWindow,
@@ -30,6 +48,7 @@ import {
   forceResetBodyScrollLock,
   getActiveScrollLockCount,
 } from './utils/scrollLock';
+import { safeSessionStorage } from './utils/safeStorage';
 
 interface RootErrorBoundaryState {
   hasError: boolean;
@@ -188,6 +207,16 @@ const InitialVoiceRouteTrigger: React.FC<{ shouldAutoOpen: boolean }> = ({ shoul
   return null;
 };
 
+const LazyLiveAdvisorGate: React.FC = () => {
+  const { isActive, isExpanded } = useVoiceOrchestrator();
+  if (!isActive || !isExpanded) return null;
+  return (
+    <Suspense fallback={null}>
+      <LiveAdvisor />
+    </Suspense>
+  );
+};
+
 const AppContent: React.FC = () => {
   const [showLaunchScreen, setShowLaunchScreen] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -230,6 +259,8 @@ const AppContent: React.FC = () => {
   } = useFinMind();
 
   useEffect(() => {
+    (window as any).__liddyAppMounted = true;
+    safeSessionStorage.removeItem('liddy_chunk_reload_once');
     if ('scrollRestoration' in window.history) {
       window.history.scrollRestoration = 'manual';
     }
@@ -250,7 +281,9 @@ const AppContent: React.FC = () => {
   }, [shouldShowUpgradeModal]);
 
   useEffect(() => {
-    forceResetBodyScrollLock();
+    if (getActiveScrollLockCount() === 0) {
+      forceResetBodyScrollLock();
+    }
     const rafId = window.requestAnimationFrame(() => {
       if (getActiveScrollLockCount() === 0) {
         forceResetBodyScrollLock();
@@ -435,9 +468,11 @@ const AppContent: React.FC = () => {
           </WorkspaceViewErrorBoundary>
         ) : activeWindow === 'admin' ? (
           <WorkspaceViewErrorBoundary resetKey="admin" onReturnHome={() => navigateToWindow('home')}>
-            <AdminAnalyticsPortal
-              onExitAdmin={() => navigateToWindow('home')}
-            />
+            <Suspense fallback={<div className="min-h-screen w-full flex items-center justify-center bg-[#F6F6F4] dark:bg-[#09090B] text-xs font-mono text-neutral-500">Loading workspace…</div>}>
+              <AdminAnalyticsPortal
+                onExitAdmin={() => navigateToWindow('home')}
+              />
+            </Suspense>
           </WorkspaceViewErrorBoundary>
         ) : (
           <FullScreenWindowShell
@@ -450,28 +485,32 @@ const AppContent: React.FC = () => {
               resetKey={`${paymentRegion}-${activeWindow}`}
               onReturnHome={() => navigateToWindow('home')}
             >
-              {renderWorkspace()}
+              <Suspense fallback={<div className="min-h-[50vh] w-full flex items-center justify-center text-xs font-mono text-neutral-500">Loading view…</div>}>
+                {renderWorkspace()}
+              </Suspense>
             </WorkspaceViewErrorBoundary>
           </FullScreenWindowShell>
         )}
 
-        <LiveAdvisor />
+        <LazyLiveAdvisorGate />
 
         {isAuthModalOpen && (
-          <Login
-            isModal={true}
-            forceLock={false}
-            featureReason={
-              authModalReason ||
-              (isGuestLocked ? 'Your guest preview has ended — Create a free account to continue' : undefined)
-            }
-            onDismiss={closeAuthModal}
-            onSuccess={closeAuthModal}
-            onReturnHome={() => {
-              closeAuthModal();
-              navigateToWindow('home');
-            }}
-          />
+          <Suspense fallback={null}>
+            <Login
+              isModal={true}
+              forceLock={false}
+              featureReason={
+                authModalReason ||
+                (isGuestLocked ? 'Your guest preview has ended — Create a free account to continue' : undefined)
+              }
+              onDismiss={closeAuthModal}
+              onSuccess={closeAuthModal}
+              onReturnHome={() => {
+                closeAuthModal();
+                navigateToWindow('home');
+              }}
+            />
+          </Suspense>
         )}
 
         {shouldShowUpgradeModal && (
@@ -490,15 +529,17 @@ const AppContent: React.FC = () => {
                 >
                   &times;
                 </button>
-                <PricingWindow
-                  isModal={true}
-                  modalReason={upgradeModalReason}
-                  onCloseModal={closeUpgradeModal}
-                  onNavigateWindow={(win) => {
-                    closeUpgradeModal();
-                    navigateToWindow(win);
-                  }}
-                />
+                <Suspense fallback={<div className="min-h-[240px] w-full flex items-center justify-center text-xs font-mono text-neutral-500">Loading plans…</div>}>
+                  <PricingWindow
+                    isModal={true}
+                    modalReason={upgradeModalReason}
+                    onCloseModal={closeUpgradeModal}
+                    onNavigateWindow={(win) => {
+                      closeUpgradeModal();
+                      navigateToWindow(win);
+                    }}
+                  />
+                </Suspense>
               </div>
             </div>
           )}

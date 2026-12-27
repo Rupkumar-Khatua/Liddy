@@ -18,12 +18,19 @@ export const CompanyDetailModal: React.FC<CompanyDetailModalProps> = ({ company,
   // Instant multi-language synchronization for company detail inspection
   useTranslationSync(currentLanguage, Boolean(company));
 
-  // Lock body scroll when modal is open to ensure clean viewport presentation
+  // Lock body scroll and allow Escape to close when modal is open
   useEffect(() => {
-    if (company) {
-      return acquireBodyScrollLock();
-    }
-  }, [company]);
+    if (!company) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    const unlock = acquireBodyScrollLock();
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      unlock();
+    };
+  }, [company, onClose]);
 
   if (!company) return null;
 
@@ -43,6 +50,9 @@ export const CompanyDetailModal: React.FC<CompanyDetailModalProps> = ({ company,
 
   const modalContent = (
     <div 
+      role="dialog"
+      aria-modal="true"
+      aria-label={`${company.name} (${company.ticker}) details`}
       className="fixed inset-0 z-[9999] bg-neutral-950/45 dark:bg-black/65 backdrop-blur-sm flex items-center justify-center p-3 md:p-8 overflow-y-auto"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();

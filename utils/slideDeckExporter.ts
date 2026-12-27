@@ -1,4 +1,3 @@
-import PptxGenJS from 'pptxgenjs';
 import { SlideFontStyle, SlideItem, SlideTheme } from '../types';
 import { triggerFileDownload } from '../services/emailReceiptService';
 import { cleanReportLine } from './textClean';
@@ -355,7 +354,9 @@ export async function exportSlidesAsPptx(
 ): Promise<void> {
   const watermarked = Boolean(options?.watermarked);
   const cleanBoardTitle = cleanReportLine(boardTitle || 'Financial Presentation') || 'Financial Presentation';
-  const pptx = new PptxGenJS();
+  const pptxMod = await import('pptxgenjs');
+  const PptxGenCtor = (pptxMod as { default?: new () => any }).default || (pptxMod as unknown as new () => any);
+  const pptx = new PptxGenCtor();
   pptx.layout = 'LAYOUT_16x9';
   pptx.title = cleanBoardTitle;
   if (authorName) pptx.author = cleanReportLine(authorName);

@@ -17,12 +17,19 @@ export const NewsDetailModal: React.FC<NewsDetailModalProps> = ({ news, onClose 
   // Instant multi-language synchronization: triggers immediate DOM re-scan when modal opens
   useTranslationSync(currentLanguage, Boolean(news));
 
-  // Lock body scroll when modal is active
+  // Lock body scroll and allow Escape to close when modal is active
   useEffect(() => {
-    if (news) {
-      return acquireBodyScrollLock();
-    }
-  }, [news]);
+    if (!news) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    const unlock = acquireBodyScrollLock();
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      unlock();
+    };
+  }, [news, onClose]);
 
   if (!news) return null;
 
@@ -30,6 +37,9 @@ export const NewsDetailModal: React.FC<NewsDetailModalProps> = ({ news, onClose 
 
   const modalContent = (
     <div 
+      role="dialog"
+      aria-modal="true"
+      aria-label={news.title}
       className="fixed inset-0 z-[9999] bg-neutral-950/45 dark:bg-black/65 backdrop-blur-sm flex items-center justify-center p-3 md:p-8 overflow-y-auto"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();

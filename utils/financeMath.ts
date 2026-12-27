@@ -60,7 +60,7 @@ export const USD_PLANS: Record<BillingCycle, UsdPlanSpec> = {
     tagline: 'Lock in a full quarter of uninterrupted financial modeling and client invoicing below monthly cost.',
     features: [
       'Everything in Plus across 90 continuous days',
-      'Unlimited multi-format A4, Letter & 80mm thermal billing',
+      'Unlimited smart client invoicing, receipt OCR & multi-color analytics',
       'Connected MCP workspace connectors & SKILL.md financial workflows',
       '100% ad-free workspace across desktop & mobile sessions',
     ],

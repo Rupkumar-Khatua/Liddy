@@ -5,6 +5,7 @@ import { logout } from '../firebase';
 
 import { WindowId } from '../types';
 import { acquireBodyScrollLock } from '../utils/scrollLock';
+import { safeLocalStorage, safeSessionStorage } from '../utils/safeStorage';
 
 interface UserProfileModalProps {
   isOpen: boolean;
@@ -53,10 +54,15 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     if (!editedName.trim()) return;
 
     // Update session storage
-    const sessionRaw = localStorage.getItem('liddy_user_session');
-    const session = sessionRaw ? JSON.parse(sessionRaw) : {};
+    const sessionRaw = safeLocalStorage.getItem('liddy_user_session');
+    let session: Record<string, unknown> = {};
+    try {
+      session = sessionRaw ? JSON.parse(sessionRaw) : {};
+    } catch {
+      session = {};
+    }
     session.displayName = editedName.trim();
-    localStorage.setItem('liddy_user_session', JSON.stringify(session));
+    safeLocalStorage.setItem('liddy_user_session', JSON.stringify(session));
 
     setNameSavedSuccess(true);
     setIsEditingName(false);
@@ -67,7 +73,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
   const handleSignOut = async () => {
     await logout();
-    localStorage.removeItem('liddy_user_session');
+    safeLocalStorage.removeItem('liddy_user_session');
     onClose();
   };
 
@@ -78,7 +84,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
       } catch (logoutErr) {
         console.warn('Firebase logout notice:', logoutErr);
       }
-      localStorage.removeItem('liddy_user_session');
+      safeLocalStorage.removeItem('liddy_user_session');
       setShowDeactivateConfirm(false);
       setActionSuccessNotice('Account successfully deactivated. Session has been revoked.');
       setTimeout(() => {
@@ -87,7 +93,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
       }, 1000);
     } catch (err) {
       console.warn('Deactivation notice:', err);
-      localStorage.removeItem('liddy_user_session');
+      safeLocalStorage.removeItem('liddy_user_session');
       window.location.reload();
     }
   };
@@ -102,12 +108,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
       } catch (logoutErr) {
         console.warn('Firebase logout during permanent erasure notice:', logoutErr);
       }
-      try {
-        localStorage.clear();
-        sessionStorage.clear();
-      } catch (storageErr) {
-        console.warn('Storage purge notice:', storageErr);
-      }
+      safeLocalStorage.clear();
+      safeSessionStorage.clear();
       setShowDeleteConfirm(false);
       setActionSuccessNotice('Account permanently deleted. All associated local and cloud records have been erased.');
       setTimeout(() => {
@@ -116,10 +118,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
       }, 1000);
     } catch (err) {
       console.warn('Account erasure notice:', err);
-      try {
-        localStorage.clear();
-        sessionStorage.clear();
-      } catch {}
+      safeLocalStorage.clear();
+      safeSessionStorage.clear();
       window.location.reload();
     }
   };

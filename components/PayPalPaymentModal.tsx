@@ -5,6 +5,7 @@ import { useFinMind } from '../context/FinMindContext';
 import { acquireBodyScrollLock } from '../utils/scrollLock';
 import { generatePayPalBrandedQr, resolvePayPalCheckoutUrl } from '../utils/paypalQr';
 import { getSafeExternalHref } from '../utils/security';
+import { safeSessionStorage } from '../utils/safeStorage';
 import {
   useInvoicePaymentStatus,
   InvoicePaymentStatusHook,
@@ -91,9 +92,7 @@ export const PayPalPaymentModal: React.FC<PayPalPaymentModalProps> = ({
       setStatus('completed');
       setTxError(null);
       if (invoice.id === 'draft-preview') {
-        try {
-          sessionStorage.removeItem('liddy_pending_paypal_draft');
-        } catch {}
+        safeSessionStorage.removeItem('liddy_pending_paypal_draft');
       }
       onPaymentSuccess?.(method, refCode, ppOrderId);
       if (autoCloseTimerRef.current) {
@@ -146,9 +145,7 @@ export const PayPalPaymentModal: React.FC<PayPalPaymentModalProps> = ({
     setQuickAmountError(null);
 
     if (invoice.id === 'draft-preview' && amount > 0) {
-      try {
-        sessionStorage.setItem('liddy_pending_paypal_draft', JSON.stringify(invoice));
-      } catch {}
+      safeSessionStorage.setItem('liddy_pending_paypal_draft', JSON.stringify(invoice));
     }
 
     if (invoice.paymentStatus !== 'paid' && amount > 0 && paypalConfigured) {

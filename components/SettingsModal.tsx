@@ -6,6 +6,7 @@ import { logout } from '../firebase';
 import { SUPPORTED_LANGUAGES } from '../services/localization';
 import { acquireBodyScrollLock } from '../utils/scrollLock';
 import { GLOBAL_CURRENCY_OPTIONS } from '../utils/financeMath';
+import { safeLocalStorage, safeSessionStorage } from '../utils/safeStorage';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -103,12 +104,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
       } catch (logoutErr) {
         console.warn('Firebase logout during permanent erasure notice:', logoutErr);
       }
-      try {
-        localStorage.clear();
-        sessionStorage.clear();
-      } catch (storageErr) {
-        console.warn('Storage clear notice:', storageErr);
-      }
+      safeLocalStorage.clear();
+      safeSessionStorage.clear();
       setShowDeleteConfirm(false);
       setDeleteNotice('Account permanently deleted. All local and cloud records have been erased.');
       setTimeout(() => {
@@ -117,10 +114,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
       }, 1000);
     } catch (err) {
       console.warn('Account erasure notice:', err);
-      try {
-        localStorage.clear();
-        sessionStorage.clear();
-      } catch {}
+      safeLocalStorage.clear();
+      safeSessionStorage.clear();
       window.location.reload();
     }
   };
@@ -543,7 +538,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
                       type="button"
                       onClick={async () => {
                         await logout();
-                        localStorage.removeItem('liddy_user_session');
+                        safeLocalStorage.removeItem('liddy_user_session');
                         window.dispatchEvent(new Event('storage'));
                       }}
                       className="px-3.5 py-2 border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 text-xs font-bold text-neutral-700 dark:text-neutral-300 rounded-xl transition-colors cursor-pointer"

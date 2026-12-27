@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { generateSecureId } from '../utils/security';
+import { safeLocalStorage, safeSessionStorage } from '../utils/safeStorage';
 import {
   Transaction,
   Goal,
@@ -52,6 +53,7 @@ import {
 import { fetchGeoCurrencyState } from '../services/geminiService';
 import { parsePathToWindow, parseRegionFromPath, windowToPath } from '../utils/router';
 import { forceResetBodyScrollLock } from '../utils/scrollLock';
+import { fetchWithRetry } from '../utils/fetchWithRetry';
 
 export interface LiddyUser {
   uid?: string;
@@ -65,6 +67,32 @@ export type ThemeMode = 'system' | 'light' | 'dark';
 export type CurrencyPlacement = 'after' | 'before';
 
 export const PLATFORM_OWNER_EMAIL = 'rupk03793@gmail.com';
+
+const publicConfigInflight = new Map<string, Promise<any>>();
+const publicConfigCache = new Map<string, { data: any; expiresAt: number }>();
+
+function fetchPublicConfigCached(url: string, ttlMs = 30_000): Promise<any> {
+  const cached = publicConfigCache.get(url);
+  if (cached && cached.expiresAt > Date.now()) {
+    return Promise.resolve(cached.data);
+  }
+  const existing = publicConfigInflight.get(url);
+  if (existing) return existing;
+  const req = fetch(url)
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      if (data !== null) {
+        publicConfigCache.set(url, { data, expiresAt: Date.now() + ttlMs });
+      }
+      return data;
+    })
+    .catch(() => null)
+    .finally(() => {
+      publicConfigInflight.delete(url);
+    });
+  publicConfigInflight.set(url, req);
+  return req;
+}
 
 interface FinMindContextType extends AppState {
   currentUser: LiddyUser | null;
@@ -330,7 +358,7 @@ function normalizeBrokerName(
 export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<LiddyUser | null>(() => {
     try {
-      const saved = localStorage.getItem('liddy_user_session');
+      const saved = safeLocalStorage.getItem('liddy_user_session');
       return saved ? JSON.parse(saved) : null;
     } catch {
       return null;
@@ -340,7 +368,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [isAdminDocVerified, setIsAdminDocVerified] = useState(false);
   const [accountAccessStatus, setAccountAccessStatus] = useState<UserAccessStatus>(() => {
     try {
-      const saved = localStorage.getItem('liddy_account_blocked_state');
+      const saved = safeLocalStorage.getItem('liddy_account_blocked_state');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (parsed?.status === 'blocked') return 'blocked';
@@ -350,7 +378,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   });
   const [accountAccessReason, setAccountAccessReason] = useState<string>(() => {
     try {
-      const saved = localStorage.getItem('liddy_account_blocked_state');
+      const saved = safeLocalStorage.getItem('liddy_account_blocked_state');
       if (saved) {
         const parsed = JSON.parse(saved);
         return String(parsed?.reason || '');
@@ -368,14 +396,14 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Plan & Monetization Preferences
   const [planExpiresAt, setPlanExpiresAtState] = useState<string | null>(() => {
     try {
-      return localStorage.getItem('liddy_plan_expires_at') || null;
+      return safeLocalStorage.getItem('liddy_plan_expires_at') || null;
     } catch {
       return null;
     }
   });
   const [planTier, setPlanTierState] = useState<PlanTier>(() => {
-    const saved = localStorage.getItem('liddy_plan_tier');
-    const exp = localStorage.getItem('liddy_plan_expires_at');
+    const saved = safeLocalStorage.getItem('liddy_plan_tier');
+    const exp = safeLocalStorage.getItem('liddy_plan_expires_at');
     if (saved === 'enterprise') return 'enterprise';
     if (saved === 'pro' || saved === 'team') {
       if (exp && Date.now() >= Date.parse(exp)) return 'free';
@@ -385,15 +413,15 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   });
   const serverEntitlementRef = useRef<{ planTier: PlanTier; adFree: boolean; planExpiresAt: string | null } | null>(null);
   const [adFree, setAdFreeState] = useState<boolean>(() => {
-    return localStorage.getItem('liddy_ad_free') === 'true';
+    return safeLocalStorage.getItem('liddy_ad_free') === 'true';
   });
   const [organizationId, setOrganizationIdState] = useState<string>(() => {
-    return localStorage.getItem('liddy_org_id') || '';
+    return safeLocalStorage.getItem('liddy_org_id') || '';
   });
   const [organizations, setOrganizations] = useState<OrganizationRecord[]>([]);
   const [payments, setPayments] = useState<HyperswitchPaymentRecord[]>(() => {
     try {
-      const saved = localStorage.getItem('liddy_gateway_payments');
+      const saved = safeLocalStorage.getItem('liddy_gateway_payments');
       return saved ? JSON.parse(saved) : [];
     } catch {
       return [];
@@ -403,7 +431,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Settings: Theme & Accessibility
   const [themeMode, setThemeModeState] = useState<ThemeMode>(() => {
     try {
-      const saved = localStorage.getItem('liddy_theme_mode');
+      const saved = safeLocalStorage.getItem('liddy_theme_mode');
       return saved === 'dark' || saved === 'light' ? saved : 'light';
     } catch {
       return 'light';
@@ -411,11 +439,11 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   });
 
   const [highContrast, setHighContrastState] = useState<boolean>(() => {
-    return localStorage.getItem('liddy_high_contrast') === 'true';
+    return safeLocalStorage.getItem('liddy_high_contrast') === 'true';
   });
 
   const [reducedMotion, setReducedMotionState] = useState<boolean>(() => {
-    return localStorage.getItem('liddy_reduced_motion') === 'true';
+    return safeLocalStorage.getItem('liddy_reduced_motion') === 'true';
   });
 
   // Settings: Region & Currency (Live IP Geo + Real FX Rates)
@@ -423,7 +451,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     try {
       const pathRegion = parseRegionFromPath(window.location.pathname);
       if (pathRegion) return pathRegion;
-      const saved = localStorage.getItem('liddy_payment_region');
+      const saved = safeLocalStorage.getItem('liddy_payment_region');
       if (saved === 'IN' || saved === 'INTL') return saved;
       const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
       if (/kolkata|calcutta|india/i.test(tz)) return 'IN';
@@ -433,7 +461,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const [geoCurrency, setGeoCurrency] = useState<GeoCurrencyState>(() => {
     try {
-      const cached = localStorage.getItem('liddy_geo_currency_cache');
+      const cached = safeLocalStorage.getItem('liddy_geo_currency_cache');
       if (cached) {
         const parsed = JSON.parse(cached);
         const rateNum = Number(parsed?.usdToLocalRate ?? parsed?.fxRateFromUsd);
@@ -499,7 +527,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPaymentRegionState(region);
       if (persist) {
         try {
-          localStorage.setItem('liddy_payment_region', region);
+          safeLocalStorage.setItem('liddy_payment_region', region);
         } catch {}
       }
       syncBrowserUrlForRegion(region);
@@ -508,10 +536,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const [currencySymbol, setCurrencySymbolState] = useState<string>(() => {
-    const saved = localStorage.getItem('liddy_currency_symbol');
+    const saved = safeLocalStorage.getItem('liddy_currency_symbol');
     if (saved) return saved;
     try {
-      const cached = localStorage.getItem('liddy_geo_currency_cache');
+      const cached = safeLocalStorage.getItem('liddy_geo_currency_cache');
       if (cached) {
         const parsed = JSON.parse(cached);
         if (parsed?.currencySymbol) return String(parsed.currencySymbol);
@@ -532,7 +560,15 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       } catch {}
       if (forceApplyCurrency) {
         try {
-          localStorage.removeItem('liddy_currency_manual');
+          safeLocalStorage.removeItem('liddy_currency_manual');
+        } catch {}
+      }
+      if (!forceApplyCurrency) {
+        try {
+          const cachedTs = Number(safeLocalStorage.getItem('liddy_geo_currency_cache_ts') || '0');
+          if (cachedTs > 0 && Date.now() - cachedTs < 15 * 60 * 1000 && geoCurrencyRef.current?.currencyCode) {
+            return geoCurrencyRef.current;
+          }
         } catch {}
       }
       const liveGeo = await fetchGeoCurrencyState(tz);
@@ -541,13 +577,14 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       setGeoCurrency(liveGeo);
       try {
-        localStorage.setItem('liddy_geo_currency_cache', JSON.stringify(liveGeo));
+        safeLocalStorage.setItem('liddy_geo_currency_cache', JSON.stringify(liveGeo));
+        safeLocalStorage.setItem('liddy_geo_currency_cache_ts', String(Date.now()));
       } catch {}
 
       const hasManualCurrency = (() => {
         if (forceApplyCurrency) return false;
         try {
-          return localStorage.getItem('liddy_currency_manual') === 'true';
+          return safeLocalStorage.getItem('liddy_currency_manual') === 'true';
         } catch {
           return false;
         }
@@ -556,7 +593,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!hasManualCurrency && liveGeo.currencySymbol) {
         setCurrencySymbolState(liveGeo.currencySymbol);
         try {
-          localStorage.setItem('liddy_currency_symbol', liveGeo.currencySymbol);
+          safeLocalStorage.setItem('liddy_currency_symbol', liveGeo.currencySymbol);
         } catch {}
       }
 
@@ -585,18 +622,18 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [refreshGeoCurrency, syncBrowserUrlForRegion]);
 
   const [currencyPlacement, setCurrencyPlacementState] = useState<CurrencyPlacement>(() => {
-    return (localStorage.getItem('liddy_currency_placement') as CurrencyPlacement) || 'before';
+    return (safeLocalStorage.getItem('liddy_currency_placement') as CurrencyPlacement) || 'before';
   });
 
   // Language & Localization
   const [currentLanguage, setCurrentLanguageState] = useState<string>(() => {
-    return localStorage.getItem('liddy_language') || 'en';
+    return safeLocalStorage.getItem('liddy_language') || 'en';
   });
 
   // Ledger state: strictly zero baseline until real transactions/invoices/goals are created
   const [transactions, setTransactions] = useState<Transaction[]>(() => {
     try {
-      const saved = localStorage.getItem('finmind_transactions');
+      const saved = safeLocalStorage.getItem('finmind_transactions');
       if (saved) {
         const parsed: Transaction[] = JSON.parse(saved);
         if (Array.isArray(parsed)) {
@@ -611,7 +648,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const [invoices, setInvoices] = useState<Invoice[]>(() => {
     try {
-      const saved = localStorage.getItem('finmind_invoices');
+      const saved = safeLocalStorage.getItem('finmind_invoices');
       if (saved) {
         const parsed: Invoice[] = JSON.parse(saved);
         if (Array.isArray(parsed)) {
@@ -626,7 +663,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const [goals, setGoals] = useState<Goal[]>(() => {
     try {
-      const saved = localStorage.getItem('finmind_goals');
+      const saved = safeLocalStorage.getItem('finmind_goals');
       return saved ? JSON.parse(saved) : [];
     } catch {
       return [];
@@ -635,7 +672,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const [watchlist, setWatchlist] = useState<string[]>(() => {
     try {
-      const saved = localStorage.getItem('finmind_watchlist');
+      const saved = safeLocalStorage.getItem('finmind_watchlist');
       return saved ? JSON.parse(saved) : DEFAULT_WATCHLIST;
     } catch {
       return DEFAULT_WATCHLIST;
@@ -644,7 +681,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const [stockPortfolio, setStockPortfolio] = useState<StockPortfolioState>(() => {
     try {
-      const saved = localStorage.getItem('liddy_stock_portfolio');
+      const saved = safeLocalStorage.getItem('liddy_stock_portfolio');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (parsed && typeof parsed.brokerName === 'string') {
@@ -673,7 +710,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const [payoutConfig, setPayoutConfig] = useState<MerchantPayoutConfig>(() => {
     try {
-      const saved = localStorage.getItem('liddy_payout_public_config');
+      const saved = safeLocalStorage.getItem('liddy_payout_public_config');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (parsed && typeof parsed === 'object') {
@@ -753,7 +790,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const [adsenseConfig, setAdsenseConfig] = useState<AdSenseConfig>(() => {
     try {
-      const saved = localStorage.getItem('liddy_adsense_public_config');
+      const saved = safeLocalStorage.getItem('liddy_adsense_public_config');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (parsed && typeof parsed === 'object') {
@@ -915,10 +952,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setPlanTierState(resolvedTier);
         setPlanExpiresAtState(resolvedExp);
         setAdFreeState(resolvedAdFree);
-        localStorage.setItem('liddy_plan_tier', resolvedTier);
-        if (resolvedExp) localStorage.setItem('liddy_plan_expires_at', resolvedExp);
-        else localStorage.removeItem('liddy_plan_expires_at');
-        localStorage.setItem('liddy_ad_free', resolvedAdFree ? 'true' : 'false');
+        safeLocalStorage.setItem('liddy_plan_tier', resolvedTier);
+        if (resolvedExp) safeLocalStorage.setItem('liddy_plan_expires_at', resolvedExp);
+        else safeLocalStorage.removeItem('liddy_plan_expires_at');
+        safeLocalStorage.setItem('liddy_ad_free', resolvedAdFree ? 'true' : 'false');
       }
     } catch {}
   }, []);
@@ -935,10 +972,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPlanTierState(normalizedTier);
       setPlanExpiresAtState(nextExpiry);
       setAdFreeState(nextAdFree);
-      localStorage.setItem('liddy_plan_tier', normalizedTier);
-      if (nextExpiry) localStorage.setItem('liddy_plan_expires_at', nextExpiry);
-      else localStorage.removeItem('liddy_plan_expires_at');
-      localStorage.setItem('liddy_ad_free', nextAdFree ? 'true' : 'false');
+      safeLocalStorage.setItem('liddy_plan_tier', normalizedTier);
+      if (nextExpiry) safeLocalStorage.setItem('liddy_plan_expires_at', nextExpiry);
+      else safeLocalStorage.removeItem('liddy_plan_expires_at');
+      safeLocalStorage.setItem('liddy_ad_free', nextAdFree ? 'true' : 'false');
 
       if (firebaseUid && isAdminUser) {
         await syncPreferencesToCloud(firebaseUid, {
@@ -980,7 +1017,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPayments((prev) => {
         const next = [normalized, ...prev.filter((p) => p.paymentId !== safeId)].slice(0, 100);
         try {
-          localStorage.setItem('liddy_gateway_payments', JSON.stringify(next));
+          safeLocalStorage.setItem('liddy_gateway_payments', JSON.stringify(next));
         } catch {}
         return next;
       });
@@ -1028,10 +1065,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setPlanTierState(normalized.planTier);
         setPlanExpiresAtState(nextExpiry);
         setAdFreeState(nextAdFree);
-        localStorage.setItem('liddy_plan_tier', normalized.planTier);
-        if (nextExpiry) localStorage.setItem('liddy_plan_expires_at', nextExpiry);
-        else localStorage.removeItem('liddy_plan_expires_at');
-        localStorage.setItem('liddy_ad_free', nextAdFree ? 'true' : 'false');
+        safeLocalStorage.setItem('liddy_plan_tier', normalized.planTier);
+        if (nextExpiry) safeLocalStorage.setItem('liddy_plan_expires_at', nextExpiry);
+        else safeLocalStorage.removeItem('liddy_plan_expires_at');
+        safeLocalStorage.setItem('liddy_ad_free', nextAdFree ? 'true' : 'false');
         if (firebaseUid && isAdminUser) {
           await syncPreferencesToCloud(firebaseUid, {
             planTier: normalized.planTier,
@@ -1126,10 +1163,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       let localSaved = false;
       try {
-        const savedRaw = localStorage.getItem('liddy_ideation_boards');
+        const savedRaw = safeLocalStorage.getItem('liddy_ideation_boards');
         const list: IdeationBoardRecord[] = savedRaw ? JSON.parse(savedRaw) : [];
         const updated = [normalized, ...list.filter((b) => b.boardId !== safeId)].slice(0, 25);
-        localStorage.setItem('liddy_ideation_boards', JSON.stringify(updated));
+        safeLocalStorage.setItem('liddy_ideation_boards', JSON.stringify(updated));
         localSaved = true;
       } catch {}
 
@@ -1173,7 +1210,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const loadIdeationBoards = useCallback(async (): Promise<IdeationBoardRecord[]> => {
     let localBoards: IdeationBoardRecord[] = [];
     try {
-      const savedRaw = localStorage.getItem('liddy_ideation_boards');
+      const savedRaw = safeLocalStorage.getItem('liddy_ideation_boards');
       if (savedRaw) localBoards = JSON.parse(savedRaw);
     } catch {}
 
@@ -1208,10 +1245,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const deleteIdeationBoard = useCallback(async (boardId: string) => {
     const safeId = sanitizeDocId(boardId);
     try {
-      const savedRaw = localStorage.getItem('liddy_ideation_boards');
+      const savedRaw = safeLocalStorage.getItem('liddy_ideation_boards');
       if (savedRaw) {
         const list: IdeationBoardRecord[] = JSON.parse(savedRaw);
-        localStorage.setItem(
+        safeLocalStorage.setItem(
           'liddy_ideation_boards',
           JSON.stringify(list.filter((b) => b.boardId !== boardId && sanitizeDocId(b.boardId) !== safeId))
         );
@@ -1364,7 +1401,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const clearAccountAccessNotice = useCallback(() => {
     setAccountAccessStatus('active');
     setAccountAccessReason('');
-    localStorage.removeItem('liddy_account_blocked_state');
+    safeLocalStorage.removeItem('liddy_account_blocked_state');
   }, []);
 
   const fetchAdminUserAccess = useCallback(async (): Promise<UserAccessRecord[]> => {
@@ -1676,7 +1713,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setThemeModeState(mode);
         applyImmediateThemeClass(mode);
         try {
-          localStorage.setItem('liddy_theme_mode', mode);
+          safeLocalStorage.setItem('liddy_theme_mode', mode);
         } catch {}
         if (firebaseUid) syncPreferencesToCloud(firebaseUid, { themeMode: mode });
       };
@@ -1747,32 +1784,32 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const setHighContrast = (val: boolean) => {
     setHighContrastState(val);
-    localStorage.setItem('liddy_high_contrast', val ? 'true' : 'false');
+    safeLocalStorage.setItem('liddy_high_contrast', val ? 'true' : 'false');
   };
 
   const setReducedMotion = (val: boolean) => {
     setReducedMotionState(val);
-    localStorage.setItem('liddy_reduced_motion', val ? 'true' : 'false');
+    safeLocalStorage.setItem('liddy_reduced_motion', val ? 'true' : 'false');
   };
 
   const setCurrencySymbol = (sym: string) => {
     setCurrencySymbolState(sym);
-    localStorage.setItem('liddy_currency_symbol', sym);
+    safeLocalStorage.setItem('liddy_currency_symbol', sym);
     try {
-      localStorage.setItem('liddy_currency_manual', 'true');
+      safeLocalStorage.setItem('liddy_currency_manual', 'true');
     } catch {}
     if (firebaseUid) syncPreferencesToCloud(firebaseUid, { currencySymbol: sym });
   };
 
   const setCurrencyPlacement = (placement: CurrencyPlacement) => {
     setCurrencyPlacementState(placement);
-    localStorage.setItem('liddy_currency_placement', placement);
+    safeLocalStorage.setItem('liddy_currency_placement', placement);
     if (firebaseUid) syncPreferencesToCloud(firebaseUid, { currencyPlacement: placement });
   };
 
   const setLanguage = (code: string) => {
     setCurrentLanguageState(code);
-    localStorage.setItem('liddy_language', code);
+    safeLocalStorage.setItem('liddy_language', code);
     triggerGlobalTranslation(code);
     const targetLang = SUPPORTED_LANGUAGES.find(l => l.code === code);
     document.documentElement.dir = targetLang?.dir || 'ltr';
@@ -1798,11 +1835,17 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
 
     if (themeMode === 'system') {
-      const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-      applyTheme(mediaQuery.matches);
-      const listener = (e: MediaQueryListEvent) => applyTheme(e.matches);
-      mediaQuery.addEventListener('change', listener);
-      return () => mediaQuery.removeEventListener('change', listener);
+      if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+        applyTheme(mediaQuery.matches);
+        const listener = (e: MediaQueryListEvent) => applyTheme(e.matches);
+        if (typeof mediaQuery.addEventListener === 'function') {
+          mediaQuery.addEventListener('change', listener);
+          return () => mediaQuery.removeEventListener('change', listener);
+        }
+      } else {
+        applyTheme(false);
+      }
     } else {
       applyTheme(themeMode === 'dark');
     }
@@ -1847,8 +1890,8 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setIsAuthModalOpen(false);
         setAccountAccessStatus('blocked');
         setAccountAccessReason(finalReason);
-        localStorage.removeItem('liddy_user_session');
-        localStorage.setItem(
+        safeLocalStorage.removeItem('liddy_user_session');
+        safeLocalStorage.setItem(
           'liddy_account_blocked_state',
           JSON.stringify({ status: 'blocked', reason: finalReason })
         );
@@ -1879,7 +1922,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setAccountAccessReason(finalReason);
           setAuthModalReason(finalReason);
           setIsAuthModalOpen(true);
-          localStorage.removeItem('liddy_user_session');
+          safeLocalStorage.removeItem('liddy_user_session');
           window.dispatchEvent(new CustomEvent('liddy_auth_change', { detail: null }));
         }
       }
@@ -1893,7 +1936,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (firebaseUser) {
         try {
           const idToken = await firebaseUser.getIdToken();
-          const resp = await fetch('/api/access/status', {
+          const resp = await fetchWithRetry('/api/access/status', {
             headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
           });
           if (resp.ok) {
@@ -1920,8 +1963,8 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setFirebaseUid(firebaseUser.uid);
         setAccountAccessStatus('active');
         setAccountAccessReason('');
-        localStorage.removeItem('liddy_account_blocked_state');
-        localStorage.setItem('liddy_user_session', JSON.stringify(mappedUser));
+        safeLocalStorage.removeItem('liddy_account_blocked_state');
+        safeLocalStorage.setItem('liddy_user_session', JSON.stringify(mappedUser));
         setIsAuthModalOpen(false);
       } else {
         setFirebaseUid(null);
@@ -1958,7 +2001,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const params = new URLSearchParams();
         if (firebaseUid) params.set('uid', firebaseUid);
         if (email) params.set('email', email);
-        const resp = await fetch(`/api/access/status?${params.toString()}`, {
+        const resp = await fetchWithRetry(`/api/access/status?${params.toString()}`, {
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         });
         if (resp.ok) {
@@ -2077,25 +2120,25 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const d = snap.data();
         if (Array.isArray(d.watchlist)) {
           setWatchlist(d.watchlist);
-          localStorage.setItem('finmind_watchlist', JSON.stringify(d.watchlist));
+          safeLocalStorage.setItem('finmind_watchlist', JSON.stringify(d.watchlist));
         }
         if (typeof d.currencySymbol === 'string') {
           setCurrencySymbolState(d.currencySymbol);
-          localStorage.setItem('liddy_currency_symbol', d.currencySymbol);
+          safeLocalStorage.setItem('liddy_currency_symbol', d.currencySymbol);
         }
         if (d.currencyPlacement === 'before' || d.currencyPlacement === 'after') {
           setCurrencyPlacementState(d.currencyPlacement);
-          localStorage.setItem('liddy_currency_placement', d.currencyPlacement);
+          safeLocalStorage.setItem('liddy_currency_placement', d.currencyPlacement);
         }
         if (d.themeMode === 'light' || d.themeMode === 'dark') {
           setThemeModeState(d.themeMode);
           try {
-            localStorage.setItem('liddy_theme_mode', d.themeMode);
+            safeLocalStorage.setItem('liddy_theme_mode', d.themeMode);
           } catch {}
         }
         if (typeof d.currentLanguage === 'string') {
           setCurrentLanguageState(d.currentLanguage);
-          localStorage.setItem('liddy_language', d.currentLanguage);
+          safeLocalStorage.setItem('liddy_language', d.currentLanguage);
         }
         const serverEnt = serverEntitlementRef.current;
         if (serverEnt && serverEnt.planTier !== 'free') {
@@ -2104,10 +2147,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const expiryStr = typeof d.planExpiresAt === 'string' && d.planExpiresAt ? d.planExpiresAt : null;
         if (expiryStr) {
           setPlanExpiresAtState(expiryStr);
-          localStorage.setItem('liddy_plan_expires_at', expiryStr);
+          safeLocalStorage.setItem('liddy_plan_expires_at', expiryStr);
         } else {
           setPlanExpiresAtState(null);
-          localStorage.removeItem('liddy_plan_expires_at');
+          safeLocalStorage.removeItem('liddy_plan_expires_at');
         }
         if (d.planTier === 'free' || d.planTier === 'pro' || d.planTier === 'enterprise' || d.planTier === 'team') {
           let resolvedTier: PlanTier = d.planTier === 'team' ? 'pro' : d.planTier;
@@ -2115,15 +2158,15 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
             resolvedTier = 'free';
           }
           setPlanTierState(resolvedTier);
-          localStorage.setItem('liddy_plan_tier', resolvedTier);
+          safeLocalStorage.setItem('liddy_plan_tier', resolvedTier);
         }
         if (typeof d.adFree === 'boolean') {
           setAdFreeState(d.adFree);
-          localStorage.setItem('liddy_ad_free', d.adFree ? 'true' : 'false');
+          safeLocalStorage.setItem('liddy_ad_free', d.adFree ? 'true' : 'false');
         }
         if (typeof d.organizationId === 'string') {
           setOrganizationIdState(d.organizationId);
-          localStorage.setItem('liddy_org_id', d.organizationId);
+          safeLocalStorage.setItem('liddy_org_id', d.organizationId);
         }
       },
       (error) => {
@@ -2250,7 +2293,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           updatedAt: d.updatedAt?.toDate ? d.updatedAt.toDate().toISOString() : new Date().toISOString(),
         };
         setStockPortfolio(synced);
-        localStorage.setItem('liddy_stock_portfolio', JSON.stringify(synced));
+        safeLocalStorage.setItem('liddy_stock_portfolio', JSON.stringify(synced));
       },
       (error) => {
         try {
@@ -2284,7 +2327,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           ...syncedPublic,
         }));
         try {
-          localStorage.setItem('liddy_payout_public_config', JSON.stringify(syncedPublic));
+          safeLocalStorage.setItem('liddy_payout_public_config', JSON.stringify(syncedPublic));
         } catch {}
       },
       () => {}
@@ -2344,8 +2387,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Admin-only full bank, Razorpay, PayPal and Notification config sync
   useEffect(() => {
     if (!firebaseUid || !isAdminUser) {
-      fetch('/api/payments/payout-config/public')
-        .then((r) => (r.ok ? r.json() : null))
+      fetchPublicConfigCached('/api/payments/payout-config/public')
         .then((data) => {
           if (data && (data.upiId || data.payeeName || data.paypalClientId || data.razorpayKeyId)) {
             setPayoutConfig((prev) => ({
@@ -2367,8 +2409,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         })
         .catch(() => {});
-      fetch('/api/notifications/config/public')
-        .then((r) => (r.ok ? r.json() : null))
+      fetchPublicConfigCached('/api/notifications/config/public')
         .then((data) => {
           if (data && typeof data === 'object') {
             setNotificationsConfig((prev) => ({
@@ -2381,8 +2422,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         })
         .catch(() => {});
-      fetch('/api/ai/image-config/public')
-        .then((r) => (r.ok ? r.json() : null))
+      fetchPublicConfigCached('/api/ai/image-config/public')
         .then((data) => {
           if (data && typeof data === 'object') {
             setAiImageConfig((prev) => ({
@@ -2392,8 +2432,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         })
         .catch(() => {});
-      fetch('/api/adsense/config/public')
-        .then((r) => (r.ok ? r.json() : null))
+      fetchPublicConfigCached('/api/adsense/config/public')
         .then((data) => {
           if (data && typeof data === 'object') {
             const pubCfg: AdSenseConfig = {
@@ -2406,7 +2445,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
             };
             setAdsenseConfig(pubCfg);
             try {
-              localStorage.setItem('liddy_adsense_public_config', JSON.stringify(pubCfg));
+              safeLocalStorage.setItem('liddy_adsense_public_config', JSON.stringify(pubCfg));
             } catch {}
           }
         })
@@ -2426,7 +2465,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
           };
           setAdsenseConfig(pubCfg);
           try {
-            localStorage.setItem('liddy_adsense_public_config', JSON.stringify(pubCfg));
+            safeLocalStorage.setItem('liddy_adsense_public_config', JSON.stringify(pubCfg));
           } catch {}
         },
         () => {}
@@ -2601,7 +2640,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
         setAdsenseConfig(cfg);
         try {
-          localStorage.setItem('liddy_adsense_public_config', JSON.stringify(cfg));
+          safeLocalStorage.setItem('liddy_adsense_public_config', JSON.stringify(cfg));
         } catch {}
         const headers = await getAdminAuthHeaders();
         fetch('/api/adsense/config', {
@@ -2640,7 +2679,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (e?.detail !== undefined) {
         setCurrentUser(e.detail);
       } else {
-        const saved = localStorage.getItem('liddy_user_session');
+        const saved = safeLocalStorage.getItem('liddy_user_session');
         setCurrentUser(saved ? JSON.parse(saved) : null);
       }
     };
@@ -2654,7 +2693,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const [engagementCount, setEngagementCount] = useState<number>(() => {
     try {
-      const stored = localStorage.getItem('liddy_engagement_count');
+      const stored = safeLocalStorage.getItem('liddy_engagement_count');
       return stored ? parseInt(stored, 10) || 0 : 0;
     } catch {
       return 0;
@@ -2673,10 +2712,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (!user.isGuest) {
       setAccountAccessStatus('active');
       setAccountAccessReason('');
-      localStorage.removeItem('liddy_account_blocked_state');
+      safeLocalStorage.removeItem('liddy_account_blocked_state');
     }
     setCurrentUser(user);
-    localStorage.setItem('liddy_user_session', JSON.stringify(user));
+    safeLocalStorage.setItem('liddy_user_session', JSON.stringify(user));
     setIsAuthModalOpen(false);
     unlockScrollSafely();
     window.dispatchEvent(new CustomEvent('liddy_auth_change', { detail: user }));
@@ -2689,7 +2728,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setCurrentUser(null);
     setIsAdminDocVerified(false);
     setIsUpgradeModalOpen(false);
-    localStorage.removeItem('liddy_user_session');
+    safeLocalStorage.removeItem('liddy_user_session');
     unlockScrollSafely();
     window.dispatchEvent(new CustomEvent('liddy_auth_change', { detail: null }));
   }, []);
@@ -2727,7 +2766,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
     const userKey = sanitizeDocId(currentUser.uid || currentUser.email || 'member');
     try {
-      const stored = parseInt(localStorage.getItem(`liddy_free_actions_${userKey}`) || '0', 10);
+      const stored = parseInt(safeLocalStorage.getItem(`liddy_free_actions_${userKey}`) || '0', 10);
       setFreeTierActionCount(!isNaN(stored) && stored > 0 ? stored : 0);
     } catch {
       setFreeTierActionCount(0);
@@ -2754,9 +2793,9 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setPlanTierState('free');
         setPlanExpiresAtState(null);
         setAdFreeState(false);
-        localStorage.setItem('liddy_plan_tier', 'free');
-        localStorage.removeItem('liddy_plan_expires_at');
-        localStorage.setItem('liddy_ad_free', 'false');
+        safeLocalStorage.setItem('liddy_plan_tier', 'free');
+        safeLocalStorage.removeItem('liddy_plan_expires_at');
+        safeLocalStorage.setItem('liddy_ad_free', 'false');
         if (firebaseUid && isAdminUser) {
           void syncPreferencesToCloud(firebaseUid, { planTier: 'free', planExpiresAt: '', adFree: false });
         }
@@ -2769,13 +2808,13 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const getGuestSessionStart = useCallback((): number => {
     try {
-      const stored = localStorage.getItem('liddy_guest_session_start');
+      const stored = safeLocalStorage.getItem('liddy_guest_session_start');
       if (stored) {
         const parsed = parseInt(stored, 10);
         if (!isNaN(parsed) && parsed > 0) return parsed;
       }
       const now = Date.now();
-      localStorage.setItem('liddy_guest_session_start', now.toString());
+      safeLocalStorage.setItem('liddy_guest_session_start', now.toString());
       return now;
     } catch {
       return Date.now();
@@ -2793,7 +2832,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [remainingGuestMinutes, setRemainingGuestMinutes] = useState<number>(30);
   const [guestTimeExpired, setGuestTimeExpired] = useState<boolean>(() => {
     try {
-      const stored = localStorage.getItem('liddy_guest_session_start');
+      const stored = safeLocalStorage.getItem('liddy_guest_session_start');
       if (!stored) return false;
       const parsed = parseInt(stored, 10);
       return !isNaN(parsed) && Date.now() - parsed >= GUEST_TRIAL_DURATION_MS;
@@ -2832,9 +2871,9 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const expiredNow = isGuestTrialExpired();
       let nextCount = engagementCount + 1;
       try {
-        const stored = parseInt(localStorage.getItem('liddy_engagement_count') || String(engagementCount), 10);
+        const stored = parseInt(safeLocalStorage.getItem('liddy_engagement_count') || String(engagementCount), 10);
         if (!isNaN(stored)) nextCount = Math.max(nextCount, stored + 1);
-        localStorage.setItem('liddy_engagement_count', nextCount.toString());
+        safeLocalStorage.setItem('liddy_engagement_count', nextCount.toString());
       } catch {}
       setEngagementCount(nextCount);
 
@@ -2863,7 +2902,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const userKey = sanitizeDocId(currentUser.uid || currentUser.email || 'member');
     let currentStored = freeTierActionCount;
     try {
-      const stored = parseInt(localStorage.getItem(`liddy_free_actions_${userKey}`) || String(freeTierActionCount), 10);
+      const stored = parseInt(safeLocalStorage.getItem(`liddy_free_actions_${userKey}`) || String(freeTierActionCount), 10);
       if (!isNaN(stored)) currentStored = Math.max(currentStored, stored);
     } catch {}
 
@@ -2878,7 +2917,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const nextFreeCount = currentStored + 1;
     try {
-      localStorage.setItem(`liddy_free_actions_${userKey}`, nextFreeCount.toString());
+      safeLocalStorage.setItem(`liddy_free_actions_${userKey}`, nextFreeCount.toString());
     } catch {}
     setFreeTierActionCount(nextFreeCount);
     return true;
@@ -2897,14 +2936,14 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const userKey = sanitizeDocId(currentUser.uid || currentUser.email || 'member');
     let currentStored = freeTierActionCount;
     try {
-      const stored = parseInt(localStorage.getItem(`liddy_free_actions_${userKey}`) || String(freeTierActionCount), 10);
+      const stored = parseInt(safeLocalStorage.getItem(`liddy_free_actions_${userKey}`) || String(freeTierActionCount), 10);
       if (!isNaN(stored)) currentStored = Math.max(currentStored, stored);
     } catch {}
 
     const isPostLimit = currentStored >= FREE_PAYMENT_PROMPT_THRESHOLD;
     const nextFreeCount = currentStored + 1;
     try {
-      localStorage.setItem(`liddy_free_actions_${userKey}`, nextFreeCount.toString());
+      safeLocalStorage.setItem(`liddy_free_actions_${userKey}`, nextFreeCount.toString());
     } catch {}
     setFreeTierActionCount(nextFreeCount);
 
@@ -2924,19 +2963,19 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   useEffect(() => {
-    localStorage.setItem('finmind_transactions', JSON.stringify(transactions));
+    safeLocalStorage.setItem('finmind_transactions', JSON.stringify(transactions));
   }, [transactions]);
 
   useEffect(() => {
-    localStorage.setItem('finmind_invoices', JSON.stringify(invoices));
+    safeLocalStorage.setItem('finmind_invoices', JSON.stringify(invoices));
   }, [invoices]);
 
   useEffect(() => {
-    localStorage.setItem('finmind_goals', JSON.stringify(goals));
+    safeLocalStorage.setItem('finmind_goals', JSON.stringify(goals));
   }, [goals]);
 
   useEffect(() => {
-    localStorage.setItem('finmind_watchlist', JSON.stringify(watchlist));
+    safeLocalStorage.setItem('finmind_watchlist', JSON.stringify(watchlist));
   }, [watchlist]);
 
   const formatAmount = useCallback((amount: number) => {
@@ -3095,7 +3134,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const clearAllTransactions = () => {
     const toDelete = [...transactions];
     setTransactions([]);
-    localStorage.setItem('finmind_transactions', JSON.stringify([]));
+    safeLocalStorage.setItem('finmind_transactions', JSON.stringify([]));
 
     if (firebaseUid && toDelete.length > 0) {
       const batch = writeBatch(db);
@@ -3115,8 +3154,8 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const invCopy = [...invoices];
     setTransactions([]);
     setInvoices([]);
-    localStorage.setItem('finmind_transactions', JSON.stringify([]));
-    localStorage.setItem('finmind_invoices', JSON.stringify([]));
+    safeLocalStorage.setItem('finmind_transactions', JSON.stringify([]));
+    safeLocalStorage.setItem('finmind_invoices', JSON.stringify([]));
 
     if (firebaseUid && (txCopy.length > 0 || invCopy.length > 0)) {
       const batch = writeBatch(db);
@@ -3148,12 +3187,8 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
       batch.commit().catch(() => {});
     }
 
-    try {
-      localStorage.clear();
-      sessionStorage.clear();
-    } catch (e) {
-      console.warn('Storage clear error', e);
-    }
+    safeLocalStorage.clear();
+    safeSessionStorage.clear();
     unlockScrollSafely();
     window.dispatchEvent(new CustomEvent('liddy_auth_change', { detail: null }));
   }, [firebaseUid]);
@@ -3336,10 +3371,10 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     if (pendingPaypalCapture.invoiceId === 'draft-preview') {
       try {
-        const rawDraft = sessionStorage.getItem('liddy_pending_paypal_draft');
+        const rawDraft = safeSessionStorage.getItem('liddy_pending_paypal_draft');
         if (rawDraft) {
           const parsedDraft = JSON.parse(rawDraft) as Invoice;
-          sessionStorage.removeItem('liddy_pending_paypal_draft');
+          safeSessionStorage.removeItem('liddy_pending_paypal_draft');
           const paidAt = new Date().toISOString();
           const saved = addInvoice({
             ...parsedDraft,
@@ -3472,7 +3507,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
     setStockPortfolio(normalized);
     try {
-      localStorage.setItem('liddy_stock_portfolio', JSON.stringify(normalized));
+      safeLocalStorage.setItem('liddy_stock_portfolio', JSON.stringify(normalized));
     } catch {}
 
     if (firebaseUid) {
@@ -3563,7 +3598,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       setPayoutConfig(normalized);
       try {
-        localStorage.setItem(
+        safeLocalStorage.setItem(
           'liddy_payout_public_config',
           JSON.stringify({
             upiId: normalized.upiId,
@@ -3884,7 +3919,7 @@ export const FinMindProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       setAdsenseConfig(normalized);
       try {
-        localStorage.setItem('liddy_adsense_public_config', JSON.stringify(normalized));
+        safeLocalStorage.setItem('liddy_adsense_public_config', JSON.stringify(normalized));
       } catch {}
 
       try {

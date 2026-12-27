@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { acquireBodyScrollLock, forceResetBodyScrollLock } from '../utils/scrollLock';
 import { generateSecureId, getSafeExternalHref } from '../utils/security';
+import { safeLocalStorage } from '../utils/safeStorage';
 import {
   ResponsiveContainer,
   BarChart,
@@ -76,11 +77,12 @@ import {
   exportTableInFormat,
 } from '../utils/universalExporter';
 import { ExportFormat } from '../types';
+import { CATEGORICAL_CHART_PALETTE } from '../utils/chartPalette';
 
 const LOCAL_CHAT_SESSIONS_KEY = 'liddy_chat_sessions_v1';
 const LOCAL_SKILLS_KEY = 'liddy_ai_skills_v1';
 const LOCAL_CONNECTORS_KEY = 'liddy_mcp_connectors_v1';
-const CHART_PALETTE = ['#0F766E', '#2563EB', '#D97706', '#111827', '#4F46E5', '#059669'];
+const CHART_PALETTE = CATEGORICAL_CHART_PALETTE;
 
 const QUICK_AUTOMATIONS = [
   {
@@ -783,7 +785,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
     if (!authenticatedUid) {
       persistedFirestoreIdsRef.current.clear();
       try {
-        const raw = localStorage.getItem(LOCAL_CHAT_SESSIONS_KEY);
+        const raw = safeLocalStorage.getItem(LOCAL_CHAT_SESSIONS_KEY);
         if (raw) {
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed)) {
@@ -859,16 +861,16 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
       persistedConnectorIdsRef.current.clear();
       seededExtensionsUidRef.current = null;
       try {
-        const rawSkills = localStorage.getItem(LOCAL_SKILLS_KEY);
+        const rawSkills = safeLocalStorage.getItem(LOCAL_SKILLS_KEY);
         if (rawSkills) {
           const parsed = JSON.parse(rawSkills);
           if (Array.isArray(parsed) && parsed.length > 0) setAiSkills(parsed);
         } else {
           const defaults = buildDefaultSkills('guest');
           setAiSkills(defaults);
-          localStorage.setItem(LOCAL_SKILLS_KEY, JSON.stringify(defaults));
+          safeLocalStorage.setItem(LOCAL_SKILLS_KEY, JSON.stringify(defaults));
         }
-        const rawConns = localStorage.getItem(LOCAL_CONNECTORS_KEY);
+        const rawConns = safeLocalStorage.getItem(LOCAL_CONNECTORS_KEY);
         if (rawConns) {
           const parsed = JSON.parse(rawConns);
           if (Array.isArray(parsed)) {
@@ -903,12 +905,12 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
             );
             const merged = [...cleaned, ...catalogExtras];
             setMcpConnectors(merged);
-            localStorage.setItem(LOCAL_CONNECTORS_KEY, JSON.stringify(merged));
+            safeLocalStorage.setItem(LOCAL_CONNECTORS_KEY, JSON.stringify(merged));
           }
         } else {
           const defaults = buildDefaultConnectors('guest');
           setMcpConnectors(defaults);
-          localStorage.setItem(LOCAL_CONNECTORS_KEY, JSON.stringify(defaults));
+          safeLocalStorage.setItem(LOCAL_CONNECTORS_KEY, JSON.stringify(defaults));
         }
       } catch {
         // Ignore storage errors
@@ -1146,11 +1148,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
         const nextRecord = { ...record, createdAt };
         const updated = [nextRecord, ...prev.filter((s) => s.sessionId !== sessionId)].slice(0, 40);
         if (!authenticatedUid) {
-          try {
-            localStorage.setItem(LOCAL_CHAT_SESSIONS_KEY, JSON.stringify(updated));
-          } catch {
-            // Ignore quota errors
-          }
+          safeLocalStorage.setItem(LOCAL_CHAT_SESSIONS_KEY, JSON.stringify(updated));
         }
         return updated;
       });
@@ -1214,11 +1212,7 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
     setSessions((prev) => {
       const filtered = prev.filter((s) => s.sessionId !== sessionId);
       if (!authenticatedUid) {
-        try {
-          localStorage.setItem(LOCAL_CHAT_SESSIONS_KEY, JSON.stringify(filtered));
-        } catch {
-          // Ignore
-        }
+        safeLocalStorage.setItem(LOCAL_CHAT_SESSIONS_KEY, JSON.stringify(filtered));
       }
       return filtered;
     });
@@ -1241,17 +1235,13 @@ const ChatAssistant: React.FC<ChatAssistantProps> = ({ initialVoiceMode = false 
 
   const saveSkillsLocal = (next: AiSkillRecord[]) => {
     if (!authenticatedUid) {
-      try {
-        localStorage.setItem(LOCAL_SKILLS_KEY, JSON.stringify(next));
-      } catch {}
+      safeLocalStorage.setItem(LOCAL_SKILLS_KEY, JSON.stringify(next));
     }
   };
 
   const saveConnectorsLocal = (next: McpConnectorRecord[]) => {
     if (!authenticatedUid) {
-      try {
-        localStorage.setItem(LOCAL_CONNECTORS_KEY, JSON.stringify(next));
-      } catch {}
+      safeLocalStorage.setItem(LOCAL_CONNECTORS_KEY, JSON.stringify(next));
     }
   };
 

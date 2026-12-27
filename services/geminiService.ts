@@ -1,3 +1,4 @@
+import { fetchWithRetry } from "../utils/fetchWithRetry";
 import {
   MarketData,
   Invoice,
@@ -384,7 +385,7 @@ export const fetchDetectedRegion = async (
 ): Promise<{ region: PaymentRegion; countryCode: string; source: string } | null> => {
   try {
     const query = tzHint ? `?tz=${encodeURIComponent(tzHint)}` : '';
-    const res = await fetch(`/api/geo/region${query}`);
+    const res = await fetchWithRetry(`/api/geo/region${query}`);
     if (!res.ok) return null;
     const data = await res.json();
     return {
@@ -412,7 +413,7 @@ export const fetchGeoCurrencyState = async (
 } | null> => {
   try {
     const query = tzHint ? `?tz=${encodeURIComponent(tzHint)}` : '';
-    const res = await fetch(`/api/geo/currency${query}`);
+    const res = await fetchWithRetry(`/api/geo/currency${query}`);
     if (!res.ok) return null;
     const data = await res.json();
     if (!data?.currencyCode || !data?.currencySymbol) return null;
@@ -889,7 +890,7 @@ export const getInstantMarketBaseline = (): MarketData => {
 
 export const fetchMarketSnapshot = async (): Promise<MarketData | null> => {
   try {
-    const res = await fetch('/api/markets/snapshot');
+    const res = await fetchWithRetry('/api/markets/snapshot');
     if (!res.ok) return null;
     return await res.json();
   } catch (err) {
@@ -900,7 +901,7 @@ export const fetchMarketSnapshot = async (): Promise<MarketData | null> => {
 
 export const fetchLiveMarketNews = async (): Promise<MarketNewsItem[] | null> => {
   try {
-    const res = await fetch('/api/gemini/market-news');
+    const res = await fetchWithRetry('/api/gemini/market-news');
     if (!res.ok) return null;
     const data = await res.json();
     return Array.isArray(data.news) && data.news.length > 0 ? data.news : null;
@@ -917,11 +918,11 @@ export const getMarketOverview = async (): Promise<MarketData> => {
 
 export const searchFinancialNews = async (query: string): Promise<MarketData['news']> => {
   try {
-    const res = await fetch('/api/gemini/search-news', {
+    const res = await fetchWithRetry('/api/gemini/search-news', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query }),
-    });
+    }, { retryServerErrors: false });
     if (!res.ok) return [];
     const data = await res.json();
     return Array.isArray(data.news) ? data.news : [];
@@ -933,11 +934,11 @@ export const searchFinancialNews = async (query: string): Promise<MarketData['ne
 
 export const searchCompanyTicker = async (query: string): Promise<ListedCompany | null> => {
   try {
-    const res = await fetch('/api/gemini/search-ticker', {
+    const res = await fetchWithRetry('/api/gemini/search-ticker', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query }),
-    });
+    }, { retryServerErrors: false });
     if (!res.ok) return null;
     return await res.json();
   } catch (err) {
